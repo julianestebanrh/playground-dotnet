@@ -1,0 +1,379 @@
+// Global state + actions. The state object is mutated in place and subscribers re-render on a short timer,
+// so thousands of streamed run events cost one render per ~16 ms.
+import { useState, useEffect, useRef } from './ui.js';
+import { api, enc } from './api.js';
+
+const LS = {
+  get: (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } },
+};
+
+export function freshRun() {
+  return { status: 'idle', phases: {}, meta: null, out: [], diags: [], env: null, benches: [], times: [], tables: [], sqls: [], proc: null, done: null, startedAt: 0, userTab: false, seq: 0, prev: null };
+}
+
+export const S = {
+  ready: false, error: null,
+  platform: 'mac', home: '', os: '', cores: 0, sdks: [], defaultSdk: null, templates: [], projects: [],
+  project: null, info: null, files: [], packages: [],
+  tabs: [], active: null, dirty: {},
+  view: LS.get('pg.view', 'files'), sidebarOpen: LS.get('pg.sidebarOpen', true),
+  sidebarW: LS.get('pg.sidebarW', 300), bottomH: LS.get('pg.bottomH', 320),
+  bottom: 'output', bottomState: 'open',
+  run: freshRun(), history: [],
+  theme: LS.get('pg.theme', matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
+  dialog: null, palette: false, toasts: [],
+  connections: [], docker: null, containers: [], dockerKinds: [],
+};
+
+const subs = new Set();
+let timer = null;
+let version = 0; // bumped on every change so late subscribers can catch up
+export function notify() {
+  version++;
+  if (timer) return;
+  timer = setTimeout(() => { timer = null; subs.forEach((f) => f()); }, 16);
+}
+export function set(patch) { Object.assign(S, patch); notify(); }
+export function useStore() {
+  const [, force] = useState(0);
+  const seen = useRef(version);
+  seen.current = version;
+  useEffect(() => {
+    const f = () => force((n) => n + 1);
+    subs.add(f);
+    if (seen.current !== version) f(); // a change landed between first render and subscription
+    return () => subs.delete(f);
+  }, []);
+  return S;
+}
+
+// ───────────── helpers ─────────────
+export function toast(message, kind = 'info', ms = 4200) {
+  const t = { id: Math.random().toString(36).slice(2), message, kind };
+  S.toasts = [...S.toasts, t];
+  notify();
+  setTimeout(() => { S.toasts = S.toasts.filter((x) => x.id !== t.id); notify(); }, kind === 'err' ? ms + 3000 : ms);
+}
+const fail = (e) => toast(e.message || String(e), 'err');
+
+export const confirmDialog = (opts) => new Promise((resolve) => set({ dialog: { type: 'confirm', ...opts, resolve } }));
+export const promptDialog = (opts) => new Promise((resolve) => set({ dialog: { type: 'prompt', ...opts, resolve } }));
+export function closeDialog(result) {
+  const d = S.dialog;
+  set({ dialog: null });
+  if (d?.resolve) d.resolve(result);
+}
+
+export function applyTheme(theme = S.theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  LS.set('pg.theme', theme);
+  window.__pgMonacoTheme?.(theme);
+}
+export function toggleTheme() { set({ theme: S.theme === 'dark' ? 'light' : 'dark' }); applyTheme(); }
+
+export function setView(view) {
+  if (S.view === view && S.sidebarOpen) { set({ sidebarOpen: false }); LS.set('pg.sidebarOpen', false); return; }
+  set({ view, sidebarOpen: true });
+  LS.set('pg.view', view); LS.set('pg.sidebarOpen', true);
+  if (view === 'dbs') refreshDatabases();
+  if (view === 'sdks') refreshSdks();
+}
+export function setSidebarW(w) { S.sidebarW = w; LS.set('pg.sidebarW', w); notify(); }
+export function setBottomH(h) { S.bottomH = h; LS.set('pg.bottomH', h); notify(); }
+export function setBottom(tab, user = true) {
+  S.bottom = tab;
+  if (user) S.run.userTab = true;
+  if (S.bottomState === 'closed') S.bottomState = 'open';
+  notify();
+}
+
+// ───────────── boot ─────────────
+export async function boot() {
+  try {
+    const [state, templates, projects] = await Promise.all([api.get('/api/state'), api.get('/api/templates'), api.get('/api/projects')]);
+    set({ ready: true, platform: state.platform, home: state.home, os: state.os, cores: state.cores, sdks: state.sdks, defaultSdk: state.defaultSdk, templates, projects });
+    const last = LS.get('pg.last', null);
+    const target = projects.find((p) => p.name === last) || projects[0];
+    if (target) await openProject(target.name);
+  } catch (e) {
+    set({ ready: true, error: e.message });
+  }
+}
+
+export async function refreshProjects() { set({ projects: await api.get('/api/projects') }); }
+
+export async function openProject(name) {
+  try {
+    const [p, history] = await Promise.all([api.get(`/api/projects/${enc(name)}`), api.get(`/api/projects/${enc(name)}/history`)]);
+    const saved = LS.get(`pg.tabs.${name}`, null);
+    const paths = new Set(p.files.map((f) => f.path));
+    let tabs = (saved?.tabs || []).filter((t) => t.kind === 'sql' || paths.has(t.path));
+    if (!tabs.some((t) => t.kind === 'file')) {
+      const first = p.files.find((f) => f.path === 'Program.cs') || p.files.find((f) => f.path.endsWith('.cs')) || p.files[0];
+      if (first) tabs = [{ kind: 'file', id: 'file:' + first.path, path: first.path }, ...tabs];
+    }
+    const active = tabs.find((t) => t.id === saved?.active)?.id || tabs[0]?.id || null;
+    LS.set('pg.last', name);
+    set({ project: name, info: p.info, files: p.files, packages: p.packages, tabs, active, dirty: {}, run: { ...freshRun(), prev: history.at(-1) || null }, history });
+    persistTabs();
+    refreshConnections();
+  } catch (e) { fail(e); }
+}
+
+function persistTabs() { if (S.project) LS.set(`pg.tabs.${S.project}`, { tabs: S.tabs, active: S.active }); }
+
+export async function reloadProject() {
+  if (!S.project) return;
+  const p = await api.get(`/api/projects/${enc(S.project)}`);
+  set({ info: p.info, files: p.files, packages: p.packages });
+}
+
+export async function createProject({ name, template, sdk }) {
+  try {
+    const info = await api.post('/api/projects', { name, template, sdk });
+    await refreshProjects();
+    await openProject(info.name);
+    toast(`Created “${info.name}”`, 'ok');
+    return info;
+  } catch (e) { fail(e); }
+}
+
+export async function deleteProject(name) {
+  const ok = await confirmDialog({ title: `Delete “${name}”?`, body: 'The project folder and all its files will be permanently deleted from disk. This cannot be undone.', confirm: 'Delete permanently', danger: true });
+  if (!ok) return;
+  try {
+    await api.del(`/api/projects/${enc(name)}`);
+    await refreshProjects();
+    if (S.project === name) {
+      LS.set('pg.last', null);
+      set({ project: null, info: null, files: [], packages: [], tabs: [], active: null, run: freshRun(), history: [] });
+      if (S.projects[0]) await openProject(S.projects[0].name);
+    }
+    toast(`Deleted “${name}”`);
+  } catch (e) { fail(e); }
+}
+
+export async function renameProject(name) {
+  const to = await promptDialog({ title: 'Rename project', label: 'Project name', value: name, confirm: 'Rename' });
+  if (!to || to === name) return;
+  try {
+    await api.post(`/api/projects/${enc(name)}/rename`, { to });
+    await refreshProjects();
+    if (S.project === name) await openProject(to);
+  } catch (e) { fail(e); }
+}
+
+export async function duplicateProject(name) {
+  try { const info = await api.post(`/api/projects/${enc(name)}/duplicate`); await refreshProjects(); await openProject(info.name); toast(`Duplicated as “${info.name}”`, 'ok'); } catch (e) { fail(e); }
+}
+
+export async function revealProject(name = S.project) { try { await api.post('/api/reveal', { project: name ?? null }); } catch (e) { fail(e); } }
+
+export async function cleanProject() {
+  try { await api.post(`/api/projects/${enc(S.project)}/clean`); toast('Build cache cleared', 'ok'); } catch (e) { fail(e); }
+}
+
+// ───────────── settings ─────────────
+export async function updateSettings(patch) {
+  if (!S.project) return;
+  try { set({ info: await api.put(`/api/projects/${enc(S.project)}/settings`, patch) }); refreshProjects(); } catch (e) { fail(e); }
+}
+export const setConfig = (config) => updateSettings({ config });
+export async function setSdk(version) {
+  await updateSettings({ sdk: version });
+  toast(`Project now targets ${S.info?.tfm} (SDK ${version}). Packages are restored on the next run.`, 'ok');
+}
+
+// ───────────── tabs & files ─────────────
+export function openFile(path) {
+  const id = 'file:' + path;
+  if (!S.tabs.some((t) => t.id === id)) S.tabs = [...S.tabs, { kind: 'file', id, path }];
+  S.active = id;
+  persistTabs(); notify();
+}
+export function openSql(conn, label, sql) {
+  const id = 'sql:' + conn;
+  const existing = S.tabs.find((t) => t.id === id);
+  if (!existing) S.tabs = [...S.tabs, { kind: 'sql', id, conn, label, sql, nonce: Date.now() }];
+  else if (sql) S.tabs = S.tabs.map((t) => (t.id === id ? { ...t, sql, nonce: Date.now() } : t));
+  S.active = id;
+  persistTabs(); notify();
+}
+export function activateTab(id) { S.active = id; persistTabs(); notify(); }
+export async function closeTab(id) {
+  const t = S.tabs.find((x) => x.id === id);
+  if (!t) return;
+  if (t.kind === 'file' && S.dirty[t.path]) await saveFile(t.path);
+  const idx = S.tabs.indexOf(t);
+  S.tabs = S.tabs.filter((x) => x.id !== id);
+  if (S.active === id) S.active = (S.tabs[idx] || S.tabs[idx - 1])?.id || null;
+  persistTabs(); notify();
+}
+
+// Editor buffers live in Monaco models; the editor registers a reader so saves always use the latest text.
+let readBuffer = () => null;
+export const registerBufferReader = (fn) => { readBuffer = fn; };
+
+const saveTimers = {};
+export function markDirty(path) {
+  S.dirty[path] = true;
+  clearTimeout(saveTimers[path]);
+  saveTimers[path] = setTimeout(() => saveFile(path), 700);
+  notify();
+}
+export async function saveFile(path) {
+  clearTimeout(saveTimers[path]);
+  const content = readBuffer(path);
+  if (content == null) return;
+  try {
+    await api.put(`/api/projects/${enc(S.project)}/file`, { path, content });
+    delete S.dirty[path];
+    notify();
+  } catch (e) { fail(e); }
+}
+export async function saveAll() { await Promise.all(Object.keys(S.dirty).map(saveFile)); }
+
+export async function newFile() {
+  const path = await promptDialog({ title: 'New file', label: 'File name (folders allowed: Models/User.cs)', value: 'NewFile.cs', confirm: 'Create' });
+  if (!path) return;
+  try {
+    S.files = await api.post(`/api/projects/${enc(S.project)}/files`, { path });
+    openFile(path);
+  } catch (e) { fail(e); }
+}
+export async function deleteFile(path) {
+  const ok = await confirmDialog({ title: `Delete ${path}?`, body: 'The file is removed from disk and cannot be recovered.', confirm: 'Delete', danger: true });
+  if (!ok) return;
+  try {
+    await closeTab('file:' + path);
+    S.files = await api.del(`/api/projects/${enc(S.project)}/file?path=${enc(path)}`);
+    window.__pgDisposeModel?.(path);
+    notify();
+  } catch (e) { fail(e); }
+}
+export async function renameFile(path) {
+  const to = await promptDialog({ title: 'Rename file', label: 'New path', value: path, confirm: 'Rename' });
+  if (!to || to === path) return;
+  try {
+    await saveFile(path);
+    S.files = await api.post(`/api/projects/${enc(S.project)}/file/rename`, { from: path, to });
+    window.__pgDisposeModel?.(path);
+    S.tabs = S.tabs.map((t) => (t.path === path ? { ...t, path: to, id: 'file:' + to } : t));
+    if (S.active === 'file:' + path) S.active = 'file:' + to;
+    persistTabs(); notify();
+  } catch (e) { fail(e); }
+}
+
+// ───────────── packages ─────────────
+export async function addPackage(id, version) {
+  try {
+    set({ pkgBusy: id });
+    const r = await api.post(`/api/projects/${enc(S.project)}/packages`, { id, version });
+    set({ packages: r.packages, pkgBusy: null });
+    reloadProject();
+    toast(`Added ${id} ${r.version} · restored in ${(r.restoreMs / 1000).toFixed(1)}s`, 'ok');
+  } catch (e) { set({ pkgBusy: null }); fail(e); }
+}
+export async function removePackage(id) {
+  try { set({ packages: await api.del(`/api/projects/${enc(S.project)}/packages/${enc(id)}`) }); reloadProject(); toast(`Removed ${id}`); } catch (e) { fail(e); }
+}
+
+// ───────────── SDKs ─────────────
+export async function refreshSdks() {
+  try { const r = await api.get('/api/sdks'); set({ sdks: r.installed, defaultSdk: r.defaultSdk }); } catch (e) { fail(e); }
+}
+
+// ───────────── databases ─────────────
+export async function refreshConnections() { try { set({ connections: await api.get('/api/db/connections') }); } catch { /* optional */ } }
+export async function refreshDatabases() {
+  refreshConnections();
+  try {
+    const [docker, kinds] = await Promise.all([api.get('/api/docker/status'), api.get('/api/docker/kinds')]);
+    set({ docker, dockerKinds: kinds });
+    if (docker.running) set({ containers: await api.get('/api/docker/containers') });
+  } catch (e) { fail(e); }
+}
+export async function toggleLink(connId) {
+  const cur = S.info?.connections || [];
+  await updateSettings({ connections: cur.includes(connId) ? cur.filter((c) => c !== connId) : [...cur, connId] });
+}
+
+// ───────────── run ─────────────
+let controller = null;
+
+export async function run(opts = {}) {
+  if (!S.project) return;
+  if (S.run.status === 'building' || S.run.status === 'running') return;
+  await saveAll();
+  const prev = S.history.at(-1) || null;
+  S.run = { ...freshRun(), status: 'building', startedAt: performance.now(), prev };
+  S.bottom = 'output';
+  if (S.bottomState === 'closed') S.bottomState = 'open';
+  window.__pgClearMarkers?.();
+  notify();
+
+  controller = new AbortController();
+  try {
+    await api.stream(`/api/projects/${enc(S.project)}/run`, { config: opts.config, rebuild: !!opts.rebuild }, onRunEvent, controller.signal);
+  } catch (e) {
+    if (e.name !== 'AbortError') { S.run.out.push({ k: 'e', s: `\n${e.message}\n` }); S.run.status = 'failed'; fail(e); }
+  }
+  controller = null;
+  if (S.run.status === 'building' || S.run.status === 'running') S.run.status = 'failed';
+  notify();
+  try { S.history = await api.get(`/api/projects/${enc(S.project)}/history`); notify(); } catch { /* optional */ }
+  refreshProjects();
+}
+
+export async function stop() {
+  if (!S.project) return;
+  try { await api.post(`/api/projects/${enc(S.project)}/stop`); } catch { /* ignore */ }
+}
+
+export async function sendInput(text, eof = false) {
+  S.run.out.push({ k: 'i', s: text ? text + '\n' : '' });
+  S.run.seq++; notify();
+  try { await api.post(`/api/projects/${enc(S.project)}/stdin`, { text, eof }); } catch { /* ignore */ }
+}
+
+function onRunEvent(ev) {
+  const r = S.run;
+  r.seq++;
+  switch (ev.t) {
+    case 'start': r.meta = ev; break;
+    case 'phase':
+      r.phases[ev.name] = ev;
+      if (ev.name === 'run' && ev.state === 'start') r.status = 'running';
+      break;
+    case 'out': r.out.push({ k: 'o', s: ev.s }); break;
+    case 'err': r.out.push({ k: 'e', s: ev.s }); break;
+    case 'log': r.out.push({ k: 'l', s: ev.s }); break;
+    case 'diag': r.diags.push(ev); break;
+    case 'm': onMetric(r, ev.k, ev.d); break;
+    case 'done': {
+      r.done = ev;
+      r.status = ev.cancelled ? 'cancelled' : ev.ok ? 'done' : 'failed';
+      const errors = r.diags.filter((d) => d.sev === 'error').length;
+      window.__pgApplyDiagnostics?.();
+      if (!ev.ok && errors > 0 && !r.userTab) S.bottom = 'problems';
+      else if (ev.ok && !r.userTab && (r.benches.length || r.times.length) && S.bottom === 'output') S.bottom = 'metrics';
+      else if (ev.ok && !r.userTab && r.sqls.length && !r.benches.length && S.bottom === 'output') S.bottom = 'queries';
+      break;
+    }
+  }
+  notify();
+}
+
+function onMetric(r, kind, d) {
+  switch (kind) {
+    case 'env': r.env = d; break;
+    case 'bench': r.benches.push(d); break;
+    case 'time': r.times.push(d); break;
+    case 'table': r.tables.push({ ...d, kind: 'table' }); break;
+    case 'dump': r.tables.push({ ...d, kind: 'dump' }); break;
+    case 'sql': r.sqls.push({ ...d, at: performance.now() - r.startedAt }); break;
+    case 'proc': r.proc = d; break;
+    case 'section': break;
+  }
+}
