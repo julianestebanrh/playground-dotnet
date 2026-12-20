@@ -1,0 +1,203 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Playground.App.Core;
+
+namespace Playground.App.Services;
+
+public sealed record SdkInfo(string Version, int Major, string Channel, string Root, string Dotnet, bool Managed, bool Preview, bool Lts);
+
+public sealed record ChannelInfo(string Channel, string LatestSdk, string LatestRuntime, string Support, string ReleaseType, string? Eol, bool Installed);
+
+/// <summary>
+/// Discovers installed SDKs (system + app-managed) and installs more through Microsoft's official dotnet-install script
+/// into a private folder, so no admin rights are needed and the system install is never touched.
+/// </summary>
+public sealed partial class SdkService
+{
+    static readonly string Exe = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+
+    [GeneratedRegex(@"^(\d+)\.(\d+)\.(\d+)(-.+)?$")]
+    private static partial Regex VersionRx();
+
+    [GeneratedRegex(@"^\d+\.\d+(\.\d{3}xx)?$|^\d+\.\d+\.\d{3,4}(-[A-Za-z0-9.]+)?$")]
+    private static partial Regex RequestRx();
+
+    public IReadOnlyList<SdkInfo> Installed()
+    {
+        var found = new Dictionary<string, SdkInfo>();
+        foreach (var (root, managed) in CandidateRoots())
+        {
+            var sdkDir = Path.Combine(root, "sdk");
+            var dotnet = Path.Combine(root, Exe);
+            if (!Directory.Exists(sdkDir) || !File.Exists(dotnet)) continue;
+            foreach (var dir in Directory.EnumerateDirectories(sdkDir))
+            {
+                var name = Path.GetFileName(dir);
+                var m = VersionRx().Match(name);
+                if (!m.Success || found.ContainsKey(name)) continue;
+                var major = int.Parse(m.Groups[1].Value);
+                found[name] = new SdkInfo(name, major, $"{major}.{m.Groups[2].Value}", root, dotnet, managed,
+                    m.Groups[4].Success, major % 2 == 0);
+            }
+        }
+        return found.Values.OrderByDescending(s => Sort(s.Version)).ToList();
+    }
+
+    static (int, int, int, int) Sort(string v)
+    {
+        var m = VersionRx().Match(v);
+        if (!m.Success) return default;
+        return (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value), m.Groups[4].Success ? 0 : 1);
+    }
+
+    public SdkInfo? Find(string? version) =>
+        string.IsNullOrWhiteSpace(version) ? null : Installed().FirstOrDefault(s => s.Version == version);
+
+    /// <summary>Prefers the newest stable LTS SDK, then the newest stable, then anything.</summary>
+    public SdkInfo? Default()
+    {
+        var all = Installed();
+        return all.FirstOrDefault(s => !s.Preview && s.Lts) ?? all.FirstOrDefault(s => !s.Preview) ?? all.FirstOrDefault();
+    }
+
+    public SdkInfo Resolve(string? version) =>
+        Find(version) ?? Default() ?? throw new ApiException(409, "No .NET SDK found. Install one from the SDKs panel.");
+
+    static IEnumerable<(string Root, bool Managed)> CandidateRoots()
+    {
+        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var list = new List<(string, bool)>();
+        void Add(string? p, bool managed)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            try
+            {
+                var full = Path.GetFullPath(p);
+                if (seen.Add(full)) list.Add((full, managed));
+            }
+            catch { }
+        }
+
+        Add(Paths.DotnetRoot, true);
+        Add(Environment.GetEnvironmentVariable("DOTNET_ROOT"), false);
+
+        var onPath = Proc.Which("dotnet");
+        if (onPath is not null)
+        {
+            try
+            {
+                var target = new FileInfo(onPath).ResolveLinkTarget(true)?.FullName ?? onPath;
+                Add(Path.GetDirectoryName(target), false);
+            }
+            catch { }
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet"), false);
+            Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "dotnet"), false);
+        }
+        else
+        {
+            Add("/usr/local/share/dotnet", false);
+            Add("/usr/share/dotnet", false);
+            Add("/usr/lib/dotnet", false);
+            Add("/opt/homebrew/opt/dotnet/libexec", false);
+        }
+        Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet"), false);
+        return list;
+    }
+
+    // ───────────────────────── available channels ─────────────────────────
+
+    const string IndexUrl = "https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json";
+    (DateTime At, List<ChannelInfo> Items)? _channels;
+
+    public async Task<(List<ChannelInfo> Channels, bool Offline)> AvailableAsync(CancellationToken ct)
+    {
+        var installed = Installed().Select(s => s.Channel).ToHashSet();
+        if (_channels is { } c && DateTime.UtcNow - c.At < TimeSpan.FromHours(6))
+            return (Mark(c.Items, installed), false);
+
+        string? json = null;
+        var offline = false;
+        try
+        {
+            json = await Net.Client.GetStringAsync(IndexUrl, ct);
+            await File.WriteAllTextAsync(Paths.SdkIndexCache, json, ct);
+        }
+        catch
+        {
+            offline = true;
+            if (File.Exists(Paths.SdkIndexCache)) json = await File.ReadAllTextAsync(Paths.SdkIndexCache, ct);
+        }
+        if (json is null) return ([], true);
+
+        var items = new List<ChannelInfo>();
+        using var doc = JsonDocument.Parse(json);
+        foreach (var e in doc.RootElement.GetProperty("releases-index").EnumerateArray())
+        {
+            string S(string n) => e.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
+            var phase = S("support-phase");
+            if (phase == "eol") continue;
+            items.Add(new ChannelInfo(S("channel-version"), S("latest-sdk"), S("latest-runtime"), phase, S("release-type"),
+                string.IsNullOrEmpty(S("eol-date")) ? null : S("eol-date"), false));
+        }
+        if (!offline) _channels = (DateTime.UtcNow, items);
+        return (Mark(items, installed), offline);
+
+        static List<ChannelInfo> Mark(List<ChannelInfo> src, HashSet<string> installed) =>
+            src.Select(i => i with { Installed = installed.Contains(i.Channel) }).ToList();
+    }
+
+    // ───────────────────────── install / uninstall ─────────────────────────
+
+    /// <summary>Installs a channel ("10.0", "9.0.1xx") or an exact version into the managed root.</summary>
+    public async Task<bool> InstallAsync(string request, bool preview, Action<string> log, CancellationToken ct)
+    {
+        if (!RequestRx().IsMatch(request)) throw new ApiException(400, "Invalid SDK channel or version.");
+
+        log("Preparing the official dotnet-install script…\n");
+        await EnsureScriptAsync(ct);
+
+        var isVersion = Regex.IsMatch(request, @"^\d+\.\d+\.\d{3,4}");
+        List<string> args;
+        string exe;
+        if (OperatingSystem.IsWindows())
+        {
+            exe = Proc.Which("powershell") ?? "powershell.exe";
+            args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", Paths.InstallScript,
+                    isVersion ? "-Version" : "-Channel", request, "-InstallDir", Paths.DotnetRoot, "-NoPath"];
+            if (!isVersion && preview) { args.Add("-Quality"); args.Add("preview"); }
+        }
+        else
+        {
+            exe = "/bin/bash";
+            args = [Paths.InstallScript,
+                    isVersion ? "--version" : "--channel", request, "--install-dir", Paths.DotnetRoot, "--no-path"];
+            if (!isVersion && preview) { args.Add("--quality"); args.Add("preview"); }
+        }
+
+        log($"Installing .NET SDK {request} into {Paths.DotnetRoot}\n");
+        var code = await Proc.Stream(Proc.Info(exe, args, Paths.Data, null), (s, _) => log(s), ct, TimeSpan.FromMinutes(20));
+        return code == 0;
+    }
+
+    async Task EnsureScriptAsync(CancellationToken ct)
+    {
+        var path = Paths.InstallScript;
+        if (File.Exists(path) && DateTime.UtcNow - File.GetLastWriteTimeUtc(path) < TimeSpan.FromDays(7)) return;
+        var url = OperatingSystem.IsWindows() ? "https://dot.net/v1/dotnet-install.ps1" : "https://dot.net/v1/dotnet-install.sh";
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        var text = await http.GetStringAsync(url, ct);
+        await File.WriteAllTextAsync(path, text, ct);
+    }
+
+    public void Uninstall(string version)
+    {
+        var sdk = Find(version) ?? throw new ApiException(404, "SDK not found.");
+        if (!sdk.Managed) throw new ApiException(400, "Only SDKs installed by Playground can be removed here.");
+        var dir = Paths.Inside(Path.Combine(sdk.Root, "sdk"), version);
+        if (Directory.Exists(dir)) Directory.Delete(dir, true);
+    }
+}

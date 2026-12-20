@@ -1,0 +1,315 @@
+using System.Data;
+using System.Data.Common;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Data.SqlClient;
+using Microsoft.Data.Sqlite;
+using MySqlConnector;
+using Npgsql;
+using Playground.App.Core;
+
+namespace Playground.App.Services;
+
+public sealed class DockerInfo
+{
+    public string Container { get; set; } = "";
+    public string Image { get; set; } = "";
+    public int Port { get; set; }
+    public string Kind { get; set; } = "";
+}
+
+public sealed class ConnectionInfo
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Provider { get; set; } = "sqlite"; // sqlite | postgres | mysql | sqlserver
+    public string ConnectionString { get; set; } = "";
+    public DockerInfo? Docker { get; set; }
+    public DateTime Created { get; set; } = DateTime.UtcNow;
+}
+
+public sealed record TestResult(bool Ok, double Ms, string? Version, string? Error);
+public sealed record Col(string Name, string Type);
+public sealed record ResultSet(List<Col> Columns, List<object?[]> Rows, bool Truncated, int Affected);
+public sealed record QueryResult(List<ResultSet> Sets, double Ms, string? Error);
+public sealed record TableInfo(string Name, string Kind, List<ColumnInfo> Columns);
+public sealed record ColumnInfo(string Name, string Type, bool Pk, bool Nullable);
+
+/// <summary>Saved connections, SQL console and schema browsing. Uses the real ADO.NET providers, so what works here works in your code.</summary>
+public sealed partial class DbService(ProjectService projects)
+{
+    static readonly object Gate = new();
+    public static readonly string[] Providers = ["sqlite", "postgres", "mysql", "sqlserver"];
+
+    [GeneratedRegex(@"[^a-z0-9]+")]
+    private static partial Regex Slug();
+
+    // ───────────────────────────── store ─────────────────────────────
+
+    public List<ConnectionInfo> All()
+    {
+        lock (Gate)
+        {
+            if (!File.Exists(Paths.ConnectionsFile)) return [];
+            try { return JsonSerializer.Deserialize<List<ConnectionInfo>>(File.ReadAllText(Paths.ConnectionsFile), Net.Json) ?? []; }
+            catch { return []; }
+        }
+    }
+
+    void Persist(List<ConnectionInfo> list)
+    {
+        lock (Gate)
+            File.WriteAllText(Paths.ConnectionsFile, JsonSerializer.Serialize(list, new JsonSerializerOptions(Net.Json) { WriteIndented = true }));
+    }
+
+    public ConnectionInfo Add(string name, string provider, string connectionString, DockerInfo? docker = null)
+    {
+        provider = provider.ToLowerInvariant();
+        if (!Providers.Contains(provider) || provider == "sqlite" && docker is not null) throw new ApiException(400, "Unknown provider.");
+        if (string.IsNullOrWhiteSpace(connectionString)) throw new ApiException(400, "Connection string is required.");
+        var list = All();
+        var slug = Slug().Replace(name.ToLowerInvariant(), "-").Trim('-');
+        if (slug.Length == 0) slug = provider;
+        var id = slug;
+        for (var i = 2; list.Any(c => c.Id == id); i++) id = $"{slug}-{i}";
+        var info = new ConnectionInfo { Id = id, Name = string.IsNullOrWhiteSpace(name) ? id : name.Trim(), Provider = provider, ConnectionString = connectionString, Docker = docker };
+        list.Add(info);
+        Persist(list);
+        return info;
+    }
+
+    public void Remove(string id)
+    {
+        var list = All();
+        if (list.RemoveAll(c => c.Id == id) == 0) throw new ApiException(404, "Connection not found.");
+        Persist(list);
+    }
+
+    public ConnectionInfo? Find(string id) => All().FirstOrDefault(c => c.Id == id);
+
+    /// <summary>Environment variables that expose linked databases to the user's program (see Pg.Connection).</summary>
+    public Dictionary<string, string?> EnvFor(ProjectInfo project, string dir)
+    {
+        var env = new Dictionary<string, string?>
+        {
+            ["PG_SQLITE"] = Path.Combine(dir, "data.db"),
+            ["PG_PROJECT_DIR"] = dir,
+        };
+        var all = All();
+        var first = true;
+        foreach (var id in project.Connections)
+        {
+            var c = all.FirstOrDefault(x => x.Id == id);
+            if (c is null) continue;
+            var key = Norm(c.Name);
+            env["PG_CONN_" + key] = c.ConnectionString;
+            env["PG_PROVIDER_" + key] = c.Provider;
+            if (first)
+            {
+                env["PG_CONN_DEFAULT"] = c.ConnectionString;
+                env["PG_PROVIDER_DEFAULT"] = c.Provider;
+                first = false;
+            }
+        }
+        return env;
+    }
+
+    static string Norm(string name) => new(name.ToUpperInvariant().Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray());
+
+    // ───────────────────────────── connect ─────────────────────────────
+
+    /// <summary>"sqlite:{project}" addresses a project's data.db; anything else is a saved connection id.</summary>
+    (string Provider, string Cs) Resolve(string id)
+    {
+        if (id.StartsWith("sqlite:", StringComparison.Ordinal))
+        {
+            var dir = projects.Dir(id["sqlite:".Length..]);
+            return ("sqlite", $"Data Source={Path.Combine(dir, "data.db")}");
+        }
+        var c = Find(id) ?? throw new ApiException(404, "Connection not found.");
+        return (c.Provider, c.ConnectionString);
+    }
+
+    static DbConnection Create(string provider, string cs) => provider switch
+    {
+        "sqlite" => new SqliteConnection(cs),
+        "postgres" => new NpgsqlConnection(cs),
+        "mysql" => new MySqlConnection(cs),
+        "sqlserver" => new SqlConnection(cs),
+        _ => throw new ApiException(400, "Unknown provider."),
+    };
+
+    public async Task<TestResult> TestAsync(string id, CancellationToken ct)
+        => await TestRawAsync(Resolve(id).Provider, Resolve(id).Cs, ct);
+
+    public async Task<TestResult> TestRawAsync(string provider, string cs, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(12));
+            await using var conn = Create(provider, cs);
+            await conn.OpenAsync(timeout.Token);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "select 1";
+            await cmd.ExecuteScalarAsync(timeout.Token);
+            return new TestResult(true, sw.Elapsed.TotalMilliseconds, conn.ServerVersion, null);
+        }
+        catch (Exception ex)
+        {
+            return new TestResult(false, sw.Elapsed.TotalMilliseconds, null, ex.Message.Split('\n')[0]);
+        }
+    }
+
+    // ───────────────────────────── SQL console ─────────────────────────────
+
+    public async Task<QueryResult> QueryAsync(string id, string sql, int maxRows, CancellationToken ct)
+    {
+        var (provider, cs) = Resolve(id);
+        var sw = Stopwatch.StartNew();
+        var sets = new List<ResultSet>();
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            await using var conn = Create(provider, cs);
+            await conn.OpenAsync(timeout.Token);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.CommandTimeout = 55;
+            await using var reader = await cmd.ExecuteReaderAsync(timeout.Token);
+            do
+            {
+                var cols = Enumerable.Range(0, reader.FieldCount)
+                    .Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
+                var rows = new List<object?[]>();
+                var truncated = false;
+                while (await reader.ReadAsync(timeout.Token))
+                {
+                    if (rows.Count >= maxRows) { truncated = true; break; }
+                    var row = new object?[reader.FieldCount];
+                    for (var i = 0; i < row.Length; i++) row[i] = Cell(reader.IsDBNull(i) ? null : reader.GetValue(i));
+                    rows.Add(row);
+                }
+                sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
+                if (truncated) while (await reader.ReadAsync(timeout.Token)) { }
+            } while (sets.Count < 8 && await reader.NextResultAsync(timeout.Token));
+            return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, null);
+        }
+        catch (Exception ex)
+        {
+            return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, ex.Message);
+        }
+    }
+
+    static string TypeName(DbDataReader r, int i)
+    {
+        try { return r.GetFieldType(i)?.Name ?? ""; } catch { return ""; }
+    }
+
+    static object? Cell(object? v) => v switch
+    {
+        null => null,
+        string s => s.Length > 4000 ? s[..4000] + "…" : s,
+        bool or int or short or byte or sbyte or ushort or uint => v,
+        long l => Math.Abs(l) > 9_007_199_254_740_991L ? l.ToString() : l,
+        ulong ul => ul > 9_007_199_254_740_991UL ? ul.ToString() : ul,
+        float f => double.IsFinite(f) ? f : f.ToString(),
+        double d => double.IsFinite(d) ? d : d.ToString(),
+        decimal m => m.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        DateTime dt => dt.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF").TrimEnd('.'),
+        DateTimeOffset dto => dto.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF zzz"),
+        byte[] bytes => "0x" + Convert.ToHexString(bytes.AsSpan(0, Math.Min(bytes.Length, 32))) + (bytes.Length > 32 ? "…" : ""),
+        Guid g => g.ToString(),
+        TimeSpan ts => ts.ToString(),
+        _ => v.ToString(),
+    };
+
+    // ───────────────────────────── schema ─────────────────────────────
+
+    public async Task<List<TableInfo>> SchemaAsync(string id, CancellationToken ct)
+    {
+        var (provider, cs) = Resolve(id);
+        await using var conn = Create(provider, cs);
+        await conn.OpenAsync(ct);
+        var tables = new Dictionary<string, TableInfo>();
+
+        async Task<List<object?[]>> Run(string sql)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            var rows = new List<object?[]>();
+            while (await r.ReadAsync(ct))
+            {
+                var row = new object?[r.FieldCount];
+                r.GetValues(row!);
+                rows.Add(row.Select(x => x is DBNull ? null : x).ToArray());
+            }
+            return rows;
+        }
+
+        if (provider == "sqlite")
+        {
+            foreach (var t in await Run("select name, type from sqlite_master where type in ('table','view') and name not like 'sqlite_%' order by name"))
+            {
+                var name = (string)t[0]!;
+                var cols = (await Run($"pragma table_info(\"{name.Replace("\"", "\"\"")}\")"))
+                    .Select(c => new ColumnInfo((string)c[1]!, ((string?)c[2]) ?? "", Convert.ToInt32(c[5]) > 0, Convert.ToInt32(c[3]) == 0)).ToList();
+                tables[name] = new TableInfo(name, (string)t[1]!, cols);
+            }
+            return tables.Values.ToList();
+        }
+
+        var schemaFilter = provider switch
+        {
+            "postgres" => "table_schema not in ('pg_catalog','information_schema')",
+            "mysql" => "table_schema = database()",
+            _ => "table_schema not in ('sys','INFORMATION_SCHEMA')",
+        };
+        var defaults = provider switch { "postgres" => "public", "sqlserver" => "dbo", _ => "" };
+
+        string Full(object? schema, object? table) =>
+            provider == "mysql" || Convert.ToString(schema) == defaults ? Convert.ToString(table)! : $"{schema}.{table}";
+
+        foreach (var t in await Run($"select table_schema, table_name, table_type from information_schema.tables where {schemaFilter} order by 1, 2"))
+        {
+            var name = Full(t[0], t[1]);
+            tables[name] = new TableInfo(name, Convert.ToString(t[2])!.Contains("VIEW", StringComparison.OrdinalIgnoreCase) ? "view" : "table", []);
+        }
+        foreach (var c in await Run($"select table_schema, table_name, column_name, data_type, is_nullable from information_schema.columns where {schemaFilter} order by table_schema, table_name, ordinal_position"))
+            if (tables.TryGetValue(Full(c[0], c[1]), out var ti))
+                ti.Columns.Add(new ColumnInfo(Convert.ToString(c[2])!, Convert.ToString(c[3]) ?? "", false, string.Equals(Convert.ToString(c[4]), "YES", StringComparison.OrdinalIgnoreCase)));
+
+        try
+        {
+            var pkSql = provider == "mysql"
+                ? "select table_schema, table_name, column_name from information_schema.key_column_usage where constraint_name = 'PRIMARY' and table_schema = database()"
+                : "select kcu.table_schema, kcu.table_name, kcu.column_name from information_schema.table_constraints tc " +
+                  "join information_schema.key_column_usage kcu on kcu.constraint_name = tc.constraint_name and kcu.table_schema = tc.table_schema " +
+                  "where tc.constraint_type = 'PRIMARY KEY'";
+            foreach (var k in await Run(pkSql))
+                if (tables.TryGetValue(Full(k[0], k[1]), out var ti))
+                {
+                    var i = ti.Columns.FindIndex(x => x.Name == Convert.ToString(k[2]));
+                    if (i >= 0) ti.Columns[i] = ti.Columns[i] with { Pk = true };
+                }
+        }
+        catch { /* primary keys are a nicety */ }
+
+        return tables.Values.ToList();
+    }
+
+    // ───────────────────────────── helpers for Docker ─────────────────────────────
+
+    public static string BuildConnectionString(string kind, int port, string password) => kind switch
+    {
+        "postgres" => $"Host=127.0.0.1;Port={port};Database=playground;Username=postgres;Password={password}",
+        "mysql" => $"Server=127.0.0.1;Port={port};Database=playground;User=root;Password={password}",
+        "sqlserver" => $"Server=127.0.0.1,{port};Database=master;User Id=sa;Password={password};TrustServerCertificate=True;Encrypt=False",
+        _ => throw new ApiException(400, "Unknown database kind."),
+    };
+}
