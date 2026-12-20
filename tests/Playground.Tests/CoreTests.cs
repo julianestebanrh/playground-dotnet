@@ -1,0 +1,52 @@
+using Playground.App.Core;
+using Playground.App.Services;
+using Xunit;
+
+namespace Playground.Tests;
+
+public class PathsTests
+{
+    static readonly string Root = Path.Combine(Path.GetTempPath(), "pg-tests-root");
+
+    [Theory]
+    [InlineData("Program.cs")]
+    [InlineData("sub/dir/file.cs")]
+    [InlineData("sub\\dir\\file.cs")]
+    public void Inside_resolves_paths_under_the_root(string rel)
+    {
+        var full = Paths.Inside(Root, rel);
+        Assert.StartsWith(Path.GetFullPath(Root), full);
+    }
+
+    [Theory]
+    [InlineData("../outside.txt")]
+    [InlineData("a/../../outside.txt")]
+    [InlineData("..\\outside.txt")]
+    [InlineData("/etc/passwd")]
+    public void Inside_rejects_traversal(string rel)
+    {
+        var ex = Assert.Throws<ApiException>(() => Paths.Inside(Root, rel));
+        Assert.Equal(400, ex.Status);
+    }
+
+    [Fact]
+    public void Inside_rejects_sibling_folder_with_same_prefix()
+    {
+        // "<root>-evil" starts with "<root>" as a string but is not inside it.
+        Assert.Throws<ApiException>(() => Paths.Inside(Root, "../pg-tests-root-evil/x.cs"));
+    }
+}
+
+public class LineSplitterTests
+{
+    [Fact]
+    public void Reassembles_lines_split_across_chunks()
+    {
+        var lines = new List<string>();
+        var s = new LineSplitter(lines.Add);
+        s.Append("hel"); s.Append("lo\nwor"); s.Append("ld\n\nlast");
+        Assert.Equal(["hello", "world", ""], lines);
+        s.Flush();
+        Assert.Equal("last", lines[^1]);
+    }
+}

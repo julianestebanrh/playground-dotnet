@@ -1,0 +1,97 @@
+# Playground .NET
+
+A fast desktop playground for .NET (macOS and Windows). Write C#, hit **Run**, and get the output together with
+performance metrics: benchmarks, allocations, GC, JIT, and every SQL command your LINQ / EF Core / Dapper code sends.
+
+- **Real projects, not snippets.** Every project is a normal folder with an `app.csproj`. Open it in Rider, VS Code or the terminal any time.
+- **Any SDK.** Uses the SDKs already on your machine, or installs one (official `dotnet-install` script, no admin rights) into the app's own folder.
+- **NuGet built in.** Search nuget.org, pick a version, add it. The restore is validated immediately; a bad package never breaks the project.
+- **Databases without setup.** SQLite works out of the box (`Pg.SqliteConnectionString`). PostgreSQL, MySQL and SQL Server can be started as Docker containers with one click, or you can connect to any server you already have.
+- **Metrics that explain things.** `Pg.Bench` (statistically sound micro-benchmarks), `Pg.Time`, process CPU / peak memory / GC / JIT, a SQL timeline with N+1, slow-query and repeated-query warnings, and a comparison against your previous run.
+
+## Run it
+
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download) to build from source.
+
+```bash
+scripts/dev.sh                 # native window (WKWebView on macOS, WebView2 on Windows)
+scripts/dev.sh --browser       # same UI in your normal browser, handy for UI work
+```
+
+Self-contained builds (no .NET needed to launch the app itself):
+
+```bash
+scripts/build-mac.sh           # dist/<rid>/Playground .NET.app + zip   (osx-arm64 or osx-x64)
+pwsh scripts/build-win.ps1     # dist/win-x64/app/PlaygroundDotNet.exe + zip
+```
+
+The mac bundle is ad-hoc signed, not notarized: on first launch use right-click → Open, or run
+`xattr -dr com.apple.quarantine "Playground .NET.app"` after downloading it.
+
+## Using it
+
+1. **New project** (`+` in the Projects list) → pick a template: Hello, LINQ Lab, Micro-benchmarks, Async & Parallel, EF Core + SQLite, Dapper + SQLite, PostgreSQL, SQL Server, Blank.
+2. **Run** with `⌘/Ctrl + Enter`. Pick *Release* (default, what you want for measuring) or *Debug*.
+3. Read the result in the bottom panel: **Output**, **Metrics**, **Queries**, **Tables**, **Problems**.
+4. `⌘/Ctrl + K` opens the command palette. `⌘/Ctrl + S` saves, `⌘/Ctrl + B` toggles the sidebar, `⌘/Ctrl + J` the bottom panel.
+
+### The `Pg` helpers
+
+Every project gets a tiny kit in `.pg/` (plain C#, readable and not hidden magic):
+
+```csharp
+Pg.Section("Sorting");
+Pg.Bench("OrderBy", () => items.OrderBy(x => x).ToArray());     // warm-up, calibration, outlier trimming, allocations per op
+Pg.Time("one-off job", () => Work());                           // single measurement with GC + allocation info
+Pg.BenchAsync("HTTP", async () => await client.GetAsync(url));  // async delegates, same statistics
+orders.Take(5).Dump("Top orders");                              // pretty table in the Tables tab
+using var conn = new SqliteConnection(Pg.SqliteConnectionString).Profile();   // ADO.NET commands show up in Queries
+var cs = Pg.Connection("name");                                 // connection string of a saved connection
+// EF Core: optionsBuilder.UsePgProfiler();                     // same for EF (see the EF template)
+```
+
+### Databases
+
+- **SQLite**: `Pg.SqliteConnectionString` points at `data.db` inside the project.
+- **Docker**: *Databases & Docker → + PostgreSQL / MySQL / SQL Server*. Containers are named `pg-<name>`, bound to `127.0.0.1`, with a named volume so data survives restarts. SQL Server requires you to accept Microsoft's EULA in the dialog.
+- **Existing servers**: add a connection string; test it; open the SQL console or the schema browser; read its connection string from code with `Pg.Connection("name")`.
+
+## How it works
+
+```
+ Photino window ──► http://127.0.0.1:<random port>  (ASP.NET Core minimal API + static UI)
+                          │
+                          ├─ ProjectService   folders, templates, csproj edits
+                          ├─ Runner           restore → build (incremental) → run, streamed as NDJSON
+                          ├─ SdkService       discover / install SDKs
+                          ├─ NuGetService     search, versions, add/remove
+                          └─ DbService / DockerService
+```
+
+- The runner builds with `dotnet build --no-restore` into `.pg/bin/<config>` and caches by content hash, so unchanged code re-runs in well under a second.
+- Your program prints metric lines on a private channel; the host parses them into the UI. Nothing is injected into your process besides the `.pg/*.cs` files in your own project.
+- The UI is vanilla ES modules (Preact + htm vendored) and Monaco, both bundled: **no build step and no internet needed** to start the app.
+
+## Security model
+
+The API can execute arbitrary code, so it is locked down: it only listens on loopback; each launch creates a random token that is exchanged for an `HttpOnly`, `SameSite=Strict` cookie; the `Host` header must be loopback and non-GET requests must carry a loopback `Origin` (blocks DNS rebinding and cross-site requests); file APIs refuse paths that leave the project folder. Saved connection strings are stored in plain text in `.data/connections.json` — use throw-away credentials for local containers.
+
+## Where things live
+
+| What | Where |
+| --- | --- |
+| Projects | `~/PlaygroundDotNet/Projects/<name>` (override with `PG_HOME`) |
+| Managed SDKs, connections, caches | `~/PlaygroundDotNet/.data` |
+| Per-project build output and run history | `<project>/.pg` |
+
+## Tests
+
+```bash
+dotnet test tests/Playground.Tests     # unit tests (path guard, line splitting)
+scripts/smoke.sh [template]            # end to end: security gate, create, build, run, metrics
+```
+
+## Known limits
+
+- IntelliSense is Monaco's built-in C# tokenizer plus snippets and `Pg.*` completion; there is no Roslyn language server yet (build errors still appear in **Problems** and as editor markers).
+- Windows and the Photino window on macOS were not exercised on every OS version; `--browser` mode is the fallback.
