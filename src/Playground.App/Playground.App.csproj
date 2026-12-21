@@ -16,6 +16,11 @@
     <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
   </PropertyGroup>
 
+  <!-- Published Windows builds are GUI apps: no console window next to the native window. `dotnet run` keeps its console. -->
+  <PropertyGroup Condition="$(RuntimeIdentifier.StartsWith('win'))">
+    <OutputType>WinExe</OutputType>
+  </PropertyGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="Playground.Tests" />
   </ItemGroup>

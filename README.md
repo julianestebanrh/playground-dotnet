@@ -24,7 +24,7 @@ Self-contained builds (no .NET needed to launch the app itself):
 ```bash
 scripts/build-mac.sh           # dist/<rid>/Playground .NET.app + zip, for this Mac's architecture
 scripts/build-mac.sh osx-x64   # Intel build (can be cross-built on Apple Silicon); osx-arm64 for Apple Silicon
-pwsh scripts/build-win.ps1     # dist/win-x64/app/PlaygroundDotNet.exe + zip
+pwsh scripts/build-win.ps1     # dist/win-x64/app/PlaygroundDotNet.exe + zip (can be cross-built from macOS or Linux)
 ```
 
 The mac bundle is ad-hoc signed, not notarized: on first launch use right-click → Open, or run

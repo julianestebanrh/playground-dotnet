@@ -9,6 +9,8 @@ using Playground.App.Services;
 // Playground .NET: an ASP.NET Core minimal API on a random loopback port, hosted inside a native Photino window.
 // Pass --browser to skip the window and open the UI in your default browser instead (handy for development).
 
+WinConsole.AttachToParent();
+
 var browserMode = args.Contains("--browser");
 var noOpen = args.Contains("--no-open");
 var portArg = args.SkipWhile(a => a != "--port").Skip(1).FirstOrDefault();
