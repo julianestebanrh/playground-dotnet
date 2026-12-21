@@ -1,7 +1,8 @@
 // Thin fetch wrapper. Errors carry the server message so the UI can show it as-is.
-async function request(method, path, body) {
+async function request(method, path, body, signal) {
   const res = await fetch(path, {
     method,
+    signal,
     headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -15,7 +16,7 @@ async function request(method, path, body) {
 
 export const api = {
   get: (p) => request('GET', p),
-  post: (p, b) => request('POST', p, b ?? {}),
+  post: (p, b, signal) => request('POST', p, b ?? {}, signal),
   put: (p, b) => request('PUT', p, b ?? {}),
   del: (p) => request('DELETE', p),
 

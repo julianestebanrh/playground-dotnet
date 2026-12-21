@@ -15,7 +15,7 @@ export function loadMonaco() {
     window.require.config({ paths: { vs: `${base}/vs` } });
     window.require(['vs/editor/editor.main'], () => {
       defineThemes(window.monaco);
-      registerCompletions(window.monaco);
+      registerLanguageService(window.monaco);
       window.__pgMonacoTheme = (t) => window.monaco.editor.setTheme(t === 'light' ? 'pg-light' : 'pg-dark');
       resolve(window.monaco);
     }, reject);
@@ -96,28 +96,162 @@ const MEMBERS = {
   Math: [['Sqrt', 'Sqrt(${1})', ''], ['Pow', 'Pow(${1}, ${2})', ''], ['Round', 'Round(${1}, ${2:2})', ''], ['Max', 'Max(${1}, ${2})', ''], ['Min', 'Min(${1}, ${2})', ''], ['Abs', 'Abs(${1})', '']],
 };
 
-function registerCompletions(m) {
+// Static fallback (used until the language service is ready, e.g. before the first restore finishes).
+function staticSuggestions(m, model, pos) {
+  const word = model.getWordUntilPosition(pos);
+  const range = { startLineNumber: pos.lineNumber, endLineNumber: pos.lineNumber, startColumn: word.startColumn, endColumn: word.endColumn };
+  const before = model.getLineContent(pos.lineNumber).slice(0, word.startColumn - 1);
+  const owner = /([A-Za-z_]\w*)\.$/.exec(before)?.[1];
+  const Kind = m.languages.CompletionItemKind;
+  const Rule = m.languages.CompletionItemInsertTextRule.InsertAsSnippet;
+  if (owner && MEMBERS[owner]) {
+    return MEMBERS[owner].map(([label, text, doc]) => ({ label, kind: Kind.Method, insertText: text, insertTextRules: Rule, documentation: doc, detail: owner, range, sortText: '0' + label }));
+  }
+  if (owner) return [];
+  return [
+    ...snippetItems(m, range),
+    ...Object.keys(MEMBERS).map((label) => ({ label, kind: Kind.Class, insertText: label, range, sortText: '1' + label })),
+  ];
+}
+
+function snippetItems(m, range) {
+  const Kind = m.languages.CompletionItemKind;
+  const Rule = m.languages.CompletionItemInsertTextRule.InsertAsSnippet;
+  return SNIPPETS.map(([label, text, doc]) => ({ label, kind: Kind.Snippet, insertText: text, insertTextRules: Rule, detail: doc, documentation: doc, range, sortText: 'zz' + label }));
+}
+
+// ───────────── C# language service (Roslyn, through the local API) ─────────────
+const CS_KIND = {
+  method: 'Method', class: 'Class', struct: 'Struct', interface: 'Interface', enum: 'Enum', enummember: 'EnumMember', property: 'Property',
+  field: 'Field', constant: 'Constant', event: 'Event', variable: 'Variable', keyword: 'Keyword', module: 'Module', typeparameter: 'TypeParameter',
+  snippet: 'Snippet', text: 'Text',
+};
+
+function pathOfModel(model) {
+  for (const [path, e] of models) if (e.model === model && path.toLowerCase().endsWith('.cs')) return path;
+  return null;
+}
+
+/** POST to /code/<what> for a C# model; the AbortController follows Monaco's cancellation token. */
+function codeCall(what, model, extra, token) {
+  const path = pathOfModel(model);
+  if (!path || !S.project) return Promise.resolve(null);
+  const ac = new AbortController();
+  token?.onCancellationRequested(() => ac.abort());
+  return api.post(`/api/projects/${enc(S.project)}/code/${what}`, { path, text: model.getValue(), ...extra }, ac.signal).catch(() => null);
+}
+
+function registerLanguageService(m) {
+  const Kind = m.languages.CompletionItemKind;
+  const rangeOf = (model, start, end) => {
+    const a = model.getPositionAt(start), b = model.getPositionAt(end);
+    return new m.Range(a.lineNumber, a.column, b.lineNumber, b.column);
+  };
+
   m.languages.registerCompletionItemProvider('csharp', {
     triggerCharacters: ['.'],
-    provideCompletionItems(model, pos) {
+    async provideCompletionItems(model, pos, ctx, token) {
       const word = model.getWordUntilPosition(pos);
-      const range = { startLineNumber: pos.lineNumber, endLineNumber: pos.lineNumber, startColumn: word.startColumn, endColumn: word.endColumn };
-      const before = model.getLineContent(pos.lineNumber).slice(0, word.startColumn - 1);
-      const owner = /([A-Za-z_]\w*)\.$/.exec(before)?.[1];
-      const Kind = m.languages.CompletionItemKind;
-      const Rule = m.languages.CompletionItemInsertTextRule.InsertAsSnippet;
-      if (owner && MEMBERS[owner]) {
-        return { suggestions: MEMBERS[owner].map(([label, text, doc]) => ({ label, kind: Kind.Method, insertText: text, insertTextRules: Rule, documentation: doc, detail: owner, range, sortText: '0' + label })) };
+      const wordRange = { startLineNumber: pos.lineNumber, endLineNumber: pos.lineNumber, startColumn: word.startColumn, endColumn: word.endColumn };
+      const trigger = ctx.triggerKind === m.languages.CompletionTriggerKind.TriggerCharacter ? ctx.triggerCharacter : null;
+      const r = await codeCall('complete', model, { offset: model.getOffsetAt(pos), trigger }, token);
+      if (!r || !r.ready) return { suggestions: staticSuggestions(m, model, pos), incomplete: true }; // retry as the user keeps typing
+      const start = model.getPositionAt(r.start);
+      const insert = new m.Range(start.lineNumber, start.column, pos.lineNumber, pos.column);
+      const replace = new m.Range(start.lineNumber, start.column, pos.lineNumber, Math.max(pos.column, word.endColumn));
+      const range = { insert, replace };
+      const memberAccess = model.getValueInRange(new m.Range(start.lineNumber, Math.max(1, start.column - 1), start.lineNumber, start.column)) === '.';
+      const suggestions = r.items.map((it, i) => ({
+        label: it.suffix ? { label: it.label, detail: it.suffix } : it.label,
+        kind: Kind[CS_KIND[it.kind] || 'Text'],
+        insertText: it.insert ?? it.label,
+        filterText: it.filter,
+        sortText: it.sort,
+        preselect: it.pre === true,
+        detail: it.detail,
+        range,
+        _pg: { rid: r.rid, i },
+      }));
+      if (!memberAccess) suggestions.push(...snippetItems(m, wordRange));
+      return { suggestions };
+    },
+    async resolveCompletionItem(item, token) {
+      if (!item._pg || !S.project) return item;
+      const ac = new AbortController();
+      token?.onCancellationRequested(() => ac.abort());
+      const res = await api.post(`/api/projects/${enc(S.project)}/code/resolve`, { rid: item._pg.rid, index: item._pg.i }, ac.signal).catch(() => null);
+      if (res) {
+        if (res.detail) item.detail = res.detail;
+        if (res.documentation) item.documentation = { value: res.documentation };
       }
-      if (owner) return { suggestions: [] };
+      return item;
+    },
+  });
+
+  m.languages.registerHoverProvider('csharp', {
+    async provideHover(model, pos, token) {
+      const r = await codeCall('hover', model, { offset: model.getOffsetAt(pos) }, token);
+      if (!r) return null;
+      return { range: rangeOf(model, r.start, r.end), contents: [{ value: r.markdown }] };
+    },
+  });
+
+  m.languages.registerSignatureHelpProvider('csharp', {
+    signatureHelpTriggerCharacters: ['(', ','],
+    signatureHelpRetriggerCharacters: [')'],
+    async provideSignatureHelp(model, pos, token) {
+      const r = await codeCall('signature', model, { offset: model.getOffsetAt(pos) }, token);
+      if (!r || !r.signatures?.length) return null;
       return {
-        suggestions: [
-          ...SNIPPETS.map(([label, text, doc]) => ({ label, kind: Kind.Snippet, insertText: text, insertTextRules: Rule, detail: doc, documentation: doc, range })),
-          ...Object.keys(MEMBERS).map((label) => ({ label, kind: Kind.Class, insertText: label, range, sortText: '1' + label })),
-        ],
+        value: {
+          signatures: r.signatures.map((s) => ({
+            label: s.label,
+            documentation: s.doc ? { value: s.doc } : undefined,
+            parameters: s.params.map((p) => ({ label: p.label, documentation: p.doc ? { value: p.doc } : undefined })),
+          })),
+          activeSignature: r.active,
+          activeParameter: r.activeParam,
+        },
+        dispose() {},
       };
     },
   });
+}
+
+// Live diagnostics: semantic errors while typing, drawn as their own marker layer (the build's markers stay as they are).
+const diagTimers = new Map();
+const diagState = new Map(); // path -> { seq, retries }
+
+function scheduleDiagnostics(path, delay = 700) {
+  if (!path.toLowerCase().endsWith('.cs')) return;
+  clearTimeout(diagTimers.get(path));
+  diagTimers.set(path, setTimeout(() => runDiagnostics(path), delay));
+}
+
+async function runDiagnostics(path) {
+  const m = window.monaco;
+  const entry = models.get(path);
+  if (!m || !entry || !S.project) return;
+  const st = diagState.get(path) || { seq: 0, retries: 0 };
+  diagState.set(path, st);
+  const seq = ++st.seq;
+  const version = entry.model.getVersionId();
+  const project = S.project;
+  const res = await api.post(`/api/projects/${enc(project)}/code/diagnostics`, { path, text: entry.model.getValue() }).catch(() => null);
+  if (seq !== st.seq || !models.has(path) || S.project !== project) return; // a newer request is in flight
+  if (res === null) { // not ready yet (restoring, loading references): try again a few times
+    if (st.retries++ < 6) scheduleDiagnostics(path, 2500);
+    return;
+  }
+  st.retries = 0;
+  if (entry.model.getVersionId() !== version) return; // the text moved on; the next run will cover it
+  m.editor.setModelMarkers(entry.model, 'build', []); // the live result supersedes the last build's markers
+  m.editor.setModelMarkers(entry.model, 'csharp', res.map((d) => ({
+    severity: d.sev === 'error' ? m.MarkerSeverity.Error : m.MarkerSeverity.Warning,
+    message: `${d.code}: ${d.msg}`,
+    startLineNumber: d.l1, startColumn: d.c1, endLineNumber: d.l2, endColumn: d.c2,
+    source: 'C#',
+  })));
 }
 
 // ───────────── models ─────────────
@@ -173,10 +307,11 @@ async function ensureModel(path) {
   const existing = m.editor.getModel(uri);
   if (existing) existing.dispose();
   const model = m.editor.createModel(content, languageOf(path), uri);
-  model.onDidChangeContent(() => markDirty(path));
+  model.onDidChangeContent(() => { markDirty(path); scheduleDiagnostics(path); });
   entry = { model, view: null };
   models.set(path, entry);
   applyDiagnostics();
+  scheduleDiagnostics(path, 1200);
   return entry;
 }
 
@@ -203,7 +338,7 @@ const OPTIONS = {
   minimap: { enabled: false }, scrollBeyondLastLine: false, automaticLayout: true, smoothScrolling: true,
   cursorSmoothCaretAnimation: 'on', cursorBlinking: 'smooth', renderLineHighlight: 'all', padding: { top: 14, bottom: 14 },
   bracketPairColorization: { enabled: true }, guides: { indentation: true, bracketPairs: false }, tabSize: 4, insertSpaces: true,
-  quickSuggestions: { other: true, comments: false, strings: false }, suggestOnTriggerCharacters: true, wordBasedSuggestions: 'currentDocument',
+  quickSuggestions: { other: true, comments: false, strings: false }, suggestOnTriggerCharacters: true, wordBasedSuggestions: 'off',
   scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 }, overviewRulerLanes: 0, hideCursorInOverviewRuler: true,
   glyphMargin: true, folding: true, renderWhitespace: 'none', mouseWheelZoom: true, fixedOverflowWidgets: true,
 };
@@ -233,6 +368,8 @@ export function EditorView({ visible }) {
       loadedProject = S.project;
       for (const { model } of models.values()) model.dispose();
       models.clear();
+      diagTimers.forEach(clearTimeout); diagTimers.clear(); diagState.clear();
+      if (S.project) api.post(`/api/projects/${enc(S.project)}/code/open`).catch(() => {}); // warm Roslyn up in the background
       current = null;
       if (editor) editor.setModel(null);
     }

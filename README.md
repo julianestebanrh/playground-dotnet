@@ -7,6 +7,7 @@ performance metrics: benchmarks, allocations, GC, JIT, and every SQL command you
 - **Any SDK.** Uses the SDKs already on your machine, or installs one (official `dotnet-install` script, no admin rights) into the app's own folder.
 - **NuGet built in.** Search nuget.org, pick a version, add it. The restore is validated immediately; a bad package never breaks the project.
 - **Databases without setup.** SQLite works out of the box (`Pg.SqliteConnectionString`). PostgreSQL, MySQL and SQL Server can be started as Docker containers with one click, or you can connect to any server you already have.
+- **Real C# IntelliSense.** Completion, hover docs, signature help and live error squiggles come from Roslyn, running against your project's actual references (BCL, NuGet packages, the `Pg` kit).
 - **Metrics that explain things.** `Pg.Bench` (statistically sound micro-benchmarks), `Pg.Time`, process CPU / peak memory / GC / JIT, a SQL timeline with N+1, slow-query and repeated-query warnings, and a comparison against your previous run.
 
 ## Run it
@@ -65,11 +66,13 @@ var cs = Pg.Connection("name");                                 // connection st
                           ├─ Runner           restore → build (incremental) → run, streamed as NDJSON
                           ├─ SdkService       discover / install SDKs
                           ├─ NuGetService     search, versions, add/remove
+                          ├─ CodeService      Roslyn completion / hover / signature help / diagnostics
                           └─ DbService / DockerService
 ```
 
 - The runner builds with `dotnet build --no-restore` into `.pg/bin/<config>` and caches by content hash, so unchanged code re-runs in well under a second.
 - Your program prints metric lines on a private channel; the host parses them into the UI. Nothing is injected into your process besides the `.pg/*.cs` files in your own project.
+- IntelliSense runs in-process: `dotnet msbuild -getItem:ReferencePathWithRefAssemblies` (with the project's pinned SDK) gives the exact reference assemblies, language version and implicit usings, which feed a Roslyn workspace together with your files and the editor buffer. It is cached until `app.csproj`, the restore output or the SDK changes, never executes your code, and idle workspaces are dropped after 8 minutes. Endpoints: `POST /api/projects/{name}/code/{open|complete|resolve|hover|signature|diagnostics}`.
 - The UI is vanilla ES modules (Preact + htm vendored) and Monaco, both bundled: **no build step and no internet needed** to start the app.
 
 ## Security model
@@ -95,11 +98,11 @@ What it is **not**: a sandbox. Your code runs with your user's permissions and i
 ## Tests
 
 ```bash
-dotnet test tests/Playground.Tests     # unit tests (path guard, line splitting)
-scripts/smoke.sh [template]            # end to end: security gate, create, build, run, metrics
+dotnet test tests/Playground.Tests     # unit + language-service tests (path guard, line splitting, Roslyn completion/hover/diagnostics)
+scripts/smoke.sh [template]            # end to end: security gate, create, build, run, metrics, language service
 ```
 
 ## Known limits
 
-- IntelliSense is Monaco's built-in C# tokenizer plus snippets and `Pg.*` completion; there is no Roslyn language server yet (build errors still appear in **Problems** and as editor markers).
+- IntelliSense covers completion, hover, signature help and diagnostics for C#. Not included: go to definition, find references, rename, code fixes and refactorings. The first request after opening a project takes 1-2 s (Roslyn warm-up and reference resolution, which also restores the project if needed) and the language service holds roughly 150-250 MB of memory once used. Unsaved edits in *other* files are only seen after the 700 ms autosave.
 - Windows and the Photino window on macOS were not exercised on every OS version; `--browser` mode is the fallback.
