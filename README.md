@@ -107,3 +107,7 @@ scripts/smoke.sh [template]            # end to end: security gate, create, buil
 
 - IntelliSense covers completion, hover, signature help and diagnostics for C#. Not included: go to definition, find references, rename, code fixes and refactorings. The first request after opening a project takes 1-2 s (Roslyn warm-up and reference resolution, which also restores the project if needed) and the language service holds roughly 150-250 MB of memory once used. Unsaved edits in *other* files are only seen after the 700 ms autosave.
 - Windows and the Photino window on macOS were not exercised on every OS version; `--browser` mode is the fallback.
+
+## License
+
+[MIT](LICENSE). Bundled and third-party components keep their own licenses, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
