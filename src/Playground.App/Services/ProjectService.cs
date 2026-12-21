@@ -36,11 +36,17 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,47}[A-Za-z0-9_\-]?$")]
     private static partial Regex NameRx();
 
+    // Device names Windows refuses as file or folder names (CON, NUL, COM1, "con.txt", ...).
+    [GeneratedRegex(@"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", RegexOptions.IgnoreCase)]
+    private static partial Regex ReservedRx();
+
+    static bool ValidName(string name) => NameRx().IsMatch(name) && !name.EndsWith('.') && !name.EndsWith(' ') && !ReservedRx().IsMatch(name);
+
     // ───────────────────────────── lookup ─────────────────────────────
 
     public string Dir(string name)
     {
-        if (!NameRx().IsMatch(name)) throw new ApiException(400, "Invalid project name.");
+        if (!ValidName(name)) throw new ApiException(400, "Invalid project name.");
         var dir = Path.Combine(Paths.Projects, name);
         if (!Directory.Exists(dir)) throw new ApiException(404, $"Project '{name}' not found.");
         return dir;
@@ -94,7 +100,8 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
         name = string.IsNullOrWhiteSpace(name) ? template.Name : name.Trim();
         name = Regex.Replace(name, @"[^A-Za-z0-9 _.\-]", "").Trim().Trim('.');
-        if (name.Length == 0 || !NameRx().IsMatch(name)) name = "Project";
+        if (ReservedRx().IsMatch(name)) name += "-project";
+        if (name.Length == 0 || !ValidName(name)) name = "Project";
         var unique = name;
         for (var i = 2; Directory.Exists(Path.Combine(Paths.Projects, unique)); i++) unique = $"{name}-{i}";
 
@@ -130,7 +137,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     {
         var dir = Dir(name);
         to = to.Trim();
-        if (!NameRx().IsMatch(to)) throw new ApiException(400, "Invalid project name.");
+        if (!ValidName(to)) throw new ApiException(400, "Invalid project name.");
         var target = Path.Combine(Paths.Projects, to);
         if (Directory.Exists(target)) throw new ApiException(409, "A project with that name already exists.");
         Directory.Move(dir, target);

@@ -74,7 +74,15 @@ var cs = Pg.Connection("name");                                 // connection st
 
 ## Security model
 
-The API can execute arbitrary code, so it is locked down: it only listens on loopback; each launch creates a random token that is exchanged for an `HttpOnly`, `SameSite=Strict` cookie; the `Host` header must be loopback and non-GET requests must carry a loopback `Origin` (blocks DNS rebinding and cross-site requests); file APIs refuse paths that leave the project folder. Saved connection strings are stored in plain text in `.data/connections.json` — use throw-away credentials for local containers.
+The API can execute arbitrary code, so it is locked down:
+
+- It only listens on `127.0.0.1`. Each launch creates a random token that is exchanged for an `HttpOnly`, `SameSite=Strict` cookie.
+- The `Host` header must be loopback and every non-GET request must carry an `Origin` equal to the app's own origin (blocks DNS rebinding and cross-site requests; CORS preflights are refused).
+- File APIs refuse paths that leave the project folder and never follow symlinks or junctions. Project names are sanitized (no separators, no Windows device names).
+- `.data/connections.json` is stored with mode `0600` (plain text on Windows: use throw-away credentials for local containers).
+- A user program only receives the connections linked to its own project (`PG_CONN_*`), never the whole list, and a clean MSBuild environment. Stop and the time limit (120 s by default) kill the whole process tree; output is capped at 4 MB.
+
+What it is **not**: a sandbox. Your code runs with your user's permissions and inherits your environment, exactly like running `dotnet run` in a terminal. Only run code you trust.
 
 ## Where things live
 

@@ -61,7 +61,7 @@ public sealed partial class DbService(ProjectService projects)
     void Persist(List<ConnectionInfo> list)
     {
         lock (Gate)
-            File.WriteAllText(Paths.ConnectionsFile, JsonSerializer.Serialize(list, new JsonSerializerOptions(Net.Json) { WriteIndented = true }));
+            Paths.WriteSecret(Paths.ConnectionsFile, JsonSerializer.Serialize(list, new JsonSerializerOptions(Net.Json) { WriteIndented = true }));
     }
 
     public ConnectionInfo Add(string name, string provider, string connectionString, DockerInfo? docker = null)
