@@ -7,6 +7,8 @@
     <AssemblyName>PlaygroundDotNet</AssemblyName>
     <RootNamespace>Playground.App</RootNamespace>
     <InvariantGlobalization>false</InvariantGlobalization>
+    <!-- Sdk.Web turns Server GC on; a desktop app on a many-core laptop would reserve one heap per core (~85 MB more with IntelliSense). -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
     <TieredPGO>true</TieredPGO>
     <TieredCompilationQuickJitForLoops>true</TieredCompilationQuickJitForLoops>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>

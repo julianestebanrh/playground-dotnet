@@ -22,12 +22,13 @@ scripts/dev.sh --browser       # same UI in your normal browser, handy for UI wo
 Self-contained builds (no .NET needed to launch the app itself):
 
 ```bash
-scripts/build-mac.sh           # dist/<rid>/Playground .NET.app + zip   (osx-arm64 or osx-x64)
+scripts/build-mac.sh           # dist/<rid>/Playground .NET.app + zip, for this Mac's architecture
+scripts/build-mac.sh osx-x64   # Intel build (can be cross-built on Apple Silicon); osx-arm64 for Apple Silicon
 pwsh scripts/build-win.ps1     # dist/win-x64/app/PlaygroundDotNet.exe + zip
 ```
 
 The mac bundle is ad-hoc signed, not notarized: on first launch use right-click → Open, or run
-`xattr -dr com.apple.quarantine "Playground .NET.app"` after downloading it.
+`xattr -dr com.apple.quarantine "Playground .NET.app"` after downloading it. Apple Silicon needs the `osx-arm64` zip and Intel Macs the `osx-x64` one (the bundles are thin, not universal).
 
 ## Using it
 
