@@ -81,8 +81,17 @@ if (browserMode)
 
 try
 {
+    // Photino's default user agent is "Photino WebView". Monaco picks its keybindings from it, so without
+    // an OS token it assumes Linux/Windows (Ctrl+Z / Ctrl+A) even on macOS (where users press Cmd+Z / Cmd+A).
+    var userAgent = OperatingSystem.IsMacOS()
+        ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) PlaygroundDotNet"
+        : OperatingSystem.IsWindows()
+            ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) PlaygroundDotNet"
+            : "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) PlaygroundDotNet";
+
     var window = new PhotinoWindow()
         .SetTitle("Playground .NET")
+        .SetUserAgent(userAgent)
         .SetUseOsDefaultSize(false)
         .SetSize(new Size(1480, 920))
         .SetMinSize(1000, 640)
