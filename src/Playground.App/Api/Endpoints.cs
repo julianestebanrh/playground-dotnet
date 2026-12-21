@@ -19,6 +19,7 @@ public static class Endpoints
         var runner = app.Services.GetRequiredService<Runner>();
         var db = app.Services.GetRequiredService<DbService>();
         var docker = app.Services.GetRequiredService<DockerService>();
+        var code = app.Services.GetRequiredService<CodeService>();
 
         var api = app.MapGroup("/api");
 
@@ -123,6 +124,20 @@ public static class Endpoints
         });
 
         // ───────────────────────── run ─────────────────────────
+
+        // ───────────────────────── C# language services (Roslyn) ─────────────────────────
+
+        api.MapPost("/projects/{name}/code/open", (string name) => new { ok = code.Open(name) });
+        api.MapPost("/projects/{name}/code/complete", async (string name, CodeRequest r, CancellationToken ct) =>
+            await code.CompleteAsync(name, r.Path ?? "", r.Text ?? "", r.Offset, r.Trigger, ct));
+        api.MapPost("/projects/{name}/code/resolve", async (string name, ResolveRequest r, CancellationToken ct) =>
+            await code.ResolveAsync(name, r.Rid, r.Index, ct));
+        api.MapPost("/projects/{name}/code/hover", async (string name, CodeRequest r, CancellationToken ct) =>
+            await code.HoverAsync(name, r.Path ?? "", r.Text ?? "", r.Offset, ct));
+        api.MapPost("/projects/{name}/code/signature", async (string name, CodeRequest r, CancellationToken ct) =>
+            await code.SignatureAsync(name, r.Path ?? "", r.Text ?? "", r.Offset, ct));
+        api.MapPost("/projects/{name}/code/diagnostics", async (string name, CodeRequest r, CancellationToken ct) =>
+            await code.DiagnosticsAsync(name, r.Path ?? "", r.Text ?? "", ct));
 
         api.MapPost("/projects/{name}/run", async (HttpContext ctx, string name, RunRequest r) =>
         {
@@ -267,6 +282,8 @@ public sealed record RevealRequest(string? Project);
 public sealed record CreateProject(string? Name, string? Template, string? Sdk);
 public sealed record RenameRequest(string To);
 public sealed record FileWrite(string Path, string? Content);
+public sealed record CodeRequest(string? Path, string? Text, int Offset, string? Trigger);
+public sealed record ResolveRequest(int Rid, int Index);
 public sealed record FileRename(string From, string To);
 public sealed record AddPackage(string Id, string? Version);
 public sealed record RunRequest(string? Config, int? TimeoutSec, bool Rebuild);

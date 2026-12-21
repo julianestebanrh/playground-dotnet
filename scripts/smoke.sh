@@ -32,4 +32,19 @@ events="$(api -N -X POST "$base/api/projects/smoke/run" -d '{}')"
 echo "$events" | grep -q '"t":"done","ok":true' && ok "build + run succeeded" || fail "run failed: $(echo "$events" | tail -3)"
 echo "$events" | grep -q '"k":"proc"' && ok "process metrics received" || fail "no process metrics"
 echo "$events" | grep -q '"k":"bench"\|"k":"time"' && ok "benchmark metrics received" || fail "no benchmark metrics"
+# Roslyn language services: completion (BCL + Kit), a semantic error, hover and signature help.
+text=$'var xs = new List<int>();\nxs.Ad'
+mk() { python3 -c 'import json,sys; t=sys.argv[1]; print(json.dumps({"path":"Program.cs","text":t,"offset":len(t)}))' "$1"; }
+api -X POST "$base/api/projects/smoke/code/open" >/dev/null
+for _ in $(seq 1 20); do
+  r="$(api -X POST "$base/api/projects/smoke/code/complete" -d "$(mk "$text")")"
+  echo "$r" | grep -q '"ready":true' && break; sleep 1
+done
+echo "$r" | grep -q '"label":"Add"' && ok "completion: List<int>.Add offered" || fail "completion missing Add: ${r:0:200}"
+r="$(api -X POST "$base/api/projects/smoke/code/complete" -d "$(mk $'Pg.')")"
+echo "$r" | grep -q '"label":"Bench"' && ok "completion: Pg kit visible" || fail "Pg.Bench missing: ${r:0:200}"
+r="$(api -X POST "$base/api/projects/smoke/code/diagnostics" -d "$(mk $'int x = \"s\";')")"
+echo "$r" | grep -q 'CS0029' && ok "diagnostics: type error reported" || fail "no CS0029: ${r:0:200}"
+r="$(api -X POST "$base/api/projects/smoke/code/signature" -d "$(mk $'Math.Max(1, ')")"
+echo "$r" | grep -q '"activeParam":1' && ok "signature help: second parameter active" || fail "bad signature help: ${r:0:200}"
 echo "All smoke checks passed."

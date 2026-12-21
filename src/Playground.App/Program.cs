@@ -34,6 +34,7 @@ builder.Services.AddSingleton<NuGetService>();
 builder.Services.AddSingleton<ProjectService>();
 builder.Services.AddSingleton<DbService>();
 builder.Services.AddSingleton<DockerService>();
+builder.Services.AddSingleton<CodeService>();
 builder.Services.AddSingleton<Runner>();
 
 var app = builder.Build();
