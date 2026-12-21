@@ -514,7 +514,7 @@ public sealed class CodeService(ProjectService projects, SdkService sdks)
                 var sigs = group.Select(ToSignature).ToList();
                 var active = info.Symbol is IMethodSymbol sel
                     ? group.FindIndex(g => SymbolEqualityComparer.Default.Equals(g, sel))
-                    : group.FindIndex(g => g.Parameters.Length > activeParam || g.Parameters.LastOrDefault()?.IsParams == true);
+                    : BestOverload(model, group, args, activeParam, ct);
                 active = Math.Max(0, active);
                 return new SignatureResult(sigs, active, activeParam);
             }
@@ -522,6 +522,66 @@ public sealed class CodeService(ProjectService projects, SdkService sdks)
         }
         finally { s.Ctx.Gate.Release(); }
     }
+
+    /// <summary>
+    /// Picks the overload to highlight while the call is still incomplete (so the compiler has no single answer):
+    /// the one whose parameters accept the arguments typed so far, preferring exact type matches, then fewer parameters.
+    /// Falls back to the first overload that has room for the argument being typed.
+    /// </summary>
+    static int BestOverload(SemanticModel model, List<IMethodSymbol> group, ArgumentListSyntax args, int activeParam, CancellationToken ct)
+    {
+        var given = new List<ITypeSymbol?>();
+        foreach (var a in args.Arguments)
+        {
+            if (a.NameColon is not null || a.Expression.IsMissing) { given.Add(null); continue; }
+            given.Add(model.GetTypeInfo(a.Expression, ct).Type);
+        }
+
+        static ITypeSymbol? ParamType(IMethodSymbol m, int i)
+        {
+            if (i < m.Parameters.Length)
+            {
+                var p = m.Parameters[i];
+                return p.IsParams && p.Type is IArrayTypeSymbol arr && i == m.Parameters.Length - 1 ? arr.ElementType : p.Type;
+            }
+            return m.Parameters.LastOrDefault() is { IsParams: true, Type: IArrayTypeSymbol last } ? last.ElementType : null;
+        }
+
+        var best = -1;
+        (int Exact, int Params) bestScore = default;
+        for (var i = 0; i < group.Count; i++)
+        {
+            var m = group[i];
+            var ok = true;
+            var exact = 0;
+            for (var a = 0; a < given.Count && ok; a++)
+            {
+                var type = given[a];
+                if (type is null || type.TypeKind == TypeKind.Error) continue;
+                var pt = ParamType(m, a);
+                if (pt is null) { ok = false; break; }
+                if (HasTypeParameter(pt)) continue; // generic parameter: any argument may fit, nothing to compare
+                if (SymbolEqualityComparer.Default.Equals(type, pt)) exact++;
+                else if (!model.Compilation.ClassifyConversion(type, pt).IsImplicit) ok = false;
+            }
+            if (!ok) continue;
+            if (m.Parameters.Length <= activeParam && m.Parameters.LastOrDefault()?.IsParams != true) continue;
+            if (best < 0 || exact > bestScore.Exact || (exact == bestScore.Exact && m.Parameters.Length < bestScore.Params))
+            {
+                best = i;
+                bestScore = (exact, m.Parameters.Length);
+            }
+        }
+        return best >= 0 ? best : group.FindIndex(g => g.Parameters.Length > activeParam || g.Parameters.LastOrDefault()?.IsParams == true);
+    }
+
+    static bool HasTypeParameter(ITypeSymbol t) => t switch
+    {
+        ITypeParameterSymbol => true,
+        IArrayTypeSymbol a => HasTypeParameter(a.ElementType),
+        INamedTypeSymbol n => n.TypeArguments.Any(HasTypeParameter),
+        _ => false,
+    };
 
     static SignatureDto ToSignature(IMethodSymbol m)
     {

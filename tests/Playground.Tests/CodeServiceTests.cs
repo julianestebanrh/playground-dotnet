@@ -123,6 +123,21 @@ public class CodeServiceTests : IAsyncLifetime
         Assert.All(r.Signatures, s => Assert.Equal(2, s.Params.Count));
     }
 
+    [Theory]
+    [InlineData("Math.Max(1, ", "int Max(int val1, int val2)")]
+    [InlineData("Math.Max(1.5, ", "double Max(double val1, double val2)")]
+    [InlineData("Math.Max(1L, ", "long Max(long val1, long val2)")]
+    [InlineData("Math.Max(2m, ", "decimal Max(decimal val1, decimal val2)")]
+    [InlineData("Math.Max(", "byte Max(byte val1, byte val2)")] // nothing typed yet: the first overload is as good as any
+    public async Task Signature_help_highlights_the_overload_that_fits_the_arguments_typed_so_far(string text, string expected)
+    {
+        if (!HasSdk) return;
+        await Complete("//warm up\n");
+        var r = await code.SignatureAsync(name, "Program.cs", text, text.Length, CancellationToken.None);
+        Assert.NotNull(r);
+        Assert.Equal(expected, r!.Signatures[r.Active].Label);
+    }
+
     [Fact]
     public async Task Rejects_paths_outside_the_project_and_non_csharp_files()
     {
