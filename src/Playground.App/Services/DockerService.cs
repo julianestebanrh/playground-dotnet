@@ -109,14 +109,22 @@ public sealed partial class DockerService(DbService db)
         string? lastError = null;
         while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
         {
-            var t = await db.TestRawAsync(kind, cs, ct);
+            // SQL Server has no MSSQL_DATABASE: probe through master, the playground database is created below.
+            var t = await db.TestRawAsync(kind, kind == "sqlserver" ? cs.Replace("Database=playground", "Database=master") : cs, ct);
             if (t.Ok) { log($"Ready ({t.Version}).\n"); break; }
             lastError = t.Error;
             await Task.Delay(1500, ct);
         }
         if (DateTime.UtcNow >= deadline) log($"The container is running but did not answer yet ({lastError}). You can retry the connection test in a moment.\n");
 
-        return db.Add(name, kind, cs, new DockerInfo { Container = container, Image = spec.Image, Port = port, Kind = kind });
+        var info = db.Add(name, kind, cs, new DockerInfo { Container = container, Image = spec.Image, Port = port, Kind = kind });
+        if (kind == "sqlserver" && DateTime.UtcNow < deadline)
+        {
+            // Templates call EnsureDeleted/EnsureCreated on the connection's database: never let that be master.
+            var error = await db.ExecRawAsync(kind, cs.Replace("Database=playground", "Database=master"), "IF DB_ID('playground') IS NULL CREATE DATABASE playground", ct);
+            if (error is not null) log($"Could not create the 'playground' database: {error}\n");
+        }
+        return info;
     }
 
     public async Task<(bool Ok, string Output)> ActAsync(string container, string action, CancellationToken ct)

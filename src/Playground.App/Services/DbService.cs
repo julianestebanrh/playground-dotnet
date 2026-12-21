@@ -164,6 +164,22 @@ public sealed partial class DbService(ProjectService projects)
         }
     }
 
+    /// <summary>Runs one statement against an unsaved connection string. Returns an error message, or null on success.</summary>
+    public async Task<string?> ExecRawAsync(string provider, string connectionString, string sql, CancellationToken ct)
+    {
+        try
+        {
+            await using var conn = Create(provider, connectionString);
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.CommandTimeout = 30;
+            await cmd.ExecuteNonQueryAsync(ct);
+            return null;
+        }
+        catch (Exception ex) { return ex.Message.Split('\n')[0]; }
+    }
+
     // ───────────────────────────── SQL console ─────────────────────────────
 
     public async Task<QueryResult> QueryAsync(string id, string sql, int maxRows, CancellationToken ct)
@@ -309,7 +325,7 @@ public sealed partial class DbService(ProjectService projects)
     {
         "postgres" => $"Host=127.0.0.1;Port={port};Database=playground;Username=postgres;Password={password}",
         "mysql" => $"Server=127.0.0.1;Port={port};Database=playground;User=root;Password={password}",
-        "sqlserver" => $"Server=127.0.0.1,{port};Database=master;User Id=sa;Password={password};TrustServerCertificate=True;Encrypt=False",
+        "sqlserver" => $"Server=127.0.0.1,{port};Database=playground;User Id=sa;Password={password};TrustServerCertificate=True;Encrypt=False",
         _ => throw new ApiException(400, "Unknown database kind."),
     };
 }
