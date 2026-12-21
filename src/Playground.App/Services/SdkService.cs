@@ -193,11 +193,94 @@ public sealed partial class SdkService
         await File.WriteAllTextAsync(path, text, ct);
     }
 
+    /// <summary>
+    /// What an installed SDK brings along besides its own folder: the runtime it bundles and the name of its workload
+    /// manifest folder ("10.0.300" for a stable SDK, "11.0.100-preview.3" for a preview).
+    /// </summary>
+    sealed record Layout(string? Runtime, string ManifestKey);
+
+    [GeneratedRegex(@"<BundledNETCoreAppPackageVersion>\s*([^<\s]+)\s*</BundledNETCoreAppPackageVersion>")]
+    private static partial Regex BundledRuntimeRx();
+
+    [GeneratedRegex(@"^[0-9A-Za-z][0-9A-Za-z.+\-]*$")]
+    private static partial Regex SafeNameRx();
+
+    static Layout ReadLayout(string sdkDir)
+    {
+        var version = Path.GetFileName(sdkDir);
+        string? runtime = null;
+        var props = Path.Combine(sdkDir, "Microsoft.NETCoreSdk.BundledVersions.props");
+        try
+        {
+            if (File.Exists(props))
+            {
+                var m = BundledRuntimeRx().Match(File.ReadAllText(props));
+                if (m.Success && SafeNameRx().IsMatch(m.Groups[1].Value)) runtime = m.Groups[1].Value;
+            }
+        }
+        catch (IOException) { /* treated as unknown: nothing beyond the SDK folder is removed */ }
+
+        var v = VersionRx().Match(version);
+        var key = version;
+        if (v.Success)
+        {
+            key = $"{v.Groups[1].Value}.{v.Groups[2].Value}.{int.Parse(v.Groups[3].Value) / 100 * 100}";
+            if (v.Groups[4].Success) key += "-" + string.Join('.', v.Groups[4].Value.TrimStart('-').Split('.').Take(2));
+        }
+        return new Layout(runtime, key);
+    }
+
+    /// <summary>
+    /// Removes an SDK that Playground installed, together with the pieces only it needed (its bundled runtime, targeting packs,
+    /// templates and workload manifests), so the disk space is really freed. Anything another installed SDK still uses stays.
+    /// System SDKs are never touched.
+    /// </summary>
     public void Uninstall(string version)
     {
         var sdk = Find(version) ?? throw new ApiException(404, "SDK not found.");
         if (!sdk.Managed) throw new ApiException(400, "Only SDKs installed by Playground can be removed here.");
-        var dir = Paths.Inside(Path.Combine(sdk.Root, "sdk"), version);
+        var sdkRoot = Path.Combine(sdk.Root, "sdk");
+        var dir = Paths.Inside(sdkRoot, version);
+        var removed = ReadLayout(dir);
         if (Directory.Exists(dir)) Directory.Delete(dir, true);
+
+        var remaining = Directory.Exists(sdkRoot)
+            ? Directory.EnumerateDirectories(sdkRoot).Where(d => VersionRx().IsMatch(Path.GetFileName(d))).Select(ReadLayout).ToList()
+            : [];
+
+        if (remaining.Count == 0)
+        {
+            // Last managed SDK: nothing in the private folder is needed any more.
+            foreach (var d in Directory.EnumerateDirectories(sdk.Root)) Directory.Delete(d, true);
+            foreach (var f in Directory.EnumerateFiles(sdk.Root)) File.Delete(f);
+            return;
+        }
+
+        if (removed.Runtime is { } rt && remaining.All(r => r.Runtime != rt))
+        {
+            foreach (var parent in new[] { "shared", "packs" })
+            {
+                var parentDir = Path.Combine(sdk.Root, parent);
+                if (!Directory.Exists(parentDir)) continue;
+                foreach (var component in Directory.EnumerateDirectories(parentDir)) DeleteChild(sdk.Root, component, rt);
+            }
+            DeleteChild(sdk.Root, Path.Combine(sdk.Root, "templates"), rt);
+            DeleteChild(sdk.Root, Path.Combine(sdk.Root, "host", "fxr"), rt);
+        }
+
+        if (remaining.All(r => r.ManifestKey != removed.ManifestKey))
+        {
+            DeleteChild(sdk.Root, Path.Combine(sdk.Root, "sdk-manifests"), removed.ManifestKey);
+            DeleteChild(sdk.Root, Path.Combine(sdk.Root, "metadata", "workloads"), removed.ManifestKey);
+        }
+    }
+
+    /// <summary>Deletes <c>parent/name</c> if it exists. The path is re-validated to stay inside the managed root.</summary>
+    static void DeleteChild(string root, string parent, string name)
+    {
+        var target = Path.Combine(parent, name);
+        if (!Directory.Exists(target)) return;
+        var rel = Path.GetRelativePath(root, target);
+        Directory.Delete(Paths.Inside(root, rel), true);
     }
 }
