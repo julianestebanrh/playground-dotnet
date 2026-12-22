@@ -7,6 +7,7 @@ namespace Playground.Tests;
 
 public class ArchiveTests : IDisposable
 {
+    const string Csproj = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>";
     readonly ProjectService projects = new(new SdkService(), new NuGetService());
     readonly string work = Directory.CreateTempSubdirectory("pg-zip-").FullName;
     readonly List<string> created = [];
@@ -25,7 +26,7 @@ public class ArchiveTests : IDisposable
         {
             var path = Path.Combine(dir, f);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, f == ProjectService.CsprojName ? "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>" : "x");
+            File.WriteAllText(path, f == ProjectService.CsprojName ? Csproj : "x");
         }
         File.WriteAllText(Path.Combine(dir, "playground.json"), """{"name":"N","template":"hello","sdk":"0.0.1","tfm":"net8.0","config":"Release","connections":["secret-db"]}""");
         return dir;
@@ -75,13 +76,90 @@ public class ArchiveTests : IDisposable
     [InlineData("sub/../../escape.cs")]
     public void Import_rejects_entries_that_leave_the_project_and_leaves_nothing_behind(string evil)
     {
-        var path = Zip((ProjectService.CsprojName, "<Project />"), (evil, "boom"));
+        var path = Zip((ProjectService.CsprojName, Csproj), (evil, "boom"));
 
         Assert.Equal(400, Assert.Throws<ApiException>(() => projects.Import(path)).Status);
 
         var name = Path.GetFileNameWithoutExtension(path);
         Assert.False(Directory.Exists(Path.Combine(Paths.Projects, name)));
         Assert.False(File.Exists(Path.Combine(Paths.Projects, "escape.cs")));
+    }
+
+    [Fact]
+    public void Duplicate_keeps_user_files_named_baseline_json()
+    {
+        Seed("dup-base", "baseline.json", "Data/baseline.json");
+        var copy = projects.Duplicate("dup-base").Name;
+        created.Add(copy);
+        Assert.True(File.Exists(Path.Combine(Paths.Projects, copy, "baseline.json")));
+        Assert.True(File.Exists(Path.Combine(Paths.Projects, copy, "Data", "baseline.json")));
+    }
+
+    /// <summary>Offset of a field in the first central directory record.</summary>
+    static int Central(byte[] zip, int field) => zip.AsSpan().IndexOf("PK\u0001\u0002"u8) + field;
+
+    [Fact]
+    public void Import_answers_400_for_a_damaged_zip()
+    {
+        var path = Zip((ProjectService.CsprojName, Csproj));
+        var bytes = File.ReadAllBytes(path);
+        bytes[Central(bytes, 0)] = 0;
+        File.WriteAllBytes(path, bytes);
+
+        Assert.Equal(400, Assert.Throws<ApiException>(() => projects.Import(path)).Status);
+    }
+
+    [Fact]
+    public void Import_counts_the_bytes_it_writes_instead_of_trusting_declared_sizes()
+    {
+        var path = Path.Combine(work, "bomb.zip");
+        using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+        {
+            using var big = zip.CreateEntry("big.txt", CompressionLevel.NoCompression).Open();
+            var block = new byte[1024 * 1024];
+            for (var i = 0; i < 201; i++) big.Write(block);
+        }
+        using (var zip = ZipFile.Open(path, ZipArchiveMode.Update))
+        using (var writer = new StreamWriter(zip.CreateEntry(ProjectService.CsprojName).Open()))
+            writer.Write(Csproj);
+        var bytes = File.ReadAllBytes(path);
+        bytes.AsSpan(Central(bytes, 24), 4).Clear(); // declared uncompressed size of big.txt: 0
+        File.WriteAllBytes(path, bytes);
+
+        Assert.Equal(400, Assert.Throws<ApiException>(() => projects.Import(path)).Status);
+        Assert.False(Directory.Exists(Path.Combine(Paths.Projects, "bomb")));
+    }
+
+    [Theory]
+    [InlineData("./bin/a.dll")]
+    [InlineData("./.pg/build.hash")]
+    [InlineData("src/../.git/config")]
+    public void Import_skips_build_output_however_the_entry_is_spelled(string entry)
+    {
+        var path = Zip((ProjectService.CsprojName, Csproj), (entry, "planted"));
+        var info = projects.Import(path);
+        created.Add(info.Name);
+        var target = Path.GetFullPath(Path.Combine(Paths.Projects, info.Name, entry));
+        Assert.False(File.Exists(target) && File.ReadAllText(target) == "planted");
+    }
+
+    [Fact]
+    public void Import_only_keeps_a_known_build_configuration()
+    {
+        var path = Zip((ProjectService.CsprojName, Csproj), ("playground.json", """{"config":"Evil"}"""));
+        var info = projects.Import(path);
+        created.Add(info.Name);
+        Assert.Equal("Release", info.Config);
+    }
+
+    [Fact]
+    public void Export_leaves_out_every_local_database_file()
+    {
+        Seed("export-db", "data.db-journal", "cache.sqlite3", "Program.cs");
+        var target = Path.Combine(work, "db.zip");
+        projects.Export("export-db", target);
+        using var zip = ZipFile.OpenRead(target);
+        Assert.DoesNotContain(zip.Entries, e => e.Name is "data.db-journal" or "cache.sqlite3");
     }
 
     [Fact]

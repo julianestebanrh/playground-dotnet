@@ -92,6 +92,9 @@ jobs:
         run: |
           cd dist
           sha256sum -- *.zip > SHA256SUMS.txt
+          if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)" = "false" ]; then
+            echo "::error::$GITHUB_REF_NAME is already published; its files are not replaced"; exit 1
+          fi
           # A draft, so a person reads it and decides to publish.
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" --draft --generate-notes --title "Playground .NET ${GITHUB_REF_NAME#v}"

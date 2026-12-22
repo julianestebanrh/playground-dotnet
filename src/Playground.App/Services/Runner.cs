@@ -357,7 +357,7 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
             foreach (var f in Directory.EnumerateFiles(d))
             {
                 var n = Path.GetFileName(f);
-                if (n == "playground.json" || n == "build.hash" || n == "history.jsonl" || n == "baseline.json") continue;
+                if (n == "playground.json" || n == "build.hash" || n == "history.jsonl") continue;
                 var ext = Path.GetExtension(n).ToLowerInvariant();
                 if (ext is ".db" or ".sqlite" or ".db-wal" or ".db-shm" or ".dll" or ".pdb" or ".log") continue;
                 files.Add(f);

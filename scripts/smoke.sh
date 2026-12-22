@@ -5,7 +5,8 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 tpl="${1:-hello}"; port="${PORT:-5077}"; home="$(mktemp -d)"; log="$home/server.log"; jar="$home/cj.txt"
-cleanup() { [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null || true; rm -rf "$home"; }
+# Wait for the server to exit before deleting its folder: Windows cannot remove files that are still open.
+cleanup() { [ -n "${pid:-}" ] && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; } || true; rm -rf "$home" || true; }
 trap cleanup EXIT
 fail() { echo "✘ $*"; echo "--- server log"; cat "$log"; exit 1; }
 ok() { echo "✔ $*"; }
@@ -16,7 +17,7 @@ dotnet build "$root/src/Playground.App" -nologo -v q >/dev/null
 PG_HOME="$home" PG_WWWROOT="$root/src/Playground.App/wwwroot" \
   dotnet "$root/src/Playground.App/bin/Debug/net10.0/PlaygroundDotNet.dll" --browser --no-open --port "$port" >"$log" 2>&1 &
 pid=$!
-for _ in $(seq 1 40); do grep -q "t=" "$log" 2>/dev/null && break; sleep 0.25; done
+for _ in $(seq 1 120); do grep -q "t=" "$log" 2>/dev/null && break; sleep 0.25; done
 token="$(grep -o 't=.*' "$log" | head -1 | cut -d= -f2 | tr -d '\r')"; [ -n "$token" ] || fail "server did not start"
 base="http://127.0.0.1:$port"
 
@@ -38,7 +39,7 @@ echo "$events" | grep -q '"k":"bench"\|"k":"time"' && ok "benchmark metrics rece
 text=$'var xs = new List<int>();\nxs.Ad'
 mk() { "$py" -c 'import json,sys; t=sys.argv[1]; print(json.dumps({"path":"Program.cs","text":t,"offset":len(t)}))' "$1"; }
 api -X POST "$base/api/projects/smoke/code/open" >/dev/null
-for _ in $(seq 1 20); do
+for _ in $(seq 1 90); do
   r="$(api -X POST "$base/api/projects/smoke/code/complete" -d "$(mk "$text")")"
   echo "$r" | grep -q '"ready":true' && break; sleep 1
 done

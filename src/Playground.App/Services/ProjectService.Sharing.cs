@@ -13,16 +13,26 @@ public sealed partial class ProjectService
 
     static readonly HashSet<string> NotShared = new(StringComparer.OrdinalIgnoreCase) { "bin", "obj", "node_modules", ".pg", ".git" };
 
+    // data.db, cache.sqlite3 and their -wal, -shm and -journal companions.
+    static readonly Regex LocalDatabase = new(@"\.(db|db3|sqlite|sqlite3)(-wal|-shm|-journal)?$", RegexOptions.IgnoreCase);
+
     /// <summary>Writes the project's sources. Build output, run history and local databases stay behind.</summary>
     public void Export(string name, string target)
     {
-        var dir = Dir(name);
+        var files = Shareable(Dir(name), "").ToList();
+        if (files.Count > MaxImportEntries || files.Sum(f => new FileInfo(f.Path).Length) > MaxImportBytes)
+            throw new ApiException(400, "That project is too large to export: it could not be imported back.");
+
         var partial = target + ".partial";
-        File.Delete(partial);
-        using (var zip = ZipFile.Open(partial, ZipArchiveMode.Create))
-            foreach (var (path, entry) in Shareable(dir, ""))
-                zip.CreateEntryFromFile(path, entry);
-        File.Move(partial, target, overwrite: true);
+        try
+        {
+            File.Delete(partial);
+            using (var zip = ZipFile.Open(partial, ZipArchiveMode.Create))
+                foreach (var (path, entry) in files)
+                    zip.CreateEntryFromFile(path, entry);
+            File.Move(partial, target, overwrite: true);
+        }
+        finally { File.Delete(partial); }
     }
 
     static IEnumerable<(string Path, string Entry)> Shareable(string dir, string prefix)
@@ -30,8 +40,7 @@ public sealed partial class ProjectService
         foreach (var file in Directory.EnumerateFiles(dir))
         {
             var n = Path.GetFileName(file);
-            var ext = Path.GetExtension(n).ToLowerInvariant();
-            if (ext is ".db" or ".sqlite" or ".db-wal" or ".db-shm") continue;
+            if (LocalDatabase.IsMatch(n)) continue;
             if (new FileInfo(file).LinkTarget is not null) continue; // would pack a file from outside the project
             yield return (file, prefix + n);
         }
@@ -50,14 +59,11 @@ public sealed partial class ProjectService
     public ProjectInfo Import(string zipPath)
     {
         if (!File.Exists(zipPath)) throw new ApiException(404, "There is no file at that path.");
-        ZipArchive zip;
-        try { zip = ZipFile.OpenRead(zipPath); }
-        catch (InvalidDataException) { throw new ApiException(400, "That file is not a zip archive."); }
-
-        using (zip)
+        string? dir = null;
+        try
         {
-            if (zip.Entries.Count > MaxImportEntries || zip.Entries.Sum(e => e.Length) > MaxImportBytes)
-                throw new ApiException(400, "That archive is too large to be a playground project.");
+            using var zip = ZipFile.OpenRead(zipPath);
+            if (zip.Entries.Count > MaxImportEntries) throw TooLarge();
             if (zip.GetEntry(CsprojName) is null)
                 throw new ApiException(400, $"Not a playground export: {CsprojName} is missing at the top of the zip.");
 
@@ -66,29 +72,49 @@ public sealed partial class ProjectService
             if (name.Length > 40) name = name[..40].Trim();
             if (!ValidName(name)) name = "Imported";
             var unique = name;
-            for (var i = 2; Directory.Exists(Path.Combine(Paths.Projects, unique)); i++) unique = $"{name}-{i}";
+            for (var i = 2; Path.Exists(Path.Combine(Paths.Projects, unique)); i++) unique = $"{name}-{i}";
 
-            var dir = Path.Combine(Paths.Projects, unique);
+            dir = Path.Combine(Paths.Projects, unique);
             Directory.CreateDirectory(dir);
-            try
+            var left = MaxImportBytes;
+            foreach (var entry in zip.Entries)
             {
-                foreach (var entry in zip.Entries)
-                {
-                    if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\')) continue;
-                    if (NotShared.Contains(entry.FullName.Split('/', '\\')[0])) continue;
-                    var target = Paths.Inside(dir, entry.FullName);
-                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                    entry.ExtractToFile(target, overwrite: false);
-                }
-                return Adopt(dir, unique);
+                if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\')) continue;
+                var target = Paths.Inside(dir, entry.FullName);
+                if (Path.GetRelativePath(dir, target).Split(Path.DirectorySeparatorChar).Any(NotShared.Contains)) continue;
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                left -= Extract(entry, target, left);
             }
-            catch (Exception ex)
-            {
-                Directory.Delete(dir, true);
-                if (ex is ApiException) throw;
-                throw new ApiException(400, "Could not import that project: " + ex.Message);
-            }
+            var info = Adopt(dir, unique);
+            dir = null; // the import succeeded: keep the folder
+            return info;
         }
+        catch (Exception ex) when (ex is not ApiException)
+        {
+            throw new ApiException(400, "Could not import that zip: " + ex.Message);
+        }
+        finally
+        {
+            if (dir is not null && Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    static ApiException TooLarge() => new(400, "That archive is too large to be a playground project.");
+
+    /// <summary>Writes one entry and returns its real size. The sizes declared in a zip are not to be trusted.</summary>
+    static long Extract(ZipArchiveEntry entry, string target, long limit)
+    {
+        using var source = entry.Open();
+        using var file = new FileStream(target, FileMode.CreateNew);
+        var buffer = new byte[81920];
+        long written = 0;
+        int read;
+        while ((read = source.Read(buffer)) > 0)
+        {
+            if ((written += read) > limit) throw TooLarge();
+            file.Write(buffer, 0, read);
+        }
+        return written;
     }
 
     /// <summary>Makes extracted files a project of this machine: new name, no linked databases, an SDK that exists here.</summary>
@@ -98,6 +124,7 @@ public sealed partial class ProjectService
         var info = File.Exists(meta) ? JsonSerializer.Deserialize<ProjectInfo>(File.ReadAllText(meta), Net.Json) ?? new ProjectInfo() : new ProjectInfo();
         info.Name = name;
         info.Connections = [];
+        if (info.Config is not ("Release" or "Debug")) info.Config = "Release";
         info.Created = DateTime.UtcNow;
         if (sdks.Find(info.Sdk) is null && sdks.Default() is { } sdk)
         {
