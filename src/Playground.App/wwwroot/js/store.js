@@ -92,6 +92,7 @@ export async function boot() {
     const last = prefs.get('pg.last', null);
     const target = projects.find((p) => p.name === last) || projects[0];
     if (target) await openProject(target.name);
+    if (S.view === 'dbs') refreshDatabases(); // a restored view gets no click to load it
   } catch (e) {
     set({ ready: true, error: e.message });
   }
@@ -143,10 +144,10 @@ export async function deleteProject(name) {
   if (!ok) return;
   try {
     await api.del(`/api/projects/${enc(name)}`);
+    prefs.set(`pg.tabs.${name}`, null);
     await refreshProjects();
     if (S.project === name) {
       prefs.set('pg.last', null);
-      prefs.set(`pg.tabs.${name}`, null);
       set({ project: null, info: null, files: [], packages: [], tabs: [], active: null, run: freshRun(), history: [] });
       if (S.projects[0]) await openProject(S.projects[0].name);
     }
