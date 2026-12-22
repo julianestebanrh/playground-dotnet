@@ -1,8 +1,9 @@
 // Bottom panels: Output, Metrics, Queries, Tables, Problems.
 import { html, icon, cx, useRef, useEffect, useState, useMemo, fmtNs, fmtMs, fmtBytes, fmtRate, fmtInt } from './ui.js';
-import { S, set, notify, run, sendInput, toast } from './store.js';
+import { S, set, notify, run, sendInput, toast, pinBaseline } from './store.js';
 import { gotoLocation } from './editor.js';
 import { loadMonaco } from './editor.js';
+import { keyOf, baselineFor, snapshot, change } from './compare.js';
 
 // ═════════════════════════ Output ═════════════════════════
 function Step({ name, label, phase, active }) {
@@ -73,14 +74,16 @@ export function ProblemsPanel() {
 }
 
 // ═════════════════════════ Metrics ═════════════════════════
-const keyOf = (b) => `${b.group || ''}|${b.name}`;
-
-function Delta({ cur, prev }) {
-  if (prev == null || !prev) return null;
-  const pct = (cur - prev) / prev * 100;
-  if (Math.abs(pct) < 8) return html`<span class="delta flat" title="vs previous run">≈ same</span>`;
-  return html`<span class=${cx('delta', pct > 0 ? 'up' : 'down')} title=${`vs previous run (${fmtNs(prev)})`}>${pct > 0 ? '▲' : '▼'} ${Math.abs(pct).toFixed(0)}%</span>`;
+// Differences against the baseline run; "up" is worse for both time and allocations.
+function Delta({ cur, base, field, fmt }) {
+  const c = base && change(cur, base[field]);
+  if (!c) return null;
+  const vs = `vs ${base.pinned ? 'pinned baseline' : 'run'} of ${fmtWhen(base.at)} (${fmt(base[field])})`;
+  if (c.dir === 'same') return html`<span class="delta flat" title=${vs}>≈ same</span>`;
+  return html`<span class=${cx('delta', c.dir)} title=${vs}>${c.dir === 'up' ? '▲' : '▼'} ${c.pct === null ? 'new' : `${c.pct.toFixed(0)}%`}</span>`;
 }
+
+const fmtWhen = (at) => new Date(at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
 function copyMarkdown(groups) {
   const lines = [];
@@ -119,8 +122,12 @@ export function MetricsPanel() {
   }
 
   const debug = r.env && r.env.optimized === false || r.meta?.config === 'Debug';
-  const done = r.done, p = r.proc, prev = r.prev;
-  const prevMap = new Map((prev?.benches || []).map((b) => [`${b.group || ''}|${b.name}`, b]));
+  const done = r.done, p = r.proc;
+  const config = r.meta?.config;
+  const pinned = S.baseline;
+  const earlier = r.earlier || [];
+  const baselines = new Map(r.benches.map((b) => [keyOf(b), baselineFor(earlier, keyOf(b), config, pinned)]));
+  const compared = [...baselines.values()].find(Boolean);
 
   const groups = useMemo(() => {
     const m = new Map();
@@ -149,7 +156,11 @@ export function MetricsPanel() {
 
     ${groups.length > 0 && html`<div>
       <div class="h">Benchmarks <span class="sub">steady state · median of ${groups[0][1][0].samples}+ samples</span>
-        <span class="grow"></span><button class="btn sm ghost" onClick=${() => copyMarkdown(groups)}>${icon('copy', 13)} Copy as Markdown</button></div>
+        <span class="grow"></span>
+        ${compared && html`<span class="sub">${compared.pinned ? 'vs pinned baseline' : 'vs previous run'} · ${fmtWhen(compared.at)} · SDK ${compared.sdk}</span>`}
+        ${pinned && html`<button class="btn sm ghost" onClick=${() => pinBaseline(null)}>Unpin baseline</button>`}
+        ${done && html`<button class="btn sm ghost" title="Compare later runs with this one" onClick=${() => pinBaseline(snapshot({ at: new Date().toISOString(), config, sdk: r.meta?.sdk }, r.benches))}>Pin as baseline</button>`}
+        <button class="btn sm ghost" onClick=${() => copyMarkdown(groups)}>${icon('copy', 13)} Copy as Markdown</button></div>
       <div class="col" style="gap:12px">${groups.map(([g, items]) => {
         const best = Math.min(...items.map((b) => b.medianNs));
         const worst = Math.max(...items.map((b) => b.medianNs));
@@ -159,15 +170,15 @@ export function MetricsPanel() {
           <tbody>${items.map((b) => {
             const ratio = b.medianNs / best;
             const isBest = items.length > 1 && b.medianNs === best;
-            const pv = prevMap.get(keyOf(b));
+            const base = baselines.get(keyOf(b));
             return html`<tr key=${b.name}>
               <td><span class="sel">${b.name}</span>${items.length > 1 && (isBest ? html` <span class="pill ok" style="margin-left:6px">fastest</span>` : ratio >= 1.15 ? html` <span class="pill warn" style="margin-left:6px">${ratio.toFixed(ratio < 10 ? 2 : 0)}× slower</span>` : null)}</td>
               <td class="barcell"><div class=${cx('bar', isBest && 'best', ratio > 3 && 'slow')}><i style=${{ width: `${Math.max(2, b.medianNs / worst * 100)}%` }}></i></div></td>
-              <td><b>${fmtNs(b.medianNs)}</b><${Delta} cur=${b.meanNs} prev=${pv?.mean} /></td>
+              <td><b>${fmtNs(b.medianNs)}</b><${Delta} cur=${b.meanNs} base=${base} field="mean" fmt=${fmtNs} /></td>
               <td class="t2">${fmtNs(b.meanNs)} <span class="muted">± ${fmtNs(b.stdDevNs)}</span>${b.meanNs > 0 && b.stdDevNs / b.meanNs > 0.2 ? html` <span class="warn" title="High variance: close other apps or increase the budget">⚠</span>` : null}</td>
               <td class="t2">${fmtNs(b.p95Ns)}</td>
               <td class="t2">${fmtRate(b.opsPerSec)}</td>
-              <td class=${b.allocBytesPerOp > 1024 * 100 ? 'warn' : 't2'}>${fmtBytes(b.allocBytesPerOp)}</td>
+              <td class=${b.allocBytesPerOp > 1024 * 100 ? 'warn' : 't2'}>${fmtBytes(b.allocBytesPerOp)}<${Delta} cur=${b.allocBytesPerOp} base=${base} field="alloc" fmt=${fmtBytes} /></td>
               <td class="t2">${b.gen0}/${b.gen1}/${b.gen2}</td>
             </tr>`;
           })}</tbody></table>

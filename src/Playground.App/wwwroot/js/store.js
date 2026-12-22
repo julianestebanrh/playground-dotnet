@@ -9,7 +9,7 @@ const LS = {
 };
 
 export function freshRun() {
-  return { status: 'idle', phases: {}, meta: null, out: [], diags: [], env: null, benches: [], times: [], tables: [], sqls: [], proc: null, done: null, startedAt: 0, userTab: false, seq: 0, prev: null };
+  return { status: 'idle', phases: {}, meta: null, out: [], diags: [], env: null, benches: [], times: [], tables: [], sqls: [], proc: null, done: null, startedAt: 0, userTab: false, seq: 0, earlier: [] };
 }
 
 export const S = {
@@ -20,7 +20,7 @@ export const S = {
   view: LS.get('pg.view', 'files'), sidebarOpen: LS.get('pg.sidebarOpen', true),
   sidebarW: LS.get('pg.sidebarW', 300), bottomH: LS.get('pg.bottomH', 320),
   bottom: 'output', bottomState: 'open',
-  run: freshRun(), history: [],
+  run: freshRun(), history: [], baseline: null,
   theme: LS.get('pg.theme', matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
   dialog: null, palette: false, toasts: [],
   connections: [], docker: null, containers: [], dockerKinds: [],
@@ -105,7 +105,8 @@ export async function refreshProjects() { set({ projects: await api.get('/api/pr
 
 export async function openProject(name) {
   try {
-    const [p, history] = await Promise.all([api.get(`/api/projects/${enc(name)}`), api.get(`/api/projects/${enc(name)}/history`)]);
+    const [p, history, { baseline }] = await Promise.all([api.get(`/api/projects/${enc(name)}`), api.get(`/api/projects/${enc(name)}/history`),
+      api.get(`/api/projects/${enc(name)}/baseline`)]);
     const saved = LS.get(`pg.tabs.${name}`, null);
     const paths = new Set(p.files.map((f) => f.path));
     let tabs = (saved?.tabs || []).filter((t) => t.kind === 'sql' || paths.has(t.path));
@@ -115,7 +116,7 @@ export async function openProject(name) {
     }
     const active = tabs.find((t) => t.id === saved?.active)?.id || tabs[0]?.id || null;
     LS.set('pg.last', name);
-    set({ project: name, info: p.info, files: p.files, packages: p.packages, tabs, active, dirty: {}, run: { ...freshRun(), prev: history.at(-1) || null }, history });
+    set({ project: name, info: p.info, files: p.files, packages: p.packages, tabs, active, dirty: {}, run: freshRun(), history, baseline });
     persistTabs();
     refreshConnections();
   } catch (e) { fail(e); }
@@ -300,14 +301,22 @@ export async function toggleLink(connId) {
 }
 
 // ───────────── run ─────────────
+export async function pinBaseline(baseline) {
+  try {
+    await api.put(`/api/projects/${enc(S.project)}/baseline`, { baseline });
+    set({ baseline });
+    toast(baseline ? 'This run is now the baseline for comparisons' : 'Comparing with the previous run again', 'ok');
+  } catch (e) { fail(e); }
+}
+
 let controller = null;
 
 export async function run(opts = {}) {
   if (!S.project) return;
   if (S.run.status === 'building' || S.run.status === 'running') return;
   await saveAll();
-  const prev = S.history.at(-1) || null;
-  S.run = { ...freshRun(), status: 'building', startedAt: performance.now(), prev };
+  // Snapshot before the run: the history fetched afterwards already contains the run being compared.
+  S.run = { ...freshRun(), status: 'building', startedAt: performance.now(), earlier: S.history };
   S.bottom = 'output';
   if (S.bottomState === 'closed') S.bottomState = 'open';
   window.__pgClearMarkers?.();

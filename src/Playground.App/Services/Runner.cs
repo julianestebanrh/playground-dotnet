@@ -315,6 +315,27 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
         return list;
     }
 
+    string BaselineFile(string project) => Path.Combine(projects.Dir(project), ".pg", "baseline.json");
+
+    /// <summary>The benchmark run the user pinned for comparisons, if any. Stored with the project, not in the browser.</summary>
+    public JsonElement? Baseline(string project)
+    {
+        var file = BaselineFile(project);
+        if (!File.Exists(file)) return null;
+        try { using var d = JsonDocument.Parse(File.ReadAllText(file)); return d.RootElement.Clone(); }
+        catch (JsonException) { return null; }
+    }
+
+    public void SetBaseline(string project, JsonElement? baseline)
+    {
+        var file = BaselineFile(project);
+        if (baseline is not { ValueKind: JsonValueKind.Object } value) { if (File.Exists(file)) File.Delete(file); return; }
+        var json = value.GetRawText();
+        if (json.Length > 256_000) throw new ApiException(400, "That baseline is too large.");
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, json);
+    }
+
     // ───────────────────────────── helpers ─────────────────────────────
 
     static readonly HashSet<string> SkipDirs = new(StringComparer.OrdinalIgnoreCase) { "bin", "obj", ".git", "node_modules" };
@@ -336,7 +357,7 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
             foreach (var f in Directory.EnumerateFiles(d))
             {
                 var n = Path.GetFileName(f);
-                if (n == "playground.json" || n == "build.hash" || n == "history.jsonl") continue;
+                if (n == "playground.json" || n == "build.hash" || n == "history.jsonl" || n == "baseline.json") continue;
                 var ext = Path.GetExtension(n).ToLowerInvariant();
                 if (ext is ".db" or ".sqlite" or ".db-wal" or ".db-shm" or ".dll" or ".pdb" or ".log") continue;
                 files.Add(f);

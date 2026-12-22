@@ -73,6 +73,8 @@ public static class Endpoints
         api.MapPost("/projects/{name}/clean", (string name) => { projects.Clean(name); return Results.NoContent(); });
         api.MapPut("/projects/{name}/settings", (string name, ProjectService.SettingsPatch p) => projects.UpdateSettings(name, p));
         api.MapGet("/projects/{name}/history", (string name) => runner.History(name));
+        api.MapGet("/projects/{name}/baseline", (string name) => new { baseline = runner.Baseline(name) });
+        api.MapPut("/projects/{name}/baseline", (string name, BaselineRequest r) => { runner.SetBaseline(name, r.Baseline); return Results.NoContent(); });
 
         // files
         api.MapGet("/projects/{name}/file", (string name, string path) => new { path, content = projects.Read(name, path) });
@@ -290,6 +292,7 @@ public sealed record AddPackage(string Id, string? Version);
 public sealed record RunRequest(string? Config, int? TimeoutSec, bool Rebuild);
 public sealed record StdinRequest(string? Text, bool Eof);
 public sealed record InstallSdk(string Request, bool Preview);
+public sealed record BaselineRequest(System.Text.Json.JsonElement? Baseline);
 public sealed record AddConnection(string Name, string Provider, string ConnectionString);
 public sealed record TestRequest(string? Id, string? Provider, string? ConnectionString);
 public sealed record QueryRequest(string Id, string Sql, int? MaxRows);
