@@ -83,7 +83,7 @@ function Delta({ cur, base, field, fmt }) {
   return html`<span class=${cx('delta', c.dir)} title=${vs}>${c.dir === 'up' ? '▲' : '▼'} ${c.pct === null ? 'new' : `${c.pct.toFixed(0)}%`}</span>`;
 }
 
-const fmtWhen = (at) => new Date(at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const fmtWhen = (at) => new Date(at).toLocaleString('en', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
 function copyMarkdown(groups) {
   const lines = [];

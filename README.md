@@ -9,6 +9,7 @@ performance metrics: benchmarks, allocations, GC, JIT, and every SQL command you
 - **Databases without setup.** SQLite works out of the box (`Pg.SqliteConnectionString`). PostgreSQL, MySQL and SQL Server can be started as Docker containers with one click, or you can connect to any server you already have.
 - **Real C# IntelliSense.** Completion, hover docs, signature help and live error squiggles come from Roslyn, running against your project's actual references (BCL, NuGet packages, the `Pg` kit).
 - **Format and quick fixes.** Shift+Alt+F formats the file; the light bulb (or ⌘/Ctrl + .) adds a missing `using`, implements an interface and applies Roslyn's other fixes.
+- **Share projects and stay current.** Export a project as a zip (sources only; no build output, history or local databases) and import it on another machine. The Packages view offers newer versions of installed NuGet packages.
 - **Compare benchmarks.** Each result shows the change against the previous comparable run, or against a run you pin as baseline (time and allocations).
 - **Metrics that explain things.** `Pg.Bench` (statistically sound micro-benchmarks), `Pg.Time`, process CPU / peak memory / GC / JIT, a SQL timeline with N+1, slow-query and repeated-query warnings, and a comparison against your previous run.
 
@@ -96,6 +97,7 @@ What it is **not**: a sandbox. Your code runs with your user's permissions and i
 | --- | --- |
 | Projects | `~/PlaygroundDotNet/Projects/<name>` (override with `PG_HOME`) |
 | Managed SDKs, connections, caches | `~/PlaygroundDotNet/.data` |
+| Exports made in `--browser` mode | `~/PlaygroundDotNet/Exports` (the native window asks where to save) |
 | Per-project build output and run history | `<project>/.pg` |
 
 ## Tests

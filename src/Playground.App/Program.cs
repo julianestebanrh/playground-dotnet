@@ -47,6 +47,7 @@ internal static class Program
         builder.Services.AddSingleton<DockerService>();
         builder.Services.AddSingleton<CodeService>();
         builder.Services.AddSingleton<Runner>();
+        builder.Services.AddSingleton<DesktopShell>();
 
         var app = builder.Build();
 
@@ -115,6 +116,7 @@ internal static class Program
             // macOS takes the icon from the .app bundle; the other platforms need it set on the window.
             var icon = Path.Combine(AppContext.BaseDirectory, "Assets", OperatingSystem.IsWindows() ? "icon.ico" : "icon.png");
             if (!OperatingSystem.IsMacOS() && File.Exists(icon)) window.SetIconFile(icon);
+            app.Services.GetRequiredService<DesktopShell>().Window = window;
             window.Load(launchUrl);
 
             window.WaitForClose(); // blocks the main thread until the window is closed

@@ -14,7 +14,7 @@ export function freshRun() {
 
 export const S = {
   ready: false, error: null,
-  platform: 'mac', home: '', os: '', cores: 0, sdks: [], defaultSdk: null, templates: [], projects: [],
+  platform: 'mac', desktop: false, home: '', os: '', cores: 0, sdks: [], defaultSdk: null, templates: [], projects: [],
   project: null, info: null, files: [], packages: [],
   tabs: [], active: null, dirty: {},
   view: LS.get('pg.view', 'files'), sidebarOpen: LS.get('pg.sidebarOpen', true),
@@ -92,7 +92,7 @@ export function setBottom(tab, user = true) {
 export async function boot() {
   try {
     const [state, templates, projects] = await Promise.all([api.get('/api/state'), api.get('/api/templates'), api.get('/api/projects')]);
-    set({ ready: true, platform: state.platform, home: state.home, os: state.os, cores: state.cores, sdks: state.sdks, defaultSdk: state.defaultSdk, templates, projects });
+    set({ ready: true, platform: state.platform, desktop: state.desktop, home: state.home, os: state.os, cores: state.cores, sdks: state.sdks, defaultSdk: state.defaultSdk, templates, projects });
     const last = LS.get('pg.last', null);
     const target = projects.find((p) => p.name === last) || projects[0];
     if (target) await openProject(target.name);
@@ -167,6 +167,31 @@ export async function renameProject(name) {
 
 export async function duplicateProject(name) {
   try { const info = await api.post(`/api/projects/${enc(name)}/duplicate`); await refreshProjects(); await openProject(info.name); toast(`Duplicated as “${info.name}”`, 'ok'); } catch (e) { fail(e); }
+}
+
+export async function exportProject(name) {
+  try {
+    const r = await api.post(`/api/projects/${enc(name)}/export`);
+    if (!r.cancelled) toast(`Exported to ${r.path}`, 'ok');
+  } catch (e) { fail(e); }
+}
+
+export async function importProject() {
+  const warning = 'Opening a project restores it and runs its build settings, so only import zips you trust.';
+  let path = null;
+  if (S.desktop) {
+    if (!(await confirmDialog({ title: 'Import a project', body: warning, confirm: 'Choose zip…' }))) return;
+  } else {
+    path = await promptDialog({ title: 'Import a project', label: `Path of the exported .zip. ${warning}`, confirm: 'Import' });
+    if (!path) return;
+  }
+  try {
+    const r = await api.post('/api/projects/import', { path });
+    if (r.cancelled) return;
+    await refreshProjects();
+    await openProject(r.name);
+    toast(`Imported as “${r.name}”`, 'ok');
+  } catch (e) { fail(e); }
 }
 
 export async function revealProject(name = S.project) { try { await api.post('/api/reveal', { project: name ?? null }); } catch (e) { fail(e); } }

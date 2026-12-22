@@ -49,6 +49,18 @@ public sealed partial class NuGetService
         return all;
     }
 
+    /// <summary>
+    /// The stable version worth updating to, or null. <paramref name="alignedMajor"/> pins packages that follow the
+    /// framework (EF Core, Microsoft.Extensions, …) to the project's major.
+    /// </summary>
+    public static string? NewerVersion(IReadOnlyList<string> newestFirst, string current, int? alignedMajor)
+    {
+        var at = 0;
+        while (at < newestFirst.Count && !string.Equals(newestFirst[at], current, StringComparison.OrdinalIgnoreCase)) at++;
+        if (at == newestFirst.Count) return null; // floating or unknown version
+        return newestFirst.Take(at).FirstOrDefault(v => !v.Contains('-') && (alignedMajor is not { } major || v.StartsWith(major + ".")));
+    }
+
     /// <summary>Latest stable version, preferring one whose major matches <paramref name="major"/>. Null when offline.</summary>
     public async Task<string?> LatestAsync(string id, int? major, CancellationToken ct)
     {

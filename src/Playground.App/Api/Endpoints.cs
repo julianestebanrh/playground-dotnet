@@ -25,7 +25,7 @@ public static class Endpoints
 
         // ───────────────────────── app ─────────────────────────
 
-        api.MapGet("/state", () => new
+        api.MapGet("/state", (DesktopShell shell) => new
         {
             version = "1.0.0",
             os = RuntimeInformation.OSDescription,
@@ -35,6 +35,7 @@ public static class Endpoints
             home = Paths.Home,
             defaultSdk = sdks.Default()?.Version,
             sdks = sdks.Installed(),
+            desktop = shell.Window is not null, // native file dialogs are available
         });
 
         api.MapGet("/templates", () => Templates.All.Select(t => new { t.Id, t.Name, t.Description, t.Icon, t.Tags, t.Db, packages = t.Packages.Select(p => p.Id) }));
@@ -69,6 +70,20 @@ public static class Endpoints
         });
 
         api.MapPost("/projects/{name}/rename", (string name, RenameRequest r) => projects.Rename(name, r.To));
+        // sharing: the native window uses the system file dialogs; --browser mode writes to the Exports folder and takes a path
+        api.MapPost("/projects/{name}/export", (string name, DesktopShell shell) =>
+        {
+            projects.Get(name);
+            var target = shell.Window is null ? Path.Combine(Paths.Exports, $"{name}-{DateTime.Now:yyyyMMdd-HHmmss}.zip") : shell.SaveZip(name + ".zip");
+            if (target is null) return new { cancelled = true, path = (string?)null };
+            projects.Export(name, target);
+            return new { cancelled = false, path = (string?)target };
+        });
+        api.MapPost("/projects/import", (ImportRequest r, DesktopShell shell) =>
+        {
+            var path = string.IsNullOrWhiteSpace(r.Path) ? shell.OpenZip() : r.Path.Trim().Trim('"');
+            return path is null ? Results.Ok(new { cancelled = true }) : Results.Ok(new { cancelled = false, name = projects.Import(path).Name });
+        });
         api.MapPost("/projects/{name}/duplicate", (string name) => projects.Duplicate(name));
         api.MapPost("/projects/{name}/clean", (string name) => { projects.Clean(name); return Results.NoContent(); });
         api.MapPut("/projects/{name}/settings", (string name, ProjectService.SettingsPatch p) => projects.UpdateSettings(name, p));
@@ -84,6 +99,22 @@ public static class Endpoints
         api.MapPost("/projects/{name}/file/rename", (string name, FileRename r) => { projects.RenameFile(name, r.From, r.To); return projects.Files(name); });
 
         // packages
+        api.MapGet("/projects/{name}/packages/updates", async (string name, CancellationToken ct) =>
+        {
+            var info = projects.Get(name);
+            var updates = new List<object>();
+            foreach (var package in projects.Packages(name))
+            {
+                try
+                {
+                    var latest = NuGetService.NewerVersion(await nuget.VersionsAsync(package.Id, ct), package.Version, AlignedMajor(package.Id, info));
+                    if (latest is not null) updates.Add(new { id = package.Id, latest });
+                }
+                catch (Exception ex) when (ex is HttpRequestException or ApiException || (ex is TaskCanceledException && !ct.IsCancellationRequested)) { /* offline or not on nuget.org */ }
+            }
+            return updates;
+        });
+
         api.MapPost("/projects/{name}/packages", async (string name, AddPackage r, CancellationToken ct) =>
         {
             var info = projects.Get(name);
@@ -94,9 +125,7 @@ public static class Endpoints
             var version = r.Version;
             if (string.IsNullOrWhiteSpace(version))
             {
-                var major = int.TryParse(info.Tfm.AsSpan(3, info.Tfm.IndexOf('.') - 3), out var m) ? m : (int?)null;
-                var aligned = AlignedPrefixes.Any(p => r.Id.StartsWith(p, StringComparison.OrdinalIgnoreCase));
-                version = await nuget.LatestAsync(r.Id, aligned ? major : null, ct)
+                version = await nuget.LatestAsync(r.Id, AlignedMajor(r.Id, info), ct)
                           ?? throw new ApiException(404, $"Could not find '{r.Id}' on nuget.org (are you offline?).");
             }
 
@@ -253,6 +282,10 @@ public static class Endpoints
 
     // ───────────────────────── helpers ─────────────────────────
 
+    static int? AlignedMajor(string packageId, ProjectInfo info) =>
+        AlignedPrefixes.Any(p => packageId.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+        && int.TryParse(info.Tfm.AsSpan(3, info.Tfm.IndexOf('.') - 3), out var major) ? major : null;
+
     static async Task StreamNdjson(HttpContext ctx, ChannelReader<object> reader)
     {
         ctx.Response.ContentType = "application/x-ndjson; charset=utf-8";
@@ -295,6 +328,7 @@ public sealed record FileRename(string From, string To);
 public sealed record AddPackage(string Id, string? Version);
 public sealed record RunRequest(string? Config, int? TimeoutSec, bool Rebuild);
 public sealed record StdinRequest(string? Text, bool Eof);
+public sealed record ImportRequest(string? Path);
 public sealed record InstallSdk(string Request, bool Preview);
 public sealed record BaselineRequest(System.Text.Json.JsonElement? Baseline);
 public sealed record AddConnection(string Name, string Provider, string ConnectionString);
