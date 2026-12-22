@@ -53,6 +53,14 @@ export function toast(message, kind = 'info', ms = 4200) {
 }
 const fail = (e) => toast(e.message || String(e), 'err');
 
+// Said once: the same draft would otherwise fail again on every pause in typing.
+let saveWarned = false;
+prefs.onError((e) => {
+  if (saveWarned) return;
+  saveWarned = true;
+  toast(`Not saved for next time. ${e.message}`, 'err');
+});
+
 export const confirmDialog = (opts) => new Promise((resolve) => set({ dialog: { type: 'confirm', ...opts, resolve } }));
 export const promptDialog = (opts) => new Promise((resolve) => set({ dialog: { type: 'prompt', ...opts, resolve } }));
 export function closeDialog(result) {

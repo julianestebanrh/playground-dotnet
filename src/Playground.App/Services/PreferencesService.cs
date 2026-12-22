@@ -25,7 +25,9 @@ public sealed class PreferencesService
         }
     }
 
-    /// <summary>Changes only the keys in <paramref name="patch"/>; a null value removes its key.</summary>
+    /// <summary>Changes only the keys in <paramref name="patch"/>; a null value removes its key.
+    /// SQL drafts and settings have separate size limits, so long drafts never stop the settings from being saved.
+    /// Whatever fits is written; a 413 reports that something did not.</summary>
     public void Update(Dictionary<string, JsonElement> patch)
     {
         if (patch.Keys.FirstOrDefault(k => !k.StartsWith("pg.", StringComparison.Ordinal)) is { } foreign)
@@ -33,19 +35,30 @@ public sealed class PreferencesService
         lock (gate)
         {
             var prefs = Read();
-            foreach (var (key, value) in patch)
+            var refused = false;
+            // Removals first: they make room for the rest of the same patch.
+            foreach (var (key, value) in patch.OrderBy(p => p.Value.ValueKind != JsonValueKind.Null))
             {
-                if (value.ValueKind == JsonValueKind.Null) prefs.Remove(key);
-                else prefs[key] = value;
+                if (value.ValueKind == JsonValueKind.Null) { prefs.Remove(key); continue; }
+                var had = prefs.TryGetValue(key, out var old);
+                prefs[key] = value;
+                if (Size(prefs, IsDraft(key)) <= MaxBytes) continue;
+                refused = true;
+                if (had) prefs[key] = old; else prefs.Remove(key);
             }
             var json = JsonSerializer.Serialize(prefs);
-            if (Encoding.UTF8.GetByteCount(json) > MaxBytes) throw new ApiException(413, "Preferences are too large.");
             // Replace in one step, so a crash never leaves a half-written file. SQL drafts may hold secrets.
             var temp = $"{FilePath}.{Environment.ProcessId}.tmp";
             Paths.WriteSecret(temp, json);
             File.Move(temp, FilePath, overwrite: true);
+            if (refused) throw new ApiException(413, "Preferences are too large: not everything was saved.");
         }
     }
+
+    static bool IsDraft(string key) => key.StartsWith("pg.sql.", StringComparison.Ordinal);
+
+    static int Size(Dictionary<string, JsonElement> prefs, bool drafts) =>
+        Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(prefs.Where(p => IsDraft(p.Key) == drafts).ToDictionary()));
 
     /// <summary>Puts the preferences into the page, so the UI has them before its first paint.
     /// The default JSON encoder escapes "&lt;", so no value can close the script element.</summary>

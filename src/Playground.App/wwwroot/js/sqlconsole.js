@@ -39,11 +39,11 @@ export function SqlConsole({ tab }) {
         padding: { top: 12, bottom: 12 }, renderLineHighlight: 'gutter', fixedOverflowWidgets: true,
       });
       prefs.set(key, initial);
-      ed.current.onDidChangeModelContent(() => prefs.set(key, ed.current.getValue()));
+      ed.current.onDidChangeModelContent(() => prefs.set(key, ed.current.getValue(), 500));
       ed.current.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.Enter, () => exec());
       if (tab.sql) exec();
     });
-    return () => { disposed = true; if (ed.current) { ed.current.dispose(); ed.current = null; } };
+    return () => { disposed = true; if (ed.current) { prefs.flush(); ed.current.dispose(); ed.current = null; } };
   }, [tab.conn]);
 
   useEffect(() => { if (tab.sql && ed.current) { ed.current.setValue(tab.sql); exec(); } }, [tab.nonce]);

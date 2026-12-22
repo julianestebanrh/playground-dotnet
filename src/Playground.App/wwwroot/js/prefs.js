@@ -6,26 +6,34 @@ export function createPrefs(initial, send) {
   const data = { ...initial };
   let pending = null;
   let busy = false;
+  let timer = null;
+  let report = () => {};
 
   // One request at a time keeps writes in order; changes made meanwhile (a panel being dragged) go together.
   async function flush() {
+    clearTimeout(timer);
+    timer = null;
     if (busy || !pending) return;
     busy = true;
     const patch = pending;
     pending = null;
-    try { await send(patch); } catch { /* a lost preference is not worth interrupting the user */ }
+    try { await send(patch); } catch (e) { report(e); }
     busy = false;
-    flush();
+    if (!timer) flush(); // a running timer will send what is waiting for it
   }
 
   return {
     get: (key, fallback) => data[key] ?? fallback,
-    set(key, value) {
+    /** A delay groups frequent changes, such as typing, into one write per delay. */
+    set(key, value, delay = 0) {
       if (JSON.stringify(data[key]) === JSON.stringify(value)) return;
       data[key] = value;
       pending = { ...pending, [key]: value };
-      flush();
+      if (delay) timer ??= setTimeout(flush, delay);
+      else flush();
     },
+    flush,
+    onError(listener) { report = listener; },
   };
 }
 

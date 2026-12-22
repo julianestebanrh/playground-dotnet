@@ -69,4 +69,30 @@ public class PreferencesTests : IDisposable
 
         Assert.Equal(["pg.theme"], prefs.Load().Keys);
     }
+
+    static Dictionary<string, JsonElement> Draft(string key, int length) => new() { [key] = JsonSerializer.SerializeToElement(new string('a', length)) };
+
+    [Fact]
+    public void Full_SQL_drafts_do_not_stop_the_other_preferences_from_being_saved()
+    {
+        var prefs = new PreferencesService();
+        prefs.Update(Draft("pg.sql.big", (1 << 20) - 100));
+        prefs.Update(Patch("""{"pg.theme":"light"}"""));
+
+        // One patch with a draft that no longer fits and a setting: the setting is saved, the draft is refused.
+        var patch = Draft("pg.sql.other", 500);
+        patch["pg.last"] = JsonSerializer.SerializeToElement("alpha");
+        Assert.Equal(413, Assert.Throws<ApiException>(() => prefs.Update(patch)).Status);
+
+        var saved = prefs.Load();
+        Assert.Equal("light", saved["pg.theme"].GetString());
+        Assert.Equal("alpha", saved["pg.last"].GetString());
+        Assert.False(saved.ContainsKey("pg.sql.other"));
+
+        // Removing a draft frees its room, even for a draft added by the same patch.
+        var swap = Draft("pg.sql.other", 500);
+        swap["pg.sql.big"] = JsonSerializer.SerializeToElement<string?>(null);
+        prefs.Update(swap);
+        Assert.Equal(500, prefs.Load()["pg.sql.other"].GetString()!.Length);
+    }
 }
