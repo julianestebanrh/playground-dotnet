@@ -166,8 +166,9 @@ public static class Endpoints
             {
                 try
                 {
-                    var ok = await sdks.InstallAsync(r.Request, r.Preview, s => channel.Writer.TryWrite(new { t = "log", s }), ctx.RequestAborted);
-                    channel.Writer.TryWrite(new { t = "done", ok, installed = sdks.Installed() });
+                    var result = await sdks.InstallAsync(r.Request, r.Preview, s => channel.Writer.TryWrite(new { t = "log", s }),
+                        p => channel.Writer.TryWrite(new { t = "progress", phase = p.Phase, bytes = p.Bytes, total = p.Total }), ctx.RequestAborted);
+                    channel.Writer.TryWrite(new { t = "done", ok = result.Ok, upToDate = result.UpToDate, installed = sdks.Installed() });
                 }
                 catch (Exception ex)
                 {

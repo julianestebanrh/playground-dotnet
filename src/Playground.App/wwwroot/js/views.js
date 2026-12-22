@@ -234,6 +234,10 @@ export function SdksView() {
     if (!(await confirmDialog({ title: `Remove SDK ${s.version}?`, body: 'Projects pinned to this version will fall back to another installed SDK.', confirm: 'Remove', danger: true }))) return;
     try { set({ sdks: await api.del(`/api/sdks/${enc(s.version)}`) }); } catch (e) { toast(e.message, 'err'); }
   };
+  const channelRow = (c) => html`<div class="item" key=${c.channel}>${icon('download', 15)}<div class="grow"><div><b>.NET ${c.channel}</b> <span class="muted">${c.releaseType.toUpperCase()} · ${c.support}</span></div>
+    <div class="muted mono" style="font-size:11px">SDK ${c.latestSdk}</div></div>
+    ${c.installed ? html`<span class="pill ok">installed</span>` : null}
+    <button class="btn sm" onClick=${() => set({ dialog: { type: 'installSdk', channel: c } })}>${c.installed ? 'Update' : 'Install'}</button></div>`;
   return html`<${Head} title=".NET SDKs"><${IconBtn} icn="refresh" title="Rescan" onClick=${refreshSdks} /><//>
     <div class="side-body">
       <div class="section-label">Installed · ${S.sdks.length}</div>
@@ -249,10 +253,12 @@ export function SdksView() {
       <div class="section-label">Available to install</div>
       ${avail.loading && [1, 2, 3].map((i) => html`<div class="skeleton" key=${i} style="margin:8px"></div>`)}
       ${avail.offline && html`<div class="banner info" style="margin-bottom:8px">${icon('info')}<div>Couldn't reach the .NET release feed${avail.channels.length ? '; showing the last known list' : ''}.</div></div>`}
-      ${avail.channels.map((c) => html`<div class="item" key=${c.channel}>${icon('download', 15)}<div class="grow"><div><b>.NET ${c.channel}</b> <span class="muted">${c.releaseType.toUpperCase()} · ${c.support}</span></div>
-        <div class="muted mono" style="font-size:11px">SDK ${c.latestSdk}</div></div>
-        ${c.installed ? html`<span class="pill ok">installed</span>` : null}
-        <button class="btn sm" onClick=${() => set({ dialog: { type: 'installSdk', channel: c } })}>${c.installed ? 'Update' : 'Install'}</button></div>`)}
+      ${avail.channels.filter((c) => c.support !== 'eol').map(channelRow)}
+      ${avail.channels.some((c) => c.support === 'eol') && html`<details>
+        <summary class="section-label" style="cursor:pointer">Out of support</summary>
+        <div class="muted" style="padding:0 8px 6px;font-size:11.5px">No more security fixes. Use them only to run or reproduce older code.</div>
+        ${avail.channels.filter((c) => c.support === 'eol').map(channelRow)}
+      </details>`}
       <div class="muted" style="padding:10px 8px;font-size:11.5px">SDKs are installed with Microsoft's official <span class="mono">dotnet-install</span> script into <span class="mono">${S.home}/.data/dotnet</span>. No admin rights; your system install is untouched.</div>
     </div>`;
 }

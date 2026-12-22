@@ -144,17 +144,42 @@ function CreateContainer({ d }) {
 }
 
 // ───────────── install sdk ─────────────
+function InstallBar({ progress, seconds }) {
+  const { phase, bytes = 0, total } = progress || {};
+  const mb = (n) => `${Math.round(n / 1048576)} MB`;
+  const downloading = phase === 'downloading' && bytes > 0;
+  const percent = downloading && total ? Math.min(100, Math.round((bytes * 100) / total)) : null;
+  const label = phase === 'extracting' ? 'Extracting and installing…'
+    : downloading ? `Downloading ${mb(bytes)}${total ? ` of ${mb(total)} · ${percent}%` : ''}`
+      : phase === 'downloading' ? 'Downloading…' : 'Preparing…';
+  return html`<div style="margin-top:14px">
+    <div class=${cx('progress', percent === null && 'indeterminate')} role="progressbar" aria-label=${label} aria-valuenow=${percent}>
+      <i style=${percent === null ? '' : `width:${percent}%`}></i></div>
+    <div class="row muted" style="margin-top:6px;font-size:11.5px"><span class="grow">${label}</span>
+      <span class="mono">${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}</span></div>
+  </div>`;
+}
+
 function InstallSdk({ d }) {
   const c = d.channel;
   const [log, setLog] = useState('');
   const [state, setState] = useState('idle');
+  const [progress, setProgress] = useState(null);
+  const [upToDate, setUpToDate] = useState(false);
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    if (state !== 'running') return undefined;
+    const timer = setInterval(() => setSeconds((n) => n + 1), 1000);
+    return () => clearInterval(timer);
+  }, [state]);
   const start = async () => {
-    setState('running'); setLog('');
+    setState('running'); setLog(''); setSeconds(0); setUpToDate(false); setProgress({ phase: 'preparing' });
     let ok = false;
     try {
       await api.stream('/api/sdks/install', { request: c.channel, preview: c.support === 'preview' }, (ev) => {
         if (ev.t === 'log') setLog((l) => l + ev.s);
-        if (ev.t === 'done') { ok = ev.ok; if (ev.installed) set({ sdks: ev.installed }); }
+        if (ev.t === 'progress') setProgress(ev);
+        if (ev.t === 'done') { ok = ev.ok; setUpToDate(!!ev.upToDate); if (ev.installed) set({ sdks: ev.installed }); }
       });
     } catch (e) { setLog((l) => l + e.message + '\n'); }
     setState(ok ? 'done' : 'failed');
@@ -165,8 +190,12 @@ function InstallSdk({ d }) {
     ${state === 'done' && S.project && latest && html`<button class="btn" onClick=${() => { setSdk(latest.version); closeDialog(); }}>Use ${latest.version} in “${S.project}”</button>`}
     <button class="btn" disabled=${state === 'running'} onClick=${() => closeDialog()}>${state === 'done' ? 'Done' : 'Cancel'}</button>
     ${state !== 'done' && html`<button class="btn primary" disabled=${state === 'running'} onClick=${start}>${state === 'running' ? html`<span class="spinner"></span>` : icon('download', 14)} ${state === 'failed' ? 'Retry' : 'Install'}</button>`}`}>
-    <div class="t2">Installs the latest <b>${c.channel}</b> SDK (<span class="mono">${c.latestSdk}</span>) into <span class="mono">${S.home}/.data/dotnet</span> using Microsoft's <span class="mono">dotnet-install</span> script from dot.net. The download is roughly 200 MB and needs no administrator rights.</div>
-    ${state === 'done' && html`<div class="banner info" style="margin-top:12px">${icon('check')}<div>Installed. You can pin any project to it from the toolbar.</div></div>`}
+    <div class="t2">Installs the latest <b>${c.channel}</b> SDK (<span class="mono">${c.latestSdk}</span>) into <span class="mono">${S.home}/.data/dotnet</span> using Microsoft's <span class="mono">dotnet-install</span> script from dot.net. The download is between 200 and 350 MB and needs no administrator rights.</div>
+    ${state === 'running' && html`<${InstallBar} progress=${progress} seconds=${seconds} />`}
+    ${state === 'done' && html`<div class="banner info" style="margin-top:12px">${icon('check')}<div>${upToDate
+      ? 'Already up to date: the latest version of this channel is installed, so there was nothing to download.'
+      : 'Installed. You can pin any project to it from the toolbar.'}</div></div>`}
+    ${state === 'failed' && html`<div class="banner warn" style="margin-top:12px">${icon('alert')}<div>The installation did not finish. The log below says why.</div></div>`}
     ${log && html`<div style="margin-top:14px"><${LogBox} text=${log} /></div>`}
   <//>`;
 }

@@ -8,6 +8,13 @@ public sealed record SdkInfo(string Version, int Major, string Channel, string R
 
 public sealed record ChannelInfo(string Channel, string LatestSdk, string LatestRuntime, string Support, string ReleaseType, string? Eol, bool Installed);
 
+/// <summary>Where a running install is: "preparing", "downloading" (bytes so far, total when known) or "extracting".</summary>
+public sealed record InstallProgress(string Phase, long Bytes = 0, long? Total = null);
+
+public sealed record InstallResult(bool Ok, bool UpToDate);
+
+internal sealed record InstallCommand(string Exe, List<string> Args, Dictionary<string, string?> Env);
+
 /// <summary>
 /// Discovers installed SDKs (system + app-managed) and installs more through Microsoft's official dotnet-install script
 /// into a private folder, so no admin rights are needed and the system install is never touched.
@@ -133,16 +140,7 @@ public sealed partial class SdkService
         }
         if (json is null) return ([], true);
 
-        var items = new List<ChannelInfo>();
-        using var doc = JsonDocument.Parse(json);
-        foreach (var e in doc.RootElement.GetProperty("releases-index").EnumerateArray())
-        {
-            string S(string n) => e.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
-            var phase = S("support-phase");
-            if (phase == "eol") continue;
-            items.Add(new ChannelInfo(S("channel-version"), S("latest-sdk"), S("latest-runtime"), phase, S("release-type"),
-                string.IsNullOrEmpty(S("eol-date")) ? null : S("eol-date"), false));
-        }
+        var items = ParseChannels(json);
         if (!offline) _channels = (DateTime.UtcNow, items);
         return (Mark(items, installed), offline);
 
@@ -150,37 +148,128 @@ public sealed partial class SdkService
             src.Select(i => i with { Installed = installed.Contains(i.Channel) }).ToList();
     }
 
+    /// <summary>
+    /// Supported channels plus the out-of-support ones from .NET 6 on: people still need them to reproduce or maintain old code.
+    /// </summary>
+    internal static List<ChannelInfo> ParseChannels(string json)
+    {
+        var items = new List<ChannelInfo>();
+        using var doc = JsonDocument.Parse(json);
+        foreach (var e in doc.RootElement.GetProperty("releases-index").EnumerateArray())
+        {
+            string S(string n) => e.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
+            var phase = S("support-phase");
+            var channel = S("channel-version");
+            if (phase == "eol" && !(int.TryParse(channel.Split('.')[0], out var major) && major >= 6)) continue;
+            items.Add(new ChannelInfo(channel, S("latest-sdk"), S("latest-runtime"), phase, S("release-type"),
+                string.IsNullOrEmpty(S("eol-date")) ? null : S("eol-date"), false));
+        }
+        return items;
+    }
+
     // ───────────────────────── install / uninstall ─────────────────────────
 
     /// <summary>Installs a channel ("10.0", "9.0.1xx") or an exact version into the managed root.</summary>
-    public async Task<bool> InstallAsync(string request, bool preview, Action<string> log, CancellationToken ct)
+    public async Task<InstallResult> InstallAsync(string request, bool preview, Action<string> log, Action<InstallProgress> progress, CancellationToken ct)
     {
         if (!RequestRx().IsMatch(request)) throw new ApiException(400, "Invalid SDK channel or version.");
 
+        progress(new("preparing"));
         log("Preparing the official dotnet-install script…\n");
         await EnsureScriptAsync(ct);
 
+        // We choose the download path so its size can be watched: the script itself reports no progress.
+        var archive = Path.Combine(Paths.Data, $"sdk-download-{Guid.NewGuid():N}.tmp");
+        var command = BuildInstallCommand(OperatingSystem.IsWindows(), Paths.InstallScript, Paths.DotnetRoot, request, preview, archive);
+        var total = await ArchiveSizeAsync(command, ct);
+
+        log($"Installing .NET SDK {request} into {Paths.DotnetRoot}\n");
+        var upToDate = false;
+        var extracting = false;
+        using var watching = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var watcher = WatchDownloadAsync(archive, total, () => Volatile.Read(ref extracting), progress, watching.Token);
+        try
+        {
+            var code = await Proc.Stream(Proc.Info(command.Exe, command.Args, Paths.Data, command.Env), (s, _) =>
+            {
+                if (s.Contains("is already installed", StringComparison.Ordinal)) upToDate = true;
+                if (s.Contains("Extracting", StringComparison.Ordinal))
+                {
+                    Volatile.Write(ref extracting, true);
+                    progress(new("extracting", 0, total));
+                }
+                log(s);
+            }, ct, TimeSpan.FromMinutes(20));
+            return new InstallResult(code == 0, code == 0 && upToDate);
+        }
+        finally
+        {
+            watching.Cancel();
+            await watcher;
+            try { File.Delete(archive); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    internal static InstallCommand BuildInstallCommand(bool windows, string script, string installDir, string request, bool preview, string archive)
+    {
         var isVersion = Regex.IsMatch(request, @"^\d+\.\d+\.\d{3,4}");
         List<string> args;
+        var env = new Dictionary<string, string?>();
         string exe;
-        if (OperatingSystem.IsWindows())
+        if (windows)
         {
             exe = Proc.Which("powershell") ?? "powershell.exe";
-            args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", Paths.InstallScript,
-                    isVersion ? "-Version" : "-Channel", request, "-InstallDir", Paths.DotnetRoot, "-NoPath"];
+            args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+                    isVersion ? "-Version" : "-Channel", request, "-InstallDir", installDir, "-NoPath", "-ZipPath", archive];
             if (!isVersion && preview) { args.Add("-Quality"); args.Add("preview"); }
+            // For .NET 11+ the script switches to tar.gz and whatever `tar` is on PATH; zip is what older SDKs already use.
+            env["DOTNET_INSTALL_SKIP_TAR"] = "1";
         }
         else
         {
             exe = "/bin/bash";
-            args = [Paths.InstallScript,
-                    isVersion ? "--version" : "--channel", request, "--install-dir", Paths.DotnetRoot, "--no-path"];
+            args = [script, isVersion ? "--version" : "--channel", request, "--install-dir", installDir, "--no-path", "--zip-path", archive];
             if (!isVersion && preview) { args.Add("--quality"); args.Add("preview"); }
         }
+        return new InstallCommand(exe, args, env);
+    }
 
-        log($"Installing .NET SDK {request} into {Paths.DotnetRoot}\n");
-        var code = await Proc.Stream(Proc.Info(exe, args, Paths.Data, null), (s, _) => log(s), ct, TimeSpan.FromMinutes(20));
-        return code == 0;
+    [GeneratedRegex(@"URL #0\b.*?(https://\S+)")]
+    private static partial Regex PayloadUrlRx();
+
+    /// <summary>Size of what is about to be downloaded (dry run + HEAD), or null: progress then shows without a percentage.</summary>
+    static async Task<long?> ArchiveSizeAsync(InstallCommand command, CancellationToken ct)
+    {
+        try
+        {
+            var dryRun = command.Args.Append(command.Exe == "/bin/bash" ? "--dry-run" : "-DryRun");
+            var (_, output) = await Proc.Capture(command.Exe, dryRun, Paths.Data, command.Env, TimeSpan.FromSeconds(30), ct);
+            var url = PayloadUrlRx().Match(output);
+            if (!url.Success) return null;
+            using var head = new HttpRequestMessage(HttpMethod.Head, url.Groups[1].Value);
+            using var response = await Net.Client.SendAsync(head, ct);
+            return response.IsSuccessStatusCode ? response.Content.Headers.ContentLength : null;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or UriFormatException or InvalidOperationException
+                                   || (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            return null;
+        }
+    }
+
+    static async Task WatchDownloadAsync(string archive, long? total, Func<bool> extracting, Action<InstallProgress> progress, CancellationToken ct)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(500, ct);
+                var file = new FileInfo(archive);
+                if (!extracting() && file.Exists) progress(new("downloading", file.Length, total));
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (IOException) { /* the script removed the file between the check and the read */ }
     }
 
     async Task EnsureScriptAsync(CancellationToken ct)
