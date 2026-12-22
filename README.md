@@ -97,6 +97,7 @@ What it is **not**: a sandbox. Your code runs with your user's permissions and i
 | --- | --- |
 | Projects | `~/PlaygroundDotNet/Projects/<name>` (override with `PG_HOME`) |
 | Managed SDKs, connections, caches | `~/PlaygroundDotNet/.data` |
+| Theme, last project, open tabs and layout | `~/PlaygroundDotNet/.data/preferences.json` |
 | Exports made in `--browser` mode | `~/PlaygroundDotNet/Exports` (the native window asks where to save) |
 | Per-project build output and run history | `<project>/.pg` |
 

@@ -14,12 +14,16 @@ ok() { echo "✔ $*"; }
 py="$(python3 -c '' 2>/dev/null && echo python3 || echo python)"
 
 dotnet build "$root/src/Playground.App" -nologo -v q >/dev/null
-PG_HOME="$home" PG_WWWROOT="$root/src/Playground.App/wwwroot" \
-  dotnet "$root/src/Playground.App/bin/Debug/net10.0/PlaygroundDotNet.dll" --browser --no-open --port "$port" >"$log" 2>&1 &
-pid=$!
-for _ in $(seq 1 120); do grep -q "t=" "$log" 2>/dev/null && break; sleep 0.25; done
-token="$(grep -o 't=.*' "$log" | head -1 | cut -d= -f2 | tr -d '\r')"; [ -n "$token" ] || fail "server did not start"
-base="http://127.0.0.1:$port"
+# Starts the server on the given port and sets pid, token and base.
+start() {
+  PG_HOME="$home" PG_WWWROOT="$root/src/Playground.App/wwwroot" \
+    dotnet "$root/src/Playground.App/bin/Debug/net10.0/PlaygroundDotNet.dll" --browser --no-open --port "$1" >"$log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 120); do grep -q "t=" "$log" 2>/dev/null && break; sleep 0.25; done
+  token="$(grep -o 't=.*' "$log" | head -1 | cut -d= -f2 | tr -d '\r')"; [ -n "$token" ] || fail "server did not start"
+  base="http://127.0.0.1:$1"
+}
+start "$port"
 
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 [ "$(code "$base/api/state")" = 401 ] && ok "no cookie → 401" || fail "unauthenticated request was not rejected"
@@ -50,4 +54,10 @@ r="$(api -X POST "$base/api/projects/smoke/code/diagnostics" -d "$(mk $'int x = 
 echo "$r" | grep -q 'CS0029' && ok "diagnostics: type error reported" || fail "no CS0029: ${r:0:200}"
 r="$(api -X POST "$base/api/projects/smoke/code/signature" -d "$(mk $'Math.Max(1, ')")"
 echo "$r" | grep -q '"activeParam":1' && ok "signature help: second parameter active" || fail "bad signature help: ${r:0:200}"
+# Preferences outlive the process, although the next launch listens elsewhere (and so has another origin).
+api -X PUT "$base/api/prefs" -d '{"pg.theme":"light","pg.last":"smoke"}' >/dev/null
+kill "$pid"; wait "$pid" 2>/dev/null || true
+start "$((port + 1))"
+[ "$(code -c "$jar" "$base/?t=$token")" = 302 ] || fail "token exchange failed after restart"
+curl -s -b "$jar" "$base/" | grep -q '"pg.theme":"light"' && ok "preferences survive a restart" || fail "preferences lost after restart"
 echo "All smoke checks passed."

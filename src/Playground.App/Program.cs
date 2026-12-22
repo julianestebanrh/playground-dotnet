@@ -48,6 +48,7 @@ internal static class Program
         builder.Services.AddSingleton<CodeService>();
         builder.Services.AddSingleton<Runner>();
         builder.Services.AddSingleton<DesktopShell>();
+        builder.Services.AddSingleton<PreferencesService>();
 
         var app = builder.Build();
 
@@ -66,7 +67,6 @@ internal static class Program
                 await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
             }
         });
-        app.UseDefaultFiles();
         app.UseStaticFiles(new StaticFileOptions
         {
             OnPrepareResponse = ctx =>

@@ -2,11 +2,7 @@
 // so thousands of streamed run events cost one render per ~16 ms.
 import { useState, useEffect, useRef } from './ui.js';
 import { api, enc } from './api.js';
-
-const LS = {
-  get: (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-  set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } },
-};
+import { prefs } from './prefs.js';
 
 export function freshRun() {
   return { status: 'idle', phases: {}, meta: null, out: [], diags: [], env: null, benches: [], times: [], tables: [], sqls: [], proc: null, done: null, startedAt: 0, userTab: false, seq: 0, earlier: [] };
@@ -17,11 +13,11 @@ export const S = {
   platform: 'mac', desktop: false, home: '', os: '', cores: 0, sdks: [], defaultSdk: null, templates: [], projects: [],
   project: null, info: null, files: [], packages: [],
   tabs: [], active: null, dirty: {},
-  view: LS.get('pg.view', 'files'), sidebarOpen: LS.get('pg.sidebarOpen', true),
-  sidebarW: LS.get('pg.sidebarW', 300), bottomH: LS.get('pg.bottomH', 320),
+  view: prefs.get('pg.view', 'files'), sidebarOpen: prefs.get('pg.sidebarOpen', true),
+  sidebarW: prefs.get('pg.sidebarW', 300), bottomH: prefs.get('pg.bottomH', 320),
   bottom: 'output', bottomState: 'open',
   run: freshRun(), history: [], baseline: null,
-  theme: LS.get('pg.theme', matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
+  theme: prefs.get('pg.theme', matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
   dialog: null, palette: false, toasts: [],
   connections: [], docker: null, containers: [], dockerKinds: [],
 };
@@ -67,20 +63,20 @@ export function closeDialog(result) {
 
 export function applyTheme(theme = S.theme) {
   document.documentElement.setAttribute('data-theme', theme);
-  LS.set('pg.theme', theme);
   window.__pgMonacoTheme?.(theme);
 }
-export function toggleTheme() { set({ theme: S.theme === 'dark' ? 'light' : 'dark' }); applyTheme(); }
+// Only an explicit choice is saved: until then the app keeps following the system theme.
+export function toggleTheme() { set({ theme: S.theme === 'dark' ? 'light' : 'dark' }); prefs.set('pg.theme', S.theme); applyTheme(); }
 
 export function setView(view) {
-  if (S.view === view && S.sidebarOpen) { set({ sidebarOpen: false }); LS.set('pg.sidebarOpen', false); return; }
+  if (S.view === view && S.sidebarOpen) { set({ sidebarOpen: false }); prefs.set('pg.sidebarOpen', false); return; }
   set({ view, sidebarOpen: true });
-  LS.set('pg.view', view); LS.set('pg.sidebarOpen', true);
+  prefs.set('pg.view', view); prefs.set('pg.sidebarOpen', true);
   if (view === 'dbs') refreshDatabases();
   if (view === 'sdks') refreshSdks();
 }
-export function setSidebarW(w) { S.sidebarW = w; LS.set('pg.sidebarW', w); notify(); }
-export function setBottomH(h) { S.bottomH = h; LS.set('pg.bottomH', h); notify(); }
+export function setSidebarW(w) { S.sidebarW = w; prefs.set('pg.sidebarW', w); notify(); }
+export function setBottomH(h) { S.bottomH = h; prefs.set('pg.bottomH', h); notify(); }
 export function setBottom(tab, user = true) {
   S.bottom = tab;
   if (user) S.run.userTab = true;
@@ -93,7 +89,7 @@ export async function boot() {
   try {
     const [state, templates, projects] = await Promise.all([api.get('/api/state'), api.get('/api/templates'), api.get('/api/projects')]);
     set({ ready: true, platform: state.platform, desktop: state.desktop, home: state.home, os: state.os, cores: state.cores, sdks: state.sdks, defaultSdk: state.defaultSdk, templates, projects });
-    const last = LS.get('pg.last', null);
+    const last = prefs.get('pg.last', null);
     const target = projects.find((p) => p.name === last) || projects[0];
     if (target) await openProject(target.name);
   } catch (e) {
@@ -107,7 +103,7 @@ export async function openProject(name) {
   try {
     const [p, history, { baseline }] = await Promise.all([api.get(`/api/projects/${enc(name)}`), api.get(`/api/projects/${enc(name)}/history`),
       api.get(`/api/projects/${enc(name)}/baseline`)]);
-    const saved = LS.get(`pg.tabs.${name}`, null);
+    const saved = prefs.get(`pg.tabs.${name}`, null);
     const paths = new Set(p.files.map((f) => f.path));
     let tabs = (saved?.tabs || []).filter((t) => t.kind === 'sql' || paths.has(t.path));
     if (!tabs.some((t) => t.kind === 'file')) {
@@ -115,14 +111,16 @@ export async function openProject(name) {
       if (first) tabs = [{ kind: 'file', id: 'file:' + first.path, path: first.path }, ...tabs];
     }
     const active = tabs.find((t) => t.id === saved?.active)?.id || tabs[0]?.id || null;
-    LS.set('pg.last', name);
+    prefs.set('pg.last', name);
     set({ project: name, info: p.info, files: p.files, packages: p.packages, tabs, active, dirty: {}, run: freshRun(), history, baseline });
     persistTabs();
     refreshConnections();
   } catch (e) { fail(e); }
 }
 
-function persistTabs() { if (S.project) LS.set(`pg.tabs.${S.project}`, { tabs: S.tabs, active: S.active }); }
+// A SQL tab's `sql` runs as soon as the tab shows, so it is not saved: reopening the app must not run queries.
+// Its text is restored from the draft the console keeps.
+function persistTabs() { if (S.project) prefs.set(`pg.tabs.${S.project}`, { tabs: S.tabs.map(({ sql, nonce, ...tab }) => tab), active: S.active }); }
 
 export async function reloadProject() {
   if (!S.project) return;
@@ -147,7 +145,8 @@ export async function deleteProject(name) {
     await api.del(`/api/projects/${enc(name)}`);
     await refreshProjects();
     if (S.project === name) {
-      LS.set('pg.last', null);
+      prefs.set('pg.last', null);
+      prefs.set(`pg.tabs.${name}`, null);
       set({ project: null, info: null, files: [], packages: [], tabs: [], active: null, run: freshRun(), history: [] });
       if (S.projects[0]) await openProject(S.projects[0].name);
     }

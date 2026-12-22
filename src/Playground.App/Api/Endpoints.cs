@@ -20,6 +20,18 @@ public static class Endpoints
         var db = app.Services.GetRequiredService<DbService>();
         var docker = app.Services.GetRequiredService<DockerService>();
         var code = app.Services.GetRequiredService<CodeService>();
+        var prefs = app.Services.GetRequiredService<PreferencesService>();
+
+        // The page itself is served here, not as a static file: it carries the saved preferences.
+        async Task<IResult> Page(HttpResponse response, CancellationToken ct)
+        {
+            await using var file = app.Environment.WebRootFileProvider.GetFileInfo("index.html").CreateReadStream();
+            var page = await new StreamReader(file).ReadToEndAsync(ct);
+            response.Headers.CacheControl = "no-store";
+            return Results.Content(prefs.InjectInto(page), "text/html; charset=utf-8");
+        }
+        app.MapGet("/", Page);
+        app.MapGet("/index.html", Page);
 
         var api = app.MapGroup("/api");
 
@@ -39,6 +51,8 @@ public static class Endpoints
         });
 
         api.MapGet("/templates", () => Templates.All.Select(t => new { t.Id, t.Name, t.Description, t.Icon, t.Tags, t.Db, packages = t.Packages.Select(p => p.Id) }));
+
+        api.MapPut("/prefs", (Dictionary<string, JsonElement> patch) => { prefs.Update(patch); return Results.NoContent(); });
 
         api.MapPost("/reveal", (RevealRequest r) =>
         {
