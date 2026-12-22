@@ -1,0 +1,8 @@
+# Same bytes on every OS: shell scripts must stay LF on Windows runners, and tests compare text literally.
+* text=auto eol=lf
+*.ico binary
+*.icns binary
+*.png binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
