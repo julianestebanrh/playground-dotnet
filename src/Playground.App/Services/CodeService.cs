@@ -29,7 +29,7 @@ public sealed record SignatureResult(List<SignatureDto> Signatures, int Active, 
 /// One workspace per project, fed with the project's real references (resolved by MSBuild from the pinned SDK, so
 /// NuGet packages and the Kit are visible) and the files on disk, with the editor buffer overlaid. User code is never executed.
 /// </summary>
-public sealed class CodeService(ProjectService projects, SdkService sdks)
+public sealed partial class CodeService(ProjectService projects, SdkService sdks)
 {
     static readonly Lazy<MefHostServices> Host = new(() =>
     {

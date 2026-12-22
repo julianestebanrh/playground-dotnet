@@ -196,6 +196,35 @@ function registerLanguageService(m) {
     },
   });
 
+  // Server edits are 1-based ranges, like Monaco's.
+  const toEdit = (e) => ({ range: new m.Range(e.l1, e.c1, e.l2, e.c2), text: e.text });
+
+  m.languages.registerDocumentFormattingEditProvider('csharp', {
+    async provideDocumentFormattingEdits(model, options, token) {
+      return (await codeCall('format', model, { offset: 0 }, token))?.map(toEdit) ?? [];
+    },
+  });
+
+  m.languages.registerCodeActionProvider('csharp', {
+    async provideCodeActions(model, range, context, token) {
+      const none = { actions: [], dispose() {} };
+      if (!context.markers.length) return none; // fixes only apply to errors and warnings; skip the round trip otherwise
+      const version = model.getVersionId();
+      const fixes = await codeCall('fixes', model, {
+        offset: model.getOffsetAt(range.getStartPosition()), end: model.getOffsetAt(range.getEndPosition()),
+      }, token);
+      return {
+        actions: (fixes || []).map((f) => ({
+          title: f.title,
+          kind: 'quickfix',
+          diagnostics: context.markers,
+          edit: { edits: f.edits.map((e) => ({ resource: model.uri, textEdit: toEdit(e), versionId: version })) },
+        })),
+        dispose() {},
+      };
+    },
+  });
+
   m.languages.registerSignatureHelpProvider('csharp', {
     signatureHelpTriggerCharacters: ['(', ','],
     signatureHelpRetriggerCharacters: [')'],

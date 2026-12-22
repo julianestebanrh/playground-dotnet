@@ -138,6 +138,10 @@ public static class Endpoints
             await code.HoverAsync(name, r.Path ?? "", r.Text ?? "", r.Offset, ct));
         api.MapPost("/projects/{name}/code/signature", async (string name, CodeRequest r, CancellationToken ct) =>
             await code.SignatureAsync(name, r.Path ?? "", r.Text ?? "", r.Offset, ct));
+        api.MapPost("/projects/{name}/code/format", async (string name, CodeRequest r, CancellationToken ct) =>
+            await code.FormatAsync(name, r.Path ?? "", r.Text ?? "", ct));
+        api.MapPost("/projects/{name}/code/fixes", async (string name, CodeRequest r, CancellationToken ct) =>
+            await code.FixesAsync(name, r.Path ?? "", r.Text ?? "", r.Offset, r.End ?? r.Offset, ct));
         api.MapPost("/projects/{name}/code/diagnostics", async (string name, CodeRequest r, CancellationToken ct) =>
             await code.DiagnosticsAsync(name, r.Path ?? "", r.Text ?? "", ct));
 
@@ -285,7 +289,7 @@ public sealed record RevealRequest(string? Project);
 public sealed record CreateProject(string? Name, string? Template, string? Sdk);
 public sealed record RenameRequest(string To);
 public sealed record FileWrite(string Path, string? Content);
-public sealed record CodeRequest(string? Path, string? Text, int Offset, string? Trigger);
+public sealed record CodeRequest(string? Path, string? Text, int Offset, string? Trigger, int? End = null);
 public sealed record ResolveRequest(int Rid, int Index);
 public sealed record FileRename(string From, string To);
 public sealed record AddPackage(string Id, string? Version);

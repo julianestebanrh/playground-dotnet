@@ -158,4 +158,60 @@ public class CodeServiceTests : IAsyncLifetime
         var r = await Complete("var xs = new List<int>();\nxs.Cou");
         Assert.Contains(r.Items, i => i.Label == "Count");
     }
+
+    static string Apply(string text, IEnumerable<TextEditDto> edits)
+    {
+        int Offset(int line, int col)
+        {
+            var at = 0;
+            for (var l = 1; l < line; l++) at = text.IndexOf('\n', at) + 1;
+            return at + col - 1;
+        }
+        foreach (var e in edits.OrderByDescending(e => Offset(e.L1, e.C1)))
+        {
+            var (from, to) = (Offset(e.L1, e.C1), Offset(e.L2, e.C2));
+            text = text[..from] + e.Text + text[to..];
+        }
+        return text.ReplaceLineEndings("\n");
+    }
+
+    async Task<List<FixDto>> Fixes(string text, string at)
+    {
+        await Complete("xs.");
+        var offset = text.IndexOf(at, StringComparison.Ordinal);
+        return await code.FixesAsync(name, "Program.cs", text, offset, offset + at.Length, CancellationToken.None) ?? [];
+    }
+
+    [Fact]
+    public async Task Formats_the_document()
+    {
+        if (!HasSdk) return;
+        await Complete("xs.");
+        const string text = "class  A{void B( ){var x=1;}}\n";
+        var edits = await code.FormatAsync(name, "Program.cs", text, CancellationToken.None);
+        var formatted = Apply(text, edits!);
+        Assert.Contains("class A", formatted);
+        Assert.Contains("var x = 1;", formatted);
+        Assert.Empty((await code.FormatAsync(name, "Program.cs", formatted, CancellationToken.None))!);
+    }
+
+    [Fact]
+    public async Task Offers_to_add_the_missing_using()
+    {
+        if (!HasSdk) return;
+        const string text = "var sb = new StringBuilder();\nConsole.WriteLine(sb);\n";
+        var fix = (await Fixes(text, "StringBuilder")).First(f => f.Title.Contains("using System.Text;"));
+        Assert.Contains("using System.Text;\n", Apply(text, fix.Edits));
+    }
+
+    [Fact]
+    public async Task Offers_to_implement_an_interface()
+    {
+        if (!HasSdk) return;
+        const string text = "Console.WriteLine(1);\n\nclass C : IDisposable\n{\n}\n";
+        var all = await Fixes(text, "IDisposable");
+        var fix = all.FirstOrDefault(f => f.Title.Contains("Implement interface"));
+        Assert.True(fix is not null, "offered: " + string.Join(" | ", all.Select(f => f.Title)));
+        Assert.Contains("public void Dispose()", Apply(text, fix.Edits));
+    }
 }
