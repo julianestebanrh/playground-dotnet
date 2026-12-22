@@ -12,6 +12,8 @@
     <TieredPGO>true</TieredPGO>
     <TieredCompilationQuickJitForLoops>true</TieredCompilationQuickJitForLoops>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- Regenerate with scripts/make-icons.py. -->
+    <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
   </PropertyGroup>
@@ -29,6 +31,11 @@
   <ItemGroup>
     <Compile Remove="Kit\**" />
     <EmbeddedResource Include="Kit\**\*.cs" LogicalName="kit/%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- Windows and Linux set the window icon from a file at run time; macOS takes it from the .app bundle -->
+  <ItemGroup>
+    <None Include="Assets\icon.ico;Assets\icon.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- The UI is served by our own static file middleware from <output>/wwwroot -->

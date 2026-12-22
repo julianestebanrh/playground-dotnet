@@ -110,8 +110,12 @@ internal static class Program
                 .Center()
                 .SetResizable(true)
                 .SetDevToolsEnabled(true)
-                .SetContextMenuEnabled(true)
-                .Load(launchUrl);
+                .SetContextMenuEnabled(true);
+
+            // macOS takes the icon from the .app bundle; the other platforms need it set on the window.
+            var icon = Path.Combine(AppContext.BaseDirectory, "Assets", OperatingSystem.IsWindows() ? "icon.ico" : "icon.png");
+            if (!OperatingSystem.IsMacOS() && File.Exists(icon)) window.SetIconFile(icon);
+            window.Load(launchUrl);
 
             window.WaitForClose(); // blocks the main thread until the window is closed
         }

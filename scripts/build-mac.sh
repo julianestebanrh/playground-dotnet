@@ -22,6 +22,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Playground .NET</string>
   <key>CFBundleIdentifier</key><string>dev.playground.dotnet</string>
   <key>CFBundleExecutable</key><string>PlaygroundDotNet</string>
+  <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -31,6 +32,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
+cp "$root/src/Playground.App/Assets/icon.icns" "$app/Contents/Resources/icon.icns"
 chmod +x "$app/Contents/MacOS/PlaygroundDotNet"
 # Ad-hoc signature so Gatekeeper does not treat the bundle as damaged on Apple Silicon.
 codesign --force --deep --sign - "$app" >/dev/null 2>&1 || echo "  (codesign skipped)"
