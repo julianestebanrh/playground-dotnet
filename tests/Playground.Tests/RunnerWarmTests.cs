@@ -79,7 +79,7 @@ public sealed class RunnerWarmTests : IAsyncLifetime
     public async Task A_run_waits_for_the_restore_the_warm_build_is_waiting_on()
     {
         var restore = new TaskCompletionSource();
-        var warming = runner.WarmAsync(name, restore.Task);
+        var warming = runner.WarmAsync(name, _ => restore.Task);
         await Task.Delay(100);
         var run = Run();
 
@@ -129,5 +129,77 @@ public sealed class RunnerWarmTests : IAsyncLifetime
 
         Assert.True(warming.IsCompleted);
         Assert.False(File.Exists(Hash));
+    }
+
+    /// <summary>Makes the project's reference load stall, as a restore over a dead network would.</summary>
+    /// <returns>The file that appears once it is stalling.</returns>
+    string Stall()
+    {
+        File.WriteAllText(Path.Combine(projects.Dir(name), "Directory.Build.targets"), """
+            <Project>
+              <Target Name="Stall" BeforeTargets="ResolveAssemblyReferences">
+                <Touch Files="$(MSBuildThisFileDirectory)stalled" AlwaysCreate="true" />
+                <Exec Command="sleep 60" Condition="'$(OS)' != 'Windows_NT'" />
+                <Exec Command="ping -n 61 127.0.0.1 > nul" Condition="'$(OS)' == 'Windows_NT'" />
+              </Target>
+            </Project>
+            """);
+        return Path.Combine(projects.Dir(name), "stalled");
+    }
+
+    static async Task Appears(string file)
+    {
+        for (var i = 0; !File.Exists(file); i++)
+        {
+            Assert.True(i < 600, "the load never got as far as stalling");
+            await Task.Delay(100);
+        }
+    }
+
+    [Fact]
+    public async Task Stopping_a_warm_up_ends_the_reference_load_it_waits_for()
+    {
+        var code = new CodeService(projects, sdks);
+        var stalled = Stall();
+        var load = Task.CompletedTask;
+        var warming = runner.WarmAsync(name, ct => load = code.Open(name, ct)); // as code/open wires them
+        await Appears(stalled);
+
+        await runner.StopWarmAsync(name).WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.True(load.IsCompleted, "the load, and its dotnet processes, outlived the stop");
+        Assert.True(warming.IsCompleted);
+    }
+
+    [Fact]
+    public async Task A_stopped_load_is_not_a_failed_one()
+    {
+        var code = new CodeService(projects, sdks);
+        var stalled = Stall();
+        using var stop = new CancellationTokenSource();
+        var load = code.Open(name, stop.Token);
+        await Appears(stalled);
+
+        stop.Cancel();
+        await load.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // The very next request loads again, without the pause that follows a failure.
+        File.Delete(Path.Combine(projects.Dir(name), "Directory.Build.targets"));
+        var ready = false;
+        for (var i = 0; i < 40 && !ready; i++)
+        {
+            ready = (await code.CompleteAsync(name, "Program.cs", "System.", 7, null, CancellationToken.None)).Ready;
+            if (!ready) await Task.Delay(250);
+        }
+        Assert.True(ready);
+    }
+
+    [Fact]
+    public async Task A_load_that_never_finishes_is_given_up_after_its_time_limit()
+    {
+        var code = new CodeService(projects, sdks) { LoadTimeout = TimeSpan.FromSeconds(8) };
+        Stall();
+
+        await code.Open(name).WaitAsync(TimeSpan.FromSeconds(30)); // the stall alone lasts a minute
     }
 }

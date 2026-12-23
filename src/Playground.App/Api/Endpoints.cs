@@ -190,8 +190,8 @@ public static class Endpoints
 
         api.MapPost("/projects/{name}/code/open", (string name) =>
         {
-            // The build starts once the references are restored.
-            _ = runner.WarmAsync(name, code.Open(name));
+            // The build starts once the references are restored; stopping the warm-up stops both.
+            _ = runner.WarmAsync(name, ct => code.Open(name, ct));
             return new { ok = true };
         });
         api.MapPost("/projects/{name}/code/complete", async (string name, CodeRequest r, CancellationToken ct) =>

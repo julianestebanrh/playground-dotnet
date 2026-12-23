@@ -78,8 +78,11 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
     }
 
     /// <summary>Restores and builds in the background so the first Run finds the cache. Only one project warms at a time.</summary>
-    /// <param name="after">Work that restores the same project; it is awaited while holding the gate, so a Run never restores beside it.</param>
-    public Task WarmAsync(string project, Task? after = null)
+    /// <param name="restore">
+    /// Starts work that restores the same project; it is awaited while holding the gate, so a Run never restores beside it.
+    /// It must end, processes included, once its token is cancelled.
+    /// </param>
+    public Task WarmAsync(string project, Func<CancellationToken, Task>? restore = null)
     {
         lock (_warming)
         {
@@ -93,8 +96,9 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
                 previous = last.Work; // chained, so whoever awaits the newest also waits for a cancelled one to die
             }
             var cts = new CancellationTokenSource();
+            var restoring = restore?.Invoke(cts.Token) ?? Task.CompletedTask; // at once: it does not queue behind the gate
             var turn = Gate(project).WaitAsync(cts.Token); // asked for here, so a Run clicked next queues behind this build
-            var work = Task.Run(async () => { await previous; await WarmCoreAsync(project, after, turn, cts.Token); });
+            var work = Task.Run(async () => { await previous; await WarmCoreAsync(project, restoring, turn, cts.Token); });
             _warming[project] = (cts, work);
             return work;
         }
@@ -114,14 +118,15 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
         await work;
     }
 
-    async Task WarmCoreAsync(string project, Task? after, Task turn, CancellationToken ct)
+    async Task WarmCoreAsync(string project, Task restoring, Task turn, CancellationToken ct)
     {
         try
         {
             await turn;
             try
             {
-                if (after is not null) await after.WaitAsync(ct);
+                await restoring;
+                ct.ThrowIfCancellationRequested();
                 // A program that is already running may hold the files a build would overwrite.
                 if (_active.TryGetValue(project, out var session) && session.Launching) return;
 
@@ -132,6 +137,7 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
             finally { Gate(project).Release(); }
         }
         catch (Exception) { /* Warming only saves time: Run repeats the work and reports what goes wrong. */ }
+        await Task.WhenAny(restoring); // stopped before its turn came: the warm-up is over only once the restore is
     }
 
     bool IsWarming(string project)
