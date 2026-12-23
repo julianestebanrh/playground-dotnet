@@ -311,6 +311,48 @@ public sealed class ExplainTests : IAsyncLifetime
         Assert.Equal(JsonValueKind.Object, queries[1002].GetProperty("target").ValueKind); // the oldest was let go
     }
 
+    [Theory]
+    [InlineData("postgres", "Host=127.0.0.1;Port={0};Database=shop;Username=u;Password=p;Timeout=60")]
+    [InlineData("mysql", "Server=127.0.0.1;Port={0};Database=shop;User ID=u;Password=p;Connection Timeout=60")]
+    public async Task A_connect_given_up_on_does_not_outlive_the_wait_for_long(string provider, string template)
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0); // accepts and never answers
+        silent.Start();
+        var port = ((IPEndPoint)silent.LocalEndpoint).Port.ToString();
+        var saved = db.Add("hung-" + name, provider, string.Format(template, port));
+        db.PlanTimeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            var explaining = Explain(new("select 1", new QueryTarget(provider, "127.0.0.1", port, "shop", null), [], 0));
+            using var accepted = await silent.AcceptSocketAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            await Assert.ThrowsAsync<ApiException>(() => explaining);
+
+            // Whatever the driver sent is read away; the end of it is the driver hanging up.
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var buffer = new byte[4096];
+            try { while (await accepted.ReceiveAsync(buffer, SocketFlags.None, limit.Token) > 0) { } }
+            catch (SocketException) { } // reset rather than closed: hung up all the same
+            catch (OperationCanceledException) { Assert.Fail("the abandoned connect was still open 10 seconds later"); }
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Theory]
+    [InlineData("select * from item where price > @p", "not a number", true)]
+    [InlineData("select * from no_such_table where price > @p", "1", false)]
+    public async Task Only_a_failure_the_database_did_not_report_is_written_down(string sql, string value, bool written)
+    {
+        var log = new StringWriter();
+        var previous = Console.Error;
+        Console.SetError(log);
+        try { await Assert.ThrowsAsync<ApiException>(() => Explain(Request(sql, args: new QueryArg("@p", "Int32", null, value)))); }
+        finally { Console.SetError(previous); }
+
+        // With the type and where it was thrown, which the message shown to the person leaves out.
+        if (written) Assert.Contains("System.FormatException", log.ToString());
+        else Assert.DoesNotContain("SqliteException", log.ToString());
+    }
+
     [ServerFact("PG_TEST_POSTGRES")]
     public Task PostgreSql_plans_are_asked_for_without_running_anything() => AgainstServer(
         "postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES")!, "Npgsql", "10.0.0", "Npgsql.NpgsqlConnection",

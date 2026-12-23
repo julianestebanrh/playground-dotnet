@@ -2,6 +2,8 @@ using System.Data.Common;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
+using MySqlConnector;
+using Npgsql;
 using Playground.App.Core;
 
 namespace Playground.App.Services;
@@ -37,8 +39,10 @@ public sealed partial class DbService
         timeout.CancelAfter(PlanTimeout);
         try
         {
-            // Not every driver watches the token while it connects, so the wait has its own limit.
-            return await Task.Run(() => Plan(provider, cs, sql, args, timeout.Token)).WaitAsync(timeout.Token);
+            // Not every driver watches the token while it connects, so the wait has its own limit, and so does the
+            // connect: given up on, it would otherwise go on until the limit of the saved connection.
+            var bounded = ConnectingWithin(provider, cs, PlanTimeout);
+            return await Task.Run(() => Plan(provider, bounded, sql, args, timeout.Token)).WaitAsync(timeout.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -46,8 +50,29 @@ public sealed partial class DbService
         }
         catch (Exception ex) when (ex is not (ApiException or OperationCanceledException))
         {
-            // Whatever the driver throws (a value it cannot send, say) is the reason there is no plan.
+            // Whatever the driver throws (a value it cannot send, say) is the reason there is no plan. What the
+            // database did not report may be a bug here, so it is also written down, with where it happened.
+            if (ex is not DbException) Console.Error.WriteLine($"Explain failed: {ex}");
             throw new ApiException(400, ex.Message.Split('\n')[0]);
+        }
+    }
+
+    /// <summary>The connection string with its connect limit (none, when 0) lowered to <paramref name="limit"/>.</summary>
+    static string ConnectingWithin(string provider, string cs, TimeSpan limit)
+    {
+        var seconds = (int)Math.Clamp(Math.Ceiling(limit.TotalSeconds), 1, 600);
+        switch (provider)
+        {
+            case "postgres":
+                var postgres = new NpgsqlConnectionStringBuilder(cs);
+                if (postgres.Timeout == 0 || postgres.Timeout > seconds) postgres.Timeout = seconds;
+                return postgres.ConnectionString;
+            case "mysql":
+                var mysql = new MySqlConnectionStringBuilder(cs);
+                if (mysql.ConnectionTimeout == 0 || mysql.ConnectionTimeout > seconds) mysql.ConnectionTimeout = (uint)seconds;
+                return mysql.ConnectionString;
+            default:
+                return cs; // a file: there is nothing to wait for
         }
     }
 
