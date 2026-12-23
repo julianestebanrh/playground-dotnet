@@ -301,6 +301,7 @@ export async function renameFile(path) {
 
 // ───────────── packages ─────────────
 export async function addPackage(id, version) {
+  if (S.pkgBusy) return; // one at a time: each install rewrites and restores the same project file
   try {
     set({ pkgBusy: id });
     const r = await api.post(`/api/projects/${enc(S.project)}/packages`, { id, version });
@@ -310,6 +311,7 @@ export async function addPackage(id, version) {
   } catch (e) { set({ pkgBusy: null }); fail(e); }
 }
 export async function removePackage(id) {
+  if (S.pkgBusy) return;
   try { set({ packages: await api.del(`/api/projects/${enc(S.project)}/packages/${enc(id)}`) }); reloadProject(); toast(`Removed ${id}`); } catch (e) { fail(e); }
 }
 

@@ -22,3 +22,26 @@ test('a restored Databases view loads Docker without another click', async () =>
 
   assert.ok(requested.includes('/api/docker/status'), `requested only ${requested.join(', ')}`);
 });
+
+test('one package install at a time: a second click waits for the first one to end', async () => {
+  const posts = [];
+  let finish;
+  globalThis.fetch = async (path, init) => {
+    if (init?.method !== 'POST') return new Response(JSON.stringify([]));
+    posts.push(JSON.parse(init.body).id);
+    await new Promise((r) => { finish = r; });
+    return new Response(JSON.stringify({ packages: [], version: '1.0.0', restoreMs: 10 }));
+  };
+  const { S, addPackage } = await import(new URL('js/store.js', root));
+  S.project = 'demo';
+
+  const first = addPackage('Humanizer');
+  const second = addPackage('Dapper');
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.deepEqual(posts, ['Humanizer']);
+  assert.equal(S.pkgBusy, 'Humanizer');
+  finish();
+  await Promise.all([first, second]);
+  assert.equal(S.pkgBusy, null);
+});

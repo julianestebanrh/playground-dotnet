@@ -8,7 +8,7 @@ import {
 import { Dropdown, Switch, Empty } from './widgets.js';
 
 const Head = ({ title, children }) => html`<div class="side-head"><span class="grow">${title}</span>${children}</div>`;
-const IconBtn = ({ icn, title, onClick, cls }) => html`<button class=${cx('btn ghost icon sm', cls)} title=${title} onClick=${(e) => { e.stopPropagation(); onClick(e); }}>${icon(icn, 15)}</button>`;
+const IconBtn = ({ icn, title, onClick, cls, disabled }) => html`<button class=${cx('btn ghost icon sm', cls)} title=${title} disabled=${disabled} onClick=${(e) => { e.stopPropagation(); onClick(e); }}>${icon(icn, 15)}</button>`;
 
 // ═════════════════════════ Files ═════════════════════════
 function buildTree(files) {
@@ -91,7 +91,7 @@ export function ProjectsView() {
 // ═════════════════════════ Packages ═════════════════════════
 function VersionMenu({ id, current }) {
   const [versions, setVersions] = useState(null);
-  return html`<${Dropdown} trigger=${() => html`<button class="btn sm ghost mono" title="Change version" onClick=${() => !versions && api.get(`/api/nuget/${enc(id)}/versions`).then(setVersions).catch(() => setVersions([]))}>${current} ${icon('chevdown', 12)}</button>`}>
+  return html`<${Dropdown} trigger=${() => html`<button class="btn sm ghost mono" title="Change version" disabled=${!!S.pkgBusy} onClick=${() => !versions && api.get(`/api/nuget/${enc(id)}/versions`).then(setVersions).catch(() => setVersions([]))}>${current} ${icon('chevdown', 12)}</button>`}>
     ${(close) => html`<div class="menu-title">Versions</div>${versions === null ? html`<div class="menu-item muted">Loading…</div>`
       : versions.length === 0 ? html`<div class="menu-item muted">Could not load versions (offline?)</div>`
       : versions.map((v) => html`<button key=${v} class=${cx('menu-item mono', v === current && 'on')} onClick=${() => { close(); if (v !== current) addPackage(id, v); }}>${v}</button>`)}`}
@@ -130,12 +130,15 @@ export function PackagesView() {
   const installed = new Map(S.packages.map((p) => [p.id.toLowerCase(), p]));
   return html`<${Head} title="NuGet packages" />
     <div class="side-body">
+      ${S.pkgBusy && html`<div class="banner info" role="status" style="margin:4px 0"><span class="spinner"></span>
+        <div class="grow"><b>Installing ${S.pkgBusy}…</b><div>Downloading and restoring. The first time can take a minute.</div>
+          <div class="progress indeterminate" style="margin-top:8px"><i></i></div></div></div>`}
       <div class="section-label">Installed · ${S.packages.length}</div>
       ${S.packages.length === 0 && html`<div class="muted" style="padding:2px 8px 8px">No packages yet. Search below to add one.</div>`}
       ${S.packages.map((p) => html`<div key=${p.id}>
         <div class="item">${icon('package', 15)}<span class="grow ellipsis" title=${p.id}>${p.id}</span><${VersionMenu} id=${p.id} current=${p.version} />
-          <span class="acts" style="margin-left:0"><${IconBtn} icn="x" title="Remove" onClick=${() => removePackage(p.id)} /></span></div>
-        ${updates[p.id] && html`<button class="btn sm ghost" style="margin:0 0 4px 27px" title=${`Update ${p.id} from ${p.version} to ${updates[p.id]}`} disabled=${S.pkgBusy === p.id} onClick=${() => addPackage(p.id, updates[p.id])}>
+          <span class="acts" style="margin-left:0"><${IconBtn} icn="x" title="Remove" disabled=${!!S.pkgBusy} onClick=${() => removePackage(p.id)} /></span></div>
+        ${updates[p.id] && html`<button class="btn sm ghost" style="margin:0 0 4px 27px" title=${`Update ${p.id} from ${p.version} to ${updates[p.id]}`} disabled=${!!S.pkgBusy} onClick=${() => addPackage(p.id, updates[p.id])}>
           ${S.pkgBusy === p.id ? html`<span class="spinner"></span>` : icon('upload', 13)} Update to <span class="mono">${updates[p.id]}</span></button>`}
       </div>`)}
 
@@ -148,7 +151,7 @@ export function PackagesView() {
         const have = installed.get(h.id.toLowerCase());
         return html`<div class="pkg" key=${h.id}>
           <div class="name"><span class="ellipsis grow">${h.id}</span>${h.verified && html`<span class="info" title="Verified owner">${icon('check', 13)}</span>`}
-            ${have ? html`<span class="pill ok">added</span>` : html`<button class="btn sm primary" disabled=${S.pkgBusy === h.id} onClick=${() => addPackage(h.id)}>${S.pkgBusy === h.id ? html`<span class="spinner"></span>` : icon('plus', 13)} Add</button>`}</div>
+            ${have ? html`<span class="pill ok">added</span>` : html`<button class="btn sm primary" disabled=${!!S.pkgBusy} onClick=${() => addPackage(h.id)}>${S.pkgBusy === h.id ? html`<span class="spinner"></span> Installing…` : html`${icon('plus', 13)} Add`}</button>`}</div>
           <div class="desc">${h.description || ''}</div>
           <div class="row muted" style="font-size:11px"><span class="mono">${h.version}</span><span>·</span><span>${compact(h.downloads)} downloads</span></div>
         </div>`;
