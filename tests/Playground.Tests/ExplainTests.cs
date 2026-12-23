@@ -1,0 +1,382 @@
+using System.Data.Common;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Playground.App.Core;
+using Playground.App.Services;
+using Xunit;
+
+namespace Playground.Tests;
+
+/// <summary>Plans for the queries a program ran. Asking for a plan must never run the query.</summary>
+[Collection("dotnet root")] // the last test builds and runs for real
+public sealed class ExplainTests : IAsyncLifetime
+{
+    readonly SdkService sdks = new();
+    readonly ProjectService projects;
+    readonly DbService db;
+    readonly Runner runner;
+    string name = "";
+
+    public ExplainTests()
+    {
+        projects = new ProjectService(sdks, new NuGetService());
+        db = new DbService(projects);
+        runner = new Runner(projects, sdks, db);
+    }
+
+    public async Task InitializeAsync()
+    {
+        name = (await projects.CreateAsync("plan-" + Guid.NewGuid().ToString("N")[..6], "hello", null, CancellationToken.None)).Name;
+        Sql("create table item(id integer primary key, price int); create index ix_price on item(price); insert into item(price) values (1), (2)");
+    }
+
+    public async Task DisposeAsync()
+    {
+        await runner.StopWarmAsync(name);
+        SqliteConnection.ClearAllPools();
+        projects.Delete(name);
+    }
+
+    string Database => Path.Combine(projects.Dir(name), "data.db");
+
+    object? Sql(string text)
+    {
+        using var conn = new SqliteConnection($"Data Source={Database};Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = text;
+        return cmd.ExecuteScalar();
+    }
+
+    ExplainRequest Request(string sql, string? file = null, params QueryArg[] args) =>
+        new(sql, new QueryTarget("sqlite", null, null, null, file ?? Database), [.. args], args.Length);
+
+    Task<ResultSet> Explain(ExplainRequest request) => db.ExplainAsync(name, request, CancellationToken.None);
+
+    static string Text(ResultSet plan) => string.Join("\n", plan.Rows.Select(r => r[0]));
+
+    [Fact]
+    public async Task A_captured_query_shows_the_plan_the_database_would_use()
+    {
+        var plan = await Explain(Request("-- tagged by EF\n\nSELECT * FROM item WHERE price > @p;", args: new QueryArg("@p", "Int32", null, "1")));
+
+        Assert.Contains("ix_price", Text(plan));
+    }
+
+    [Theory]
+    [InlineData("select 1; delete from item")]
+    [InlineData("delete from item where id = 1; delete from item")]
+    [InlineData("drop table item")]
+    [InlineData("analyze delete from item")]
+    [InlineData("vacuum")]
+    [InlineData("select /*! 1 */ 1")]
+    [InlineData("select * from item where price > …")]
+    public async Task Anything_but_one_whole_query_is_refused_and_nothing_runs(string sql)
+    {
+        await Assert.ThrowsAsync<ApiException>(() => Explain(Request(sql)));
+
+        Assert.Equal(2L, Sql("select count(*) from item"));
+    }
+
+    // Each of these once passed the check by hiding a keyword in a comment, and EXPLAIN ANALYZE runs the statement.
+    [Theory]
+    [InlineData("/**/ analyze /**/ select 1")]
+    [InlineData("--select\nanalyze select 1")]
+    [InlineData("/* /* */ select */ analyze select 1")]
+    [InlineData("/**/ pragma hard_heap_limit=1 --*/select")]
+    public async Task A_keyword_inside_a_comment_does_not_count(string sql)
+    {
+        // Refused before any database is chosen, so this holds for the servers too.
+        var request = Request(sql) with { Target = new QueryTarget("postgres", "nowhere", null, "none", null) };
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => Explain(request));
+
+        Assert.Contains("Only a single", error.Message);
+    }
+
+    [Fact]
+    public async Task A_link_in_the_project_to_a_database_outside_it_is_not_followed()
+    {
+        var outside = Directory.CreateTempSubdirectory("pg-outside-").FullName;
+        File.Copy(Database, Path.Combine(outside, "other.db"));
+        var link = Path.Combine(projects.Dir(name), "linked");
+        try { Directory.CreateSymbolicLink(link, outside); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; } // Windows without the right to link
+        try
+        {
+            await Assert.ThrowsAsync<ApiException>(() => Explain(Request("select * from item", Path.Combine(link, "other.db"))));
+        }
+        finally { Directory.Delete(link); Directory.Delete(outside, true); }
+    }
+
+    [Fact]
+    public async Task A_broken_saved_connection_does_not_block_the_ones_after_it()
+    {
+        var outside = Directory.CreateTempSubdirectory("pg-saved-").FullName;
+        var loop = Path.Combine(outside, "loop.db");
+        try { File.CreateSymbolicLink(loop, loop); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; } // Windows without the right to link
+        var good = Path.Combine(outside, "good.db");
+        File.Copy(Database, good);
+        var saved = new[] { db.Add("loop-" + name, "sqlite", $"Data Source={loop}"), db.Add("good-" + name, "sqlite", $"Data Source={good}") };
+        try { Assert.Contains("ix_price", Text(await Explain(Request("select * from item where price > 1", good)))); }
+        finally
+        {
+            foreach (var connection in saved) db.Remove(connection.Id);
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(outside, true);
+        }
+    }
+
+    [Fact]
+    public async Task Malformed_requests_are_refused_instead_of_crashing()
+    {
+        await Assert.ThrowsAsync<ApiException>(() => Explain(Request("select 1") with { Args = [null!], ParamCount = 1 }));
+        await Assert.ThrowsAsync<ApiException>(() => Explain(Request("select 1", "bad\0path")));
+    }
+
+    [Fact]
+    public async Task A_statement_with_no_steps_says_so_instead_of_showing_nothing()
+    {
+        var plan = await Explain(Request("insert into item(price) values (3)"));
+
+        Assert.NotEmpty(plan.Rows);
+    }
+
+    [Fact]
+    public async Task Explaining_a_delete_does_not_delete()
+    {
+        await Explain(Request("delete from item"));
+
+        Assert.Equal(2L, Sql("select count(*) from item"));
+    }
+
+    [Fact]
+    public async Task A_database_outside_the_project_that_was_never_added_is_not_opened()
+    {
+        var other = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".db");
+
+        await Assert.ThrowsAsync<ApiException>(() => Explain(Request("select 1", other)));
+
+        Assert.False(File.Exists(other));
+    }
+
+    [Fact]
+    public async Task Parameters_that_were_not_captured_are_reported()
+    {
+        var request = Request("select * from item where price > @p") with { Args = null, ParamCount = 1 };
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => Explain(request));
+
+        Assert.Contains("parameter", error.Message);
+    }
+
+    [Fact]
+    public async Task A_query_captured_from_a_real_run_can_be_explained()
+    {
+        var queries = await Capture("Microsoft.Data.Sqlite", "10.0.0", """
+            using var conn = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=data.db").Profile();
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "select id from item where price > $min";
+            var min = cmd.CreateParameter();
+            min.ParameterName = "$min";
+            min.Value = 1;
+            cmd.Parameters.Add(min);
+            cmd.ExecuteScalar();
+            """);
+        var sql = queries.Single();
+        Assert.Contains("ix_price", Text(await Explain(Captured(sql))));
+    }
+
+    [Fact]
+    public async Task Only_the_first_of_a_repeated_query_carries_what_its_plan_needs_and_never_too_much()
+    {
+        var queries = await Capture("Microsoft.Data.Sqlite", "10.0.0", """
+            using var conn = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=data.db").Profile();
+            conn.Open();
+            void Run(string sql, int parameters, object value)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = sql;
+                for (var i = 0; i < parameters; i++)
+                {
+                    var p = cmd.CreateParameter();
+                    p.ParameterName = "$p" + i;
+                    p.Value = value;
+                    cmd.Parameters.Add(p);
+                }
+                cmd.ExecuteScalar();
+            }
+            for (var i = 0; i < 3; i++) Run("select id from item where price > $p0", 1, i);
+            Run("select $p0 || $p1 || $p2 || $p3 || $p4", 5, new string('x', 1900));
+            """);
+
+        Assert.Equal(4, queries.Count);
+        Assert.Equal(JsonValueKind.Object, queries[0].GetProperty("target").ValueKind);
+        Assert.Equal(JsonValueKind.Array, queries[0].GetProperty("args").ValueKind);
+        Assert.All(queries.Skip(1).Take(2), q => Assert.Equal(JsonValueKind.Null, q.GetProperty("target").ValueKind));
+        Assert.All(queries.Skip(1).Take(2), q => Assert.Equal(JsonValueKind.Null, q.GetProperty("args").ValueKind));
+        // 9500 characters of values: more than a query's plan is worth carrying around.
+        Assert.Equal(JsonValueKind.Null, queries[3].GetProperty("args").ValueKind);
+    }
+
+    [Theory]
+    [InlineData("postgres", "Host=127.0.0.1;Port={0};Database=shop;Username=u;Password=p;Timeout=60")]
+    [InlineData("mysql", "Server=127.0.0.1;Port={0};Database=shop;User ID=u;Password=p;Connection Timeout=60")]
+    public async Task A_server_query_uses_the_saved_connection_that_points_where_it_ran(string provider, string template)
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0); // accepts and never answers
+        silent.Start();
+        var port = ((IPEndPoint)silent.LocalEndpoint).Port.ToString();
+        var saved = db.Add("silent-" + name, provider, string.Format(template, port));
+        db.PlanTimeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            ExplainRequest At(string server, string? onPort, string database) =>
+                new("select 1", new QueryTarget(provider, server, onPort, database, null), [], 0);
+
+            // Matched, so it tries to connect and gives up.
+            var error = await Assert.ThrowsAsync<ApiException>(() => Explain(At("127.0.0.1", port, "shop")));
+            Assert.Contains("in time", error.Message);
+
+            foreach (var elsewhere in new[] { At("127.0.0.2", port, "shop"), At("127.0.0.1", "1", "shop"), At("127.0.0.1", port, "other") })
+                Assert.Contains("Databases panel", (await Assert.ThrowsAsync<ApiException>(() => Explain(elsewhere))).Message);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Theory]
+    [InlineData("postgres", "Host=nowhere.invalid;Database=shop;Username=u", "5432")]
+    [InlineData("mysql", "Server=nowhere.invalid;Database=shop;User ID=u", "3306")]
+    public async Task A_port_left_out_means_the_usual_one(string provider, string connectionString, string usual)
+    {
+        var saved = db.Add("default-" + name, provider, connectionString);
+        try
+        {
+            var error = await Assert.ThrowsAsync<ApiException>(() =>
+                Explain(new("select 1", new QueryTarget(provider, "nowhere.invalid", usual, "shop", null), [], 0)));
+
+            Assert.DoesNotContain("Databases panel", error.Message);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Fact]
+    public async Task An_unreadable_saved_database_neither_blocks_the_others_nor_crashes()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var outside = Directory.CreateTempSubdirectory("pg-saved-").FullName;
+        var locked = Directory.CreateDirectory(Path.Combine(outside, "locked")).FullName;
+        var good = Path.Combine(outside, "good.db");
+        File.Copy(Database, good);
+        var hidden = Path.Combine(locked, "hidden.db");
+        var saved = new[] { db.Add("locked-" + name, "sqlite", $"Data Source={hidden}"), db.Add("open-" + name, "sqlite", $"Data Source={good}") };
+        File.SetUnixFileMode(locked, UnixFileMode.None);
+        try
+        {
+            Assert.Contains("ix_price", Text(await Explain(Request("select * from item where price > 1", good))));
+            await Assert.ThrowsAsync<ApiException>(() => Explain(Request("select 1", hidden)));
+        }
+        finally
+        {
+            File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            foreach (var connection in saved) db.Remove(connection.Id);
+            Directory.Delete(outside, true);
+        }
+    }
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public Task PostgreSql_plans_are_asked_for_without_running_anything() => AgainstServer(
+        "postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES")!, "Npgsql", "10.0.0", "Npgsql.NpgsqlConnection",
+        cs => new Npgsql.NpgsqlConnection(cs),
+        t => [$"create function {t}_side() returns int language plpgsql as $$ begin insert into {t}_hit values (1); return 1; end $$"]);
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public Task MySql_plans_are_asked_for_without_running_anything() => AgainstServer(
+        "mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!, "MySqlConnector", "3.0.0", "MySqlConnector.MySqlConnection",
+        cs => new MySqlConnector.MySqlConnection(cs),
+        t => ["set global log_bin_trust_function_creators = 1",
+              $"create function {t}_side() returns int deterministic modifies sql data begin insert into {t}_hit values (1); return 1; end"]);
+
+    /// <summary>Runs a real program against the server, then asks for plans of what it did and of writes.</summary>
+    async Task AgainstServer(string provider, string connectionString, string package, string version, string type,
+        Func<string, DbConnection> open, Func<string, string[]> function)
+    {
+        var t = "plan_" + Guid.NewGuid().ToString("N")[..8];
+        await using var conn = open(connectionString);
+        await conn.OpenAsync();
+        async Task<object?> Server(string text)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = text;
+            return await cmd.ExecuteScalarAsync();
+        }
+        foreach (var statement in (string[])[$"create table {t}(id int primary key, price int)", $"insert into {t} values (1, 1), (2, 2)",
+            $"create table {t}_hit(n int)", .. function(t)])
+            await Server(statement);
+        var saved = db.Add(t, provider, connectionString);
+        try
+        {
+            var query = (await Capture(package, version, $$"""
+                using var conn = new {{type}}("{{connectionString}}").Profile();
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "select id from {{t}} where id = @id";
+                var id = cmd.CreateParameter();
+                id.ParameterName = "@id";
+                id.Value = 1;
+                cmd.Parameters.Add(id);
+                cmd.ExecuteScalar();
+                """)).Single();
+            var captured = Captured(query);
+
+            Assert.NotEmpty((await Explain(captured)).Rows);
+
+            foreach (var write in (string[])[$"insert into {t} values (3, 3)", $"update {t} set price = 9", $"delete from {t}"])
+                Assert.NotEmpty((await Explain(captured with { Sql = write, Args = [], ParamCount = 0 })).Rows);
+            // A function that writes, called from a query: the plan may be refused, but the function must not run.
+            try { await Explain(captured with { Sql = $"select {t}_side()", Args = [], ParamCount = 0 }); }
+            catch (ApiException) { }
+            // A value the driver cannot send must be reported like any other reason.
+            try { await Explain(captured with { Args = [new QueryArg("@id", "UInt64", null, "1")] }); }
+            catch (ApiException) { }
+
+            Assert.Equal(2L, Convert.ToInt64(await Server($"select count(*) from {t}")));
+            Assert.Equal(3L, Convert.ToInt64(await Server($"select sum(price) from {t}")));
+            Assert.Equal(0L, Convert.ToInt64(await Server($"select count(*) from {t}_hit")));
+        }
+        finally
+        {
+            db.Remove(saved.Id);
+            foreach (var statement in (string[])[$"drop function {t}_side", $"drop table {t}", $"drop table {t}_hit"]) await Server(statement);
+        }
+    }
+
+    async Task<List<JsonElement>> Capture(string package, string version, string program)
+    {
+        var dir = projects.Dir(name);
+        File.WriteAllText(Path.Combine(dir, "Program.cs"), program);
+        File.WriteAllText(Path.Combine(dir, "app.csproj"), File.ReadAllText(Path.Combine(dir, "app.csproj"))
+            .Replace("</Project>", $"<ItemGroup><PackageReference Include=\"{package}\" Version=\"{version}\" /></ItemGroup></Project>"));
+
+        var events = new List<JsonElement>();
+        await foreach (var ev in runner.Start(name, new RunOptions(null, 60, false)).Events.Reader.ReadAllAsync())
+            events.Add(JsonSerializer.SerializeToElement(ev));
+        return [.. events.Where(e => e.TryGetProperty("k", out var kind) && kind.GetString() == "sql").Select(e => e.GetProperty("d"))];
+    }
+
+    static ExplainRequest Captured(JsonElement query) =>
+        query.Deserialize<ExplainRequest>(Net.Json)! with { Sql = query.GetProperty("text").GetString() };
+}
+
+/// <summary>Needs a real server: set the variable to a connection string for a throwaway database.</summary>
+public sealed class ServerFactAttribute : FactAttribute
+{
+    public ServerFactAttribute(string variable)
+    {
+        if (Environment.GetEnvironmentVariable(variable) is null) Skip = $"Set {variable} to run against a server.";
+    }
+}

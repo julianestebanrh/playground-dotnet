@@ -1,0 +1,236 @@
+using System.Data.Common;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Microsoft.Data.Sqlite;
+using Playground.App.Core;
+
+namespace Playground.App.Services;
+
+/// <summary>Where a captured query ran: a SQLite file, or a server without its credentials.</summary>
+public sealed record QueryTarget(string? Provider, string? Server, string? Port, string? Database, string? File);
+public sealed record QueryArg(string? Name, string? Type, string? DbType, string? Value);
+public sealed record ExplainRequest(string? Sql, QueryTarget? Target, List<QueryArg>? Args, int ParamCount);
+
+/// <summary>Estimated plans for the queries a program ran. Nothing here may run the query itself.</summary>
+public sealed partial class DbService
+{
+    [GeneratedRegex(@"\A(?:select|with|insert|update|delete|replace)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex Explainable();
+
+    public TimeSpan PlanTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    public async Task<ResultSet> ExplainAsync(string project, ExplainRequest request, CancellationToken ct)
+    {
+        var sql = SingleQuery(request.Sql);
+        var args = request.Args ?? [];
+        if (args.Count != request.ParamCount || args.Any(a => a is null))
+            throw new ApiException(400, "This query's parameter values were not captured, so its plan cannot be asked for.");
+        var target = request.Target;
+        var (provider, cs) = target?.Provider switch
+        {
+            "sqlite" => ("sqlite", ReadOnlySqlite(project, target.File)),
+            "postgres" or "mysql" => (target.Provider, SavedConnection(target)),
+            _ => throw new ApiException(400, "Plans are available for SQLite, PostgreSQL and MySQL."),
+        };
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(PlanTimeout);
+        try
+        {
+            // Not every driver watches the token while it connects, so the wait has its own limit.
+            return await Task.Run(() => Plan(provider, cs, sql, args, timeout.Token)).WaitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new ApiException(400, "The database did not answer in time.");
+        }
+        catch (Exception ex) when (ex is not (ApiException or OperationCanceledException))
+        {
+            // Whatever the driver throws (a value it cannot send, say) is the reason there is no plan.
+            throw new ApiException(400, ex.Message.Split('\n')[0]);
+        }
+    }
+
+    async Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct)
+    {
+        await using var conn = Create(provider, cs);
+        await conn.OpenAsync(ct);
+        // EXPLAIN never runs the statement. The transaction is a second lock, and SQLite is opened read-only instead.
+        // MySQL refuses to explain a write in a read-only transaction, so for writes it is only rolled back.
+        var writes = !sql.StartsWith("select", StringComparison.OrdinalIgnoreCase) && !sql.StartsWith("with", StringComparison.OrdinalIgnoreCase);
+        if (provider != "sqlite")
+            await Exec(conn, provider == "postgres" ? "BEGIN READ ONLY" : writes ? "START TRANSACTION" : "START TRANSACTION READ ONLY", ct);
+        try
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = (provider == "sqlite" ? "EXPLAIN QUERY PLAN " : "EXPLAIN ") + sql;
+            cmd.CommandTimeout = 25;
+            foreach (var arg in args) cmd.Parameters.Add(Parameter(cmd, arg));
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            var columns = Enumerable.Range(0, reader.FieldCount).Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
+            var rows = new List<object?[]>();
+            while (rows.Count < 500 && await reader.ReadAsync(ct))
+                rows.Add([.. Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader.IsDBNull(i) ? null : reader.GetValue(i)))]);
+            return provider == "sqlite" ? Tree(rows) : new ResultSet(columns, rows, false, -1);
+        }
+        finally
+        {
+            if (provider != "sqlite") await Rollback(conn);
+        }
+    }
+
+    /// <summary>
+    /// The statement to prefix with EXPLAIN, from its first keyword on. Comments before it are dropped, not matched
+    /// over: what follows EXPLAIN must be that keyword, or ANALYZE or PRAGMA could follow it and run. A second
+    /// statement after it would simply run too, so there must be none.
+    /// </summary>
+    static string SingleQuery(string? sql)
+    {
+        var text = (sql ?? "").TrimEnd().TrimEnd(';').TrimEnd();
+        if (text.EndsWith('…')) throw new ApiException(400, "This query was too long to be captured whole.");
+        var statement = text[FirstKeyword(text)..];
+        // Deliberately strict: a ';' inside a string is refused too. "/*!" is SQL that MySQL runs despite looking like a comment.
+        if (statement.Contains(';') || text.Contains("/*!", StringComparison.Ordinal) || !Explainable().IsMatch(statement))
+            throw new ApiException(400, "Only a single SELECT, INSERT, UPDATE or DELETE can be explained.");
+        return statement;
+    }
+
+    /// <summary>Skips blanks and comments; block comments nest, as PostgreSQL reads them.</summary>
+    static int FirstKeyword(string sql)
+    {
+        var i = 0;
+        var depth = 0;
+        while (i < sql.Length)
+        {
+            var two = sql.AsSpan(i, Math.Min(2, sql.Length - i));
+            if (two is "/*") { depth++; i += 2; }
+            else if (depth > 0) { if (two is "*/") { depth--; i += 2; } else i++; }
+            else if (two is "--") { var end = sql.IndexOf('\n', i); i = end < 0 ? sql.Length : end + 1; }
+            else if (char.IsWhiteSpace(sql[i])) i++;
+            else break;
+        }
+        return i;
+    }
+
+    string ReadOnlySqlite(string project, string? file)
+    {
+        if (string.IsNullOrEmpty(file) || file.Contains('\0')) throw new ApiException(400, "This query did not run against a database file.");
+        var full = RealPath(file);
+        var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        var inProject = full.StartsWith(RealPath(projects.Dir(project)) + Path.DirectorySeparatorChar, comparison);
+        if (!inProject && !All().Any(c => c.Provider == "sqlite" && full.Equals(SqliteFile(c.ConnectionString), comparison)))
+            throw new ApiException(400, "This database is not in the project or in the Databases panel.");
+        if (!File.Exists(full)) throw new ApiException(404, "The database file no longer exists.");
+        // No pooling: an idle handle would stop Windows from deleting or renaming the project.
+        return new SqliteConnectionStringBuilder { DataSource = full, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ConnectionString;
+    }
+
+    static string? SqliteFile(string connectionString)
+    {
+        try { return RealPath(new SqliteConnectionStringBuilder(connectionString).DataSource); }
+        catch (Exception e) when (e is ArgumentException or ApiException) { return null; } // broken: it matches nothing
+    }
+
+    /// <summary>The path with every link in it followed, so a link inside the project cannot lead the app elsewhere.</summary>
+    static string RealPath(string path, int depth = 0)
+    {
+        if (depth > 16) throw new ApiException(400, "Too many links in the database path.");
+        var full = Path.GetFullPath(path);
+        var current = Path.GetPathRoot(full)!;
+        foreach (var segment in full[current.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            string? link;
+            try { link = new FileInfo(current).LinkTarget; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new ApiException(400, "The database path cannot be read."); }
+            if (link is not null)
+                current = RealPath(Path.GetFullPath(link, Path.GetDirectoryName(current)!), depth + 1);
+        }
+        return current;
+    }
+
+    /// <summary>The saved connection that points where the query ran. The program's own credentials never leave it.</summary>
+    string SavedConnection(QueryTarget target) =>
+        All().FirstOrDefault(c => c.Provider == target.Provider && Matches(c, target))?.ConnectionString
+        ?? throw new ApiException(400, "This query ran against a database that is not in the Databases panel. Add its connection there.");
+
+    static bool Matches(ConnectionInfo connection, QueryTarget target)
+    {
+        try
+        {
+            var cs = new DbConnectionStringBuilder { ConnectionString = connection.ConnectionString };
+            string Get(params string[] keys) => keys.Select(k => cs.TryGetValue(k, out var v) ? v?.ToString() : null).FirstOrDefault(v => !string.IsNullOrEmpty(v)) ?? "";
+            var defaultPort = connection.Provider == "postgres" ? "5432" : "3306";
+            string Port(string? p) => string.IsNullOrEmpty(p) ? defaultPort : p;
+            using var probe = Create(connection.Provider, connection.ConnectionString); // never opened: it only reads the database name
+            return Get("Host", "Server", "Data Source").Equals(target.Server, StringComparison.OrdinalIgnoreCase)
+                && Port(Get("Port")) == Port(target.Port)
+                && probe.Database == target.Database;
+        }
+        catch (ArgumentException) { return false; }
+    }
+
+    static async Task Exec(DbConnection conn, string sql, CancellationToken ct)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    static async Task Rollback(DbConnection conn)
+    {
+        // If the connection broke, the server rolls back by itself, and the first error is the one to report.
+        try { await Exec(conn, "ROLLBACK", CancellationToken.None); }
+        catch (Exception e) when (e is DbException or InvalidOperationException) { }
+    }
+
+    static DbParameter Parameter(DbCommand cmd, QueryArg arg)
+    {
+        var c = CultureInfo.InvariantCulture;
+        var parameter = cmd.CreateParameter();
+        parameter.ParameterName = arg.Name ?? "";
+        if (arg.Value is not { } v)
+        {
+            if (Enum.TryParse<System.Data.DbType>(arg.DbType, out var type) && type is not System.Data.DbType.Object) parameter.DbType = type;
+            parameter.Value = DBNull.Value;
+            return parameter;
+        }
+        parameter.Value = arg.Type switch
+        {
+            "Boolean" => bool.Parse(v),
+            "Byte" => byte.Parse(v, c),
+            "SByte" => sbyte.Parse(v, c),
+            "Int16" => short.Parse(v, c),
+            "UInt16" => ushort.Parse(v, c),
+            "Int32" => int.Parse(v, c),
+            "UInt32" => uint.Parse(v, c),
+            "Int64" => long.Parse(v, c),
+            "UInt64" => ulong.Parse(v, c),
+            "Single" => float.Parse(v, c),
+            "Double" => double.Parse(v, c),
+            "Decimal" => decimal.Parse(v, c),
+            "Guid" => Guid.Parse(v),
+            "DateTime" => DateTime.Parse(v, c, DateTimeStyles.RoundtripKind),
+            "DateTimeOffset" => DateTimeOffset.Parse(v, c, DateTimeStyles.RoundtripKind),
+            "DateOnly" => DateOnly.Parse(v, c),
+            "TimeOnly" => TimeOnly.Parse(v, c),
+            "TimeSpan" => TimeSpan.Parse(v, c),
+            _ => v,
+        };
+        return parameter;
+    }
+
+    /// <summary>SQLite answers with (id, parent, notused, detail) rows; indent each under its parent.</summary>
+    static ResultSet Tree(List<object?[]> rows)
+    {
+        var depth = new Dictionary<long, int> { [0] = -1 };
+        var lines = rows.Select(r =>
+        {
+            var level = depth.GetValueOrDefault(Convert.ToInt64(r[1]), -1) + 1;
+            depth[Convert.ToInt64(r[0])] = level;
+            return new object?[] { new string(' ', level * 3) + r[3] };
+        }).ToList();
+        if (lines.Count == 0) lines.Add(["SQLite reports no steps for this statement."]);
+        return new ResultSet([new Col("QUERY PLAN", "String")], lines, false, -1);
+    }
+}

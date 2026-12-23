@@ -9,6 +9,7 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -313,6 +314,75 @@ public static class Pg
         Emit("sql", new { text = Shorten(text, 4000), ms, kind, paramCount, parameters, error });
     }
 
+    // Besides what the Queries tab shows, reports where the command ran and its parameter values, so the app can
+    // ask that database for the plan. Never the connection string: it may hold a password.
+    internal static void TraceCommand(DbCommand command, double ms, string kind, string? error)
+    {
+        if (_benching) return;
+        var ps = command.Parameters.Cast<DbParameter>().ToList();
+        var shown = ps.Count > 0 ? string.Join(", ", ps.Take(8).Select(p => $"{p.ParameterName}={p.Value}")) : null;
+        // The Queries tab asks for the plan of the first command of each group, so only the first with a given text
+        // carries what that takes: a loop of a thousand inserts must not send a thousand copies of its values.
+        var sql = command.CommandText;
+        var target = FirstWith(sql) ? Target(command.Connection) : null;
+        var args = target is null || sql.Length > 4000 ? null : Args(ps); // a shortened text cannot be explained
+        Emit("sql", new { text = Shorten(sql, 4000), ms, kind, paramCount = ps.Count, parameters = shown, error, target, args });
+    }
+
+    // Hashes, not the texts: this lives in the program being measured. A collision only costs one Explain button.
+    static readonly HashSet<int> _seen = [];
+    static bool FirstWith(string sql) { lock (_seen) return _seen.Add(sql.GetHashCode()); }
+
+    static object? Target(DbConnection? connection)
+    {
+        try
+        {
+            var provider = connection?.GetType().Name switch { "SqliteConnection" => "sqlite", "NpgsqlConnection" => "postgres", "MySqlConnection" => "mysql", _ => null };
+            if (provider is null) return null;
+            var cs = new DbConnectionStringBuilder { ConnectionString = connection!.ConnectionString };
+            string Get(params string[] keys) => keys.Select(k => cs.TryGetValue(k, out var v) ? v?.ToString() : null).FirstOrDefault(v => !string.IsNullOrEmpty(v)) ?? "";
+            if (provider != "sqlite") return new { provider, server = Get("Host", "Server", "Data Source"), port = Get("Port"), database = connection.Database };
+
+            var source = Get("Data Source", "DataSource", "Filename");
+            if (source.Length == 0 || source == ":memory:") return null;
+            var file = Path.GetFullPath(source);
+            // The working directory may be reported through a symlink (macOS /var): say it the way the app knows the project.
+            var cwd = Directory.GetCurrentDirectory() + Path.DirectorySeparatorChar;
+            if (Environment.GetEnvironmentVariable("PG_PROJECT_DIR") is { Length: > 0 } dir && file.StartsWith(cwd, StringComparison.Ordinal))
+                file = Path.Combine(dir, file[cwd.Length..]);
+            return new { provider, file };
+        }
+        catch { return null; } // a plan is a convenience: never fail the program's query over it
+    }
+
+    // Null when the values cannot be sent back exactly (binary data, arrays) or are too much to carry around.
+    static List<object>? Args(List<DbParameter> parameters)
+    {
+        if (parameters.Count > 100) return null;
+        var args = new List<object>(parameters.Count);
+        var length = 0;
+        foreach (var p in parameters)
+        {
+            var value = p.Value is Enum e ? Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType())) : p.Value;
+            string? text = null;
+            switch (value)
+            {
+                case null or DBNull: break;
+                case string s when s.Length <= 2000: text = s; break;
+                case DateTime d: text = d.ToString("O"); break;
+                case DateTimeOffset d: text = d.ToString("O"); break;
+                case DateOnly d: text = d.ToString("O"); break;
+                case TimeOnly t: text = t.ToString("O"); break;
+                case bool or byte or sbyte or short or ushort or int or uint or long or ulong or float or double or decimal or Guid or TimeSpan or char:
+                    text = Convert.ToString(value, CultureInfo.InvariantCulture); break;
+                default: return null;
+            }
+            if ((length += text?.Length ?? 0) > 8000) return null;
+            args.Add(new { name = p.ParameterName, type = text is null ? null : value!.GetType().Name, dbType = p.DbType.ToString(), value = text });
+        }
+        return args;
+    }
+
     // ───────────────────────────── formatting ─────────────────────────────
 
     internal static string Fmt(double ns) => FormattableString.Invariant(ns switch
@@ -492,11 +562,7 @@ internal sealed class PgProfiledCommand : DbCommand
         finally { Report(kind, sw.Elapsed.TotalMilliseconds, error); }
     }
 
-    void Report(string kind, double ms, string? error)
-    {
-        var ps = _inner.Parameters.Cast<DbParameter>().Take(8).Select(p => $"{p.ParameterName}={p.Value}").ToArray();
-        Pg.TraceSql(_inner.CommandText, ms, kind, _inner.Parameters.Count, ps.Length > 0 ? string.Join(", ", ps) : null, error);
-    }
+    void Report(string kind, double ms, string? error) => Pg.TraceCommand(_inner, ms, kind, error);
 
     protected override void Dispose(bool disposing) { if (disposing) _inner.Dispose(); base.Dispose(disposing); }
 }
