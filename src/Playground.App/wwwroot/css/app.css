@@ -150,7 +150,8 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .item { display: flex; align-items: center; gap: 9px; padding: 6px 8px; border-radius: 8px; color: var(--text-2); cursor: pointer; position: relative; min-height: 30px; }
 .item:hover { background: var(--hover); color: var(--text); }
 .item.on { background: var(--accent-soft); color: var(--text); }
-.item .acts { margin-left: auto; display: none; gap: 2px; }
+/* The buttons are taller than the row text: the negative margin keeps the row from growing on hover. */
+.item .acts { margin: -4px 0 -4px auto; display: none; gap: 2px; }
 .item:hover .acts { display: flex; }
 .item .meta { margin-left: auto; color: var(--muted); font-size: 11px; }
 .item:hover .meta.hide-hover { display: none; }
