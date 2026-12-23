@@ -80,7 +80,7 @@ public static class Endpoints
         {
             runner.Stop(name);
             await runner.StopWarmAsync(name);
-            projects.Delete(name);
+            await code.RemoveAsync(name, () => projects.Delete(name));
             return Results.NoContent();
         });
 

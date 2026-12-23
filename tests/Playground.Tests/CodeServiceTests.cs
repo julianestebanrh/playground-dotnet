@@ -28,11 +28,7 @@ public class CodeServiceTests : IAsyncLifetime
         name = (await projects.CreateAsync("lang-tests", "hello", null, CancellationToken.None)).Name;
     }
 
-    public Task DisposeAsync()
-    {
-        if (name.Length > 0) { code.Forget(name); projects.Delete(name); }
-        return Task.CompletedTask;
-    }
+    public Task DisposeAsync() => name.Length > 0 ? code.RemoveAsync(name, () => projects.Delete(name)) : Task.CompletedTask;
 
     async Task<CompletionResult> Complete(string text, string? trigger = null)
     {

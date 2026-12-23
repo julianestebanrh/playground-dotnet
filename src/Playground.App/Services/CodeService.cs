@@ -45,8 +45,9 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
         public readonly string Name = name;
         public readonly SemaphoreSlim Gate = new(1, 1);
         public Task<RefSet?>? Loading;
-        public Task Loads = Task.CompletedTask; // every load still running, the superseded ones too
+        public Task Loads = Task.CompletedTask; // every load started since the last stop, superseded or finished ones too
         public CancellationTokenSource LoadStop = new(); // cancels all of them
+        public bool Removing; // the project is being deleted: nothing may load it again
         public string Key = "";
         public AdhocWorkspace? Ws;
         public ProjectId? Pid;
@@ -101,6 +102,9 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
 
     // ───────────────────────────── lifecycle ─────────────────────────────
 
+    /// <summary>Why the last load of the project's references gave up, or null.</summary>
+    internal string? LoadError(string project) => contexts.TryGetValue(project, out var ctx) ? ctx.Error : null;
+
     /// <summary>A restore that cannot finish must not hold up the builds queued behind it for ever.</summary>
     internal TimeSpan LoadTimeout { get; init; } = TimeSpan.FromMinutes(5);
 
@@ -138,7 +142,21 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
         return stopped;
     }
 
-    public void Forget(string project) => contexts.TryRemove(project, out _);
+    /// <summary>
+    /// Stops the project's loads, runs <paramref name="remove"/> once their processes are gone, and drops what was
+    /// kept about it. No load starts in between, so none is left working in a folder that is no longer there.
+    /// </summary>
+    public async Task RemoveAsync(string project, Action remove)
+    {
+        var ctx = Context(project);
+        lock (ctx) ctx.Removing = true;
+        try
+        {
+            await StopLoads(ctx);
+            remove();
+        }
+        finally { contexts.TryRemove(project, out _); } // also when it failed: the next request starts over
+    }
 
     Ctx Context(string project)
     {
@@ -159,6 +177,7 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
         Task<RefSet?> task;
         lock (ctx)
         {
+            if (ctx.Removing) return null;
             if (ctx.Refs is not null && ctx.Key == key) return ctx.Refs;
             if (ctx.Loading is { IsCompleted: false } running && ctx.Key == key) task = running;
             else if (ctx.Key == key && ctx.Refs is null && ctx.Loading is not null && DateTime.UtcNow - ctx.FailedAt < TimeSpan.FromSeconds(20)) return null;
