@@ -57,10 +57,13 @@ public sealed partial class DbService
         }
     }
 
-    /// <summary>The connection string with its connect limit (none, when 0) lowered to <paramref name="limit"/>.</summary>
-    static string ConnectingWithin(string provider, string cs, TimeSpan limit)
+    /// <summary>
+    /// The connection string with its connect limit (none, when 0) lowered to a second past <paramref name="limit"/>.
+    /// The second lets the wait's own limit end first: two equal limits race, and the driver words the failure its way.
+    /// </summary>
+    internal static string ConnectingWithin(string provider, string cs, TimeSpan limit)
     {
-        var seconds = (int)Math.Clamp(Math.Ceiling(limit.TotalSeconds), 1, 600);
+        var seconds = (int)Math.Clamp(Math.Ceiling(limit.TotalSeconds) + 1, 1, 600);
         switch (provider)
         {
             case "postgres":

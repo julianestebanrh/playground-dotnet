@@ -345,6 +345,22 @@ public sealed class ExplainTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("postgres", "Host=x;Timeout=60", "Timeout")]
+    [InlineData("postgres", "Host=x;Timeout=0", "Timeout")]
+    [InlineData("mysql", "Server=x;Connection Timeout=60", "Connection Timeout")]
+    [InlineData("mysql", "Server=x;Connection Timeout=0", "Connection Timeout")]
+    public void The_connect_limit_lets_the_wait_give_up_first(string provider, string connectionString, string key)
+    {
+        var bounded = new DbConnectionStringBuilder
+        {
+            ConnectionString = DbService.ConnectingWithin(provider, connectionString, TimeSpan.FromSeconds(1)),
+        };
+
+        // Equal limits race, and the driver winning answers with its own words instead of "did not answer in time".
+        Assert.Equal("2", bounded[key].ToString());
+    }
+
+    [Theory]
     [InlineData("select * from item where price > @p", "not a number", true)]
     [InlineData("select * from no_such_table where price > @p", "1", false)]
     public async Task Only_a_failure_the_database_did_not_report_is_written_down(string sql, string value, bool written)
