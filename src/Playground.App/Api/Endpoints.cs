@@ -39,7 +39,7 @@ public static class Endpoints
 
         api.MapGet("/state", (DesktopShell shell) => new
         {
-            version = "1.0.0",
+            version = AppVersion.Current,
             os = RuntimeInformation.OSDescription,
             platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "mac" : "linux",
             arch = RuntimeInformation.OSArchitecture.ToString(),
