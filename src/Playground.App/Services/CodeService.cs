@@ -45,6 +45,8 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
         public readonly string Name = name;
         public readonly SemaphoreSlim Gate = new(1, 1);
         public Task<RefSet?>? Loading;
+        public Task Loads = Task.CompletedTask; // every load still running, the superseded ones too
+        public CancellationTokenSource LoadStop = new(); // cancels all of them
         public string Key = "";
         public AdhocWorkspace? Ws;
         public ProjectId? Pid;
@@ -99,13 +101,41 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
 
     // ───────────────────────────── lifecycle ─────────────────────────────
 
+    /// <summary>A restore that cannot finish must not hold up the builds queued behind it for ever.</summary>
+    internal TimeSpan LoadTimeout { get; init; } = TimeSpan.FromMinutes(5);
+
     /// <summary>Starts (or reuses) the background load of the project's references and warms Roslyn up. Returns that load, unawaited.</summary>
-    public Task Open(string project)
+    /// <param name="ct">Stops the load, whoever started it; the returned task then ends once its processes are gone.</param>
+    public Task Open(string project, CancellationToken ct = default)
     {
         var ctx = Context(project);
         ctx.LastUsed = DateTime.UtcNow;
         EnsureSweeper();
-        return EnsureRefsAsync(ctx, CancellationToken.None);
+        return OpenAsync(ctx, ct);
+    }
+
+    async Task OpenAsync(Ctx ctx, CancellationToken ct)
+    {
+        var load = EnsureRefsAsync(ctx, CancellationToken.None);
+        var stopped = Task.CompletedTask;
+        using (ct.Register(() => stopped = StopLoads(ctx))) // leaving the block waits for a stop in progress
+            await load;
+        await stopped;
+    }
+
+    /// <summary>Stops the loads running now and returns them: whoever waits must not wait for one started afterwards.</summary>
+    static Task StopLoads(Ctx ctx)
+    {
+        CancellationTokenSource stop;
+        Task stopped;
+        lock (ctx)
+        {
+            (stop, stopped) = (ctx.LoadStop, ctx.Loads);
+            (ctx.LoadStop, ctx.Loads) = (new(), Task.CompletedTask);
+            ctx.Key = ""; // a stopped load says nothing about the project: the next request loads again
+        }
+        stop.Cancel();
+        return stopped;
     }
 
     public void Forget(string project) => contexts.TryRemove(project, out _);
@@ -135,31 +165,43 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
             else
             {
                 ctx.Key = key;
-                ctx.Loading = task = LoadRefsAsync(ctx, key, dir, csproj, assets, sdk);
+                ctx.Loading = task = LoadRefsAsync(ctx, key, dir, csproj, assets, sdk, ctx.LoadStop.Token);
+                ctx.Loads = Task.WhenAll(ctx.Loads, task);
             }
         }
         return await task.WaitAsync(ct);
     }
 
-    async Task<RefSet?> LoadRefsAsync(Ctx ctx, string key, string dir, string csproj, string assets, SdkInfo sdk)
+    async Task<RefSet?> LoadRefsAsync(Ctx ctx, string key, string dir, string csproj, string assets, SdkInfo sdk, CancellationToken stop)
     {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(LoadTimeout);
         try
         {
             projects.EnsureKit(dir);
             var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
 
+            // A cancelled process only returns a failing exit code, so the token is checked on both sides of it.
+            async Task<(int Code, string Output)> Dotnet(string[] args, TimeSpan timeout)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                var result = await Proc.Capture(sdk.Dotnet, args, dir, env, timeout, deadline.Token);
+                deadline.Token.ThrowIfCancellationRequested();
+                return result;
+            }
+
             if (!File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(csproj))
             {
-                var (rc, rout) = await Proc.Capture(sdk.Dotnet, ["restore", csproj, "--nologo", "-v", "q", "-p:NuGetAudit=false"], dir, env, TimeSpan.FromMinutes(5));
+                var (rc, _) = await Dotnet(["restore", csproj, "--nologo", "-v", "q", "-p:NuGetAudit=false"], TimeSpan.FromMinutes(5));
                 if (rc != 0) { ctx.Error = "restore failed"; ctx.FailedAt = DateTime.UtcNow; return null; }
             }
 
-            var (code, output) = await Proc.Capture(sdk.Dotnet,
+            var (code, output) = await Dotnet(
             [
                 "msbuild", csproj, "-nologo", "-t:ResolveAssemblyReferences;FindReferenceAssembliesForReferences",
                 "-getItem:ReferencePathWithRefAssemblies", "-getItem:Using",
                 "-getProperty:LangVersion", "-getProperty:DefineConstants", "-getProperty:Nullable", "-getProperty:OutputType", "-getProperty:AllowUnsafeBlocks",
-            ], dir, env, TimeSpan.FromMinutes(2));
+            ], TimeSpan.FromMinutes(2));
             var start = output.IndexOf('{');
             var end = output.LastIndexOf('}');
             if (code != 0 || start < 0 || end < start) { ctx.Error = "could not resolve references"; ctx.FailedAt = DateTime.UtcNow; return null; }
@@ -205,9 +247,10 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
             lock (ctx) { if (ctx.Key == key) { ctx.Refs = set; ctx.Error = null; } } // a newer load may have superseded this one
             return set;
         }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { return null; }
         catch (Exception ex)
         {
-            ctx.Error = ex.Message;
+            ctx.Error = deadline.IsCancellationRequested ? "loading the references timed out" : ex.Message;
             ctx.FailedAt = DateTime.UtcNow;
             return null;
         }

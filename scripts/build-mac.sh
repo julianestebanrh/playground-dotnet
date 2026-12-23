@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds "Playground .NET.app" for macOS (self-contained: no .NET runtime needed to launch the app).
 # Usage: scripts/build-mac.sh [osx-arm64|osx-x64]   (default: this machine's architecture)
+# VERSION stamps the app and the bundle (releases pass the tag without its "v"; default 1.0.0).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 rid="${1:-}"
@@ -12,7 +13,7 @@ app="$out/Playground .NET.app"
 rm -rf "$out"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 echo "▸ Publishing ${rid}…"
 dotnet publish "$root/src/Playground.App" -c Release -r "$rid" --self-contained true \
-  -p:PublishReadyToRun=true -p:DebugType=none -p:DebugSymbols=false -o "$app/Contents/MacOS" -v q -nologo
+  -p:PublishReadyToRun=true -p:DebugType=none -p:DebugSymbols=false -p:Version="$version" -o "$app/Contents/MacOS" -v q -nologo
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

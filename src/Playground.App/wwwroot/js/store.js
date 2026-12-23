@@ -53,8 +53,9 @@ export function toast(message, kind = 'info', ms = 4200) {
 }
 const fail = (e) => toast(e.message || String(e), 'err');
 
-// Said once: the same draft would otherwise fail again on every pause in typing.
+// Said once until a save works again: the same draft would otherwise fail on every pause in typing.
 let saveWarned = false;
+prefs.onSaved(() => { saveWarned = false; });
 prefs.onError((e) => {
   if (saveWarned) return;
   saveWarned = true;

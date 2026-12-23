@@ -7,9 +7,11 @@ const root = new URL('../../src/Playground.App/wwwroot/', import.meta.url);
 // The UI imports its vendored libraries by site path (/lib/…), which only the server resolves.
 register(`data:text/javascript,export const resolve = (s, context, next) => next(s.startsWith('/lib/') ? new URL('.' + s, '${root.href}').href : s, context);`);
 
+// store.js reads this as it loads, whichever test imports it first.
+globalThis.matchMedia = () => ({ matches: false });
+
 test('a restored Databases view loads Docker without another click', async () => {
   const requested = [];
-  globalThis.matchMedia = () => ({ matches: false });
   globalThis.document = { getElementById: () => ({ textContent: JSON.stringify({ 'pg.view': 'dbs' }) }) };
   globalThis.fetch = async (path) => {
     requested.push(path);
@@ -44,4 +46,23 @@ test('one package install at a time: a second click waits for the first one to e
   finish();
   await Promise.all([first, second]);
   assert.equal(S.pkgBusy, null);
+});
+
+test('a refused preference save is reported again once saving has worked in between', async () => {
+  let refuse = true;
+  globalThis.fetch = async () => (refuse ? new Response(JSON.stringify({ error: 'too large' }), { status: 413 }) : new Response(null, { status: 204 }));
+  const { S } = await import(new URL('js/store.js', root));
+  const { prefs } = await import(new URL('js/prefs.js', root));
+  const warnings = () => S.toasts.filter((t) => t.message === 'Not saved for next time. too large').length;
+  const save = async (value) => { prefs.set('pg.sql.demo', value); await new Promise((r) => setTimeout(r, 5)); };
+
+  await save('one');
+  await save('two');
+  assert.equal(warnings(), 1); // said once while it keeps failing
+
+  refuse = false;
+  await save('three');
+  refuse = true;
+  await save('four');
+  assert.equal(warnings(), 2);
 });

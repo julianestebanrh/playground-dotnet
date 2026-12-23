@@ -8,6 +8,7 @@ export function createPrefs(initial, send) {
   let busy = false;
   let timer = null;
   let report = () => {};
+  let saved = () => {};
 
   // One request at a time keeps writes in order; changes made meanwhile (a panel being dragged) go together.
   async function flush() {
@@ -17,7 +18,7 @@ export function createPrefs(initial, send) {
     busy = true;
     const patch = pending;
     pending = null;
-    try { await send(patch); } catch (e) { report(e); }
+    try { await send(patch); saved(); } catch (e) { report(e); }
     busy = false;
     if (!timer) flush(); // a running timer will send what is waiting for it
   }
@@ -34,6 +35,7 @@ export function createPrefs(initial, send) {
     },
     flush,
     onError(listener) { report = listener; },
+    onSaved(listener) { saved = listener; },
   };
 }
 

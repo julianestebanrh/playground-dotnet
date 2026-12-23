@@ -39,7 +39,7 @@ public static class Endpoints
 
         api.MapGet("/state", (DesktopShell shell) => new
         {
-            version = "1.0.0",
+            version = AppVersion.Current,
             os = RuntimeInformation.OSDescription,
             platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "mac" : "linux",
             arch = RuntimeInformation.OSArchitecture.ToString(),
@@ -190,8 +190,8 @@ public static class Endpoints
 
         api.MapPost("/projects/{name}/code/open", (string name) =>
         {
-            // The build starts once the references are restored.
-            _ = runner.WarmAsync(name, code.Open(name));
+            // The build starts once the references are restored; stopping the warm-up stops both.
+            _ = runner.WarmAsync(name, ct => code.Open(name, ct));
             return new { ok = true };
         });
         api.MapPost("/projects/{name}/code/complete", async (string name, CodeRequest r, CancellationToken ct) =>

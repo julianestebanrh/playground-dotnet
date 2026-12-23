@@ -30,6 +30,8 @@ scripts/build-mac.sh osx-x64   # Intel build (can be cross-built on Apple Silico
 pwsh scripts/build-win.ps1     # dist/win-x64/app/PlaygroundDotNet.exe + zip (can be cross-built from macOS or Linux)
 ```
 
+Set `VERSION` (or pass `-Version` to `build-win.ps1`) to stamp the app with a version. The release workflow takes it from the `v*` tag; other builds report 1.0.0.
+
 The mac bundle is ad-hoc signed, not notarized: on first launch use right-click → Open, or run
 `xattr -dr com.apple.quarantine "Playground .NET.app"` after downloading it. Apple Silicon needs the `osx-arm64` zip and Intel Macs the `osx-x64` one (the bundles are thin, not universal).
 
