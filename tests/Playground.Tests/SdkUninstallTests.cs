@@ -5,6 +5,7 @@ using Xunit;
 namespace Playground.Tests;
 
 /// <summary>Uninstall tests against a fake managed .NET root (no real SDK needed) under the test PG_HOME.</summary>
+[Collection("dotnet root")] // swaps the managed runtime: nothing that launches dotnet may run beside it
 public class SdkUninstallTests : IDisposable
 {
     readonly SdkService sdks = new();

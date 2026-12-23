@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Playground.App.Core;
@@ -15,7 +16,7 @@ public sealed partial class NuGetService
     [GeneratedRegex(@"^[A-Za-z0-9_.\-]{1,100}$")]
     public static partial Regex IdRx();
 
-    readonly Dictionary<string, (DateTime At, List<string> Versions)> _versions = new(StringComparer.OrdinalIgnoreCase);
+    readonly ConcurrentDictionary<string, (DateTime At, List<string> Versions)> _versions = new(StringComparer.OrdinalIgnoreCase);
 
     public async Task<List<PackageHit>> SearchAsync(string query, bool prerelease, CancellationToken ct)
     {
@@ -47,6 +48,18 @@ public sealed partial class NuGetService
         var all = doc.RootElement.GetProperty("versions").EnumerateArray().Select(v => v.GetString()!).Reverse().ToList();
         _versions[id] = (DateTime.UtcNow, all);
         return all;
+    }
+
+    /// <summary>
+    /// The stable version worth updating to, or null. <paramref name="alignedMajor"/> pins packages that follow the
+    /// framework (EF Core, Microsoft.Extensions, …) to the project's major.
+    /// </summary>
+    public static string? NewerVersion(IReadOnlyList<string> newestFirst, string current, int? alignedMajor)
+    {
+        var at = 0;
+        while (at < newestFirst.Count && !string.Equals(newestFirst[at], current, StringComparison.OrdinalIgnoreCase)) at++;
+        if (at == newestFirst.Count) return null; // floating or unknown version
+        return newestFirst.Take(at).FirstOrDefault(v => !v.Contains('-') && (alignedMajor is not { } major || v.StartsWith(major + ".")));
     }
 
     /// <summary>Latest stable version, preferring one whose major matches <paramref name="major"/>. Null when offline.</summary>

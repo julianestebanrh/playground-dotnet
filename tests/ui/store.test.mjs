@@ -1,0 +1,47 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { register } from 'node:module';
+
+const root = new URL('../../src/Playground.App/wwwroot/', import.meta.url);
+
+// The UI imports its vendored libraries by site path (/lib/…), which only the server resolves.
+register(`data:text/javascript,export const resolve = (s, context, next) => next(s.startsWith('/lib/') ? new URL('.' + s, '${root.href}').href : s, context);`);
+
+test('a restored Databases view loads Docker without another click', async () => {
+  const requested = [];
+  globalThis.matchMedia = () => ({ matches: false });
+  globalThis.document = { getElementById: () => ({ textContent: JSON.stringify({ 'pg.view': 'dbs' }) }) };
+  globalThis.fetch = async (path) => {
+    requested.push(path);
+    return new Response(JSON.stringify(path === '/api/docker/status' ? { running: false } : []));
+  };
+
+  const { boot } = await import(new URL('js/store.js', root));
+  await boot();
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.ok(requested.includes('/api/docker/status'), `requested only ${requested.join(', ')}`);
+});
+
+test('one package install at a time: a second click waits for the first one to end', async () => {
+  const posts = [];
+  let finish;
+  globalThis.fetch = async (path, init) => {
+    if (init?.method !== 'POST') return new Response(JSON.stringify([]));
+    posts.push(JSON.parse(init.body).id);
+    await new Promise((r) => { finish = r; });
+    return new Response(JSON.stringify({ packages: [], version: '1.0.0', restoreMs: 10 }));
+  };
+  const { S, addPackage } = await import(new URL('js/store.js', root));
+  S.project = 'demo';
+
+  const first = addPackage('Humanizer');
+  const second = addPackage('Dapper');
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.deepEqual(posts, ['Humanizer']);
+  assert.equal(S.pkgBusy, 'Humanizer');
+  finish();
+  await Promise.all([first, second]);
+  assert.equal(S.pkgBusy, null);
+});

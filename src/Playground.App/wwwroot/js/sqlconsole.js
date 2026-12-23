@@ -3,6 +3,7 @@ import { html, icon, cx, useRef, useEffect, useState, fmtMs, fmtInt } from './ui
 import { api } from './api.js';
 import { S, toast } from './store.js';
 import { loadMonaco } from './editor.js';
+import { prefs } from './prefs.js';
 import { DataGrid } from './panels.js';
 
 const providerOf = (id) => (id.startsWith('sqlite:') ? 'sqlite' : S.connections.find((c) => c.id === id)?.provider || 'sqlite');
@@ -22,7 +23,6 @@ export function SqlConsole({ tab }) {
     let text = sel && !sel.isEmpty() ? e.getModel().getValueInRange(sel) : e.getValue();
     if (!text.trim()) return;
     if (prefix) text = prefix + text.replace(/;\s*$/, '');
-    try { localStorage.setItem(key, e.getValue()); } catch { /* ignore */ }
     setBusy(true);
     try { setRes(await api.post('/api/db/query', { id: tab.conn, sql: text, maxRows: 500 })); } catch (err) { setRes({ error: err.message, sets: [], ms: 0 }); }
     setBusy(false);
@@ -32,16 +32,18 @@ export function SqlConsole({ tab }) {
     let disposed = false;
     loadMonaco().then((m) => {
       if (disposed || !host.current) return;
-      const initial = tab.sql || localStorage.getItem(key) || DEFAULT;
+      const initial = tab.sql || prefs.get(key, '') || DEFAULT;
       ed.current = m.editor.create(host.current, {
         value: initial, language: 'sql', theme: S.theme === 'light' ? 'pg-light' : 'pg-dark', automaticLayout: true, minimap: { enabled: false },
         fontFamily: '"JetBrains Mono", ui-monospace, Menlo, Consolas, monospace', fontSize: 13, lineHeight: 21, scrollBeyondLastLine: false,
         padding: { top: 12, bottom: 12 }, renderLineHighlight: 'gutter', fixedOverflowWidgets: true,
       });
+      prefs.set(key, initial);
+      ed.current.onDidChangeModelContent(() => prefs.set(key, ed.current.getValue(), 500));
       ed.current.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.Enter, () => exec());
       if (tab.sql) exec();
     });
-    return () => { disposed = true; if (ed.current) { try { localStorage.setItem(key, ed.current.getValue()); } catch { /* ignore */ } ed.current.dispose(); ed.current = null; } };
+    return () => { disposed = true; if (ed.current) { prefs.flush(); ed.current.dispose(); ed.current = null; } };
   }, [tab.conn]);
 
   useEffect(() => { if (tab.sql && ed.current) { ed.current.setValue(tab.sql); exec(); } }, [tab.nonce]);

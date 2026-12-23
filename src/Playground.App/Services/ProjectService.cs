@@ -174,7 +174,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         foreach (var f in Directory.EnumerateFiles(src))
         {
             var n = Path.GetFileName(f);
-            if (n == "history.jsonl") continue;
+            if (n is "history.jsonl") continue;
             File.Copy(f, Path.Combine(dst, n));
         }
         foreach (var d in Directory.EnumerateDirectories(src))

@@ -7,6 +7,7 @@ public static class Paths
 
     public static string Projects => Dir(Path.Combine(Home, "Projects"));
     public static string Data => Dir(Path.Combine(Home, ".data"));
+    public static string Exports => Dir(Path.Combine(Home, "Exports"));
     public static string DotnetRoot => Dir(Path.Combine(Data, "dotnet"));
     public static string ConnectionsFile => Path.Combine(Data, "connections.json");
     public static string SdkIndexCache => Path.Combine(Data, "releases-index.json");

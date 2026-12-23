@@ -29,7 +29,7 @@ public sealed record SignatureResult(List<SignatureDto> Signatures, int Active, 
 /// One workspace per project, fed with the project's real references (resolved by MSBuild from the pinned SDK, so
 /// NuGet packages and the Kit are visible) and the files on disk, with the editor buffer overlaid. User code is never executed.
 /// </summary>
-public sealed class CodeService(ProjectService projects, SdkService sdks)
+public sealed partial class CodeService(ProjectService projects, SdkService sdks)
 {
     static readonly Lazy<MefHostServices> Host = new(() =>
     {
@@ -99,14 +99,13 @@ public sealed class CodeService(ProjectService projects, SdkService sdks)
 
     // ───────────────────────────── lifecycle ─────────────────────────────
 
-    /// <summary>Starts (or reuses) the background load of the project's references and warms Roslyn up. Returns immediately.</summary>
-    public bool Open(string project)
+    /// <summary>Starts (or reuses) the background load of the project's references and warms Roslyn up. Returns that load, unawaited.</summary>
+    public Task Open(string project)
     {
         var ctx = Context(project);
         ctx.LastUsed = DateTime.UtcNow;
         EnsureSweeper();
-        _ = EnsureRefsAsync(ctx, CancellationToken.None);
-        return true;
+        return EnsureRefsAsync(ctx, CancellationToken.None);
     }
 
     public void Forget(string project) => contexts.TryRemove(project, out _);
