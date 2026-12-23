@@ -10,7 +10,7 @@ out="$root/dist/$rid"
 app="$out/Playground .NET.app"
 
 rm -rf "$out"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-echo "▸ Publishing $rid…"
+echo "▸ Publishing ${rid}…"
 dotnet publish "$root/src/Playground.App" -c Release -r "$rid" --self-contained true \
   -p:PublishReadyToRun=true -p:DebugType=none -p:DebugSymbols=false -o "$app/Contents/MacOS" -v q -nologo
 
