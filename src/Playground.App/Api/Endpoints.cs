@@ -76,14 +76,19 @@ public static class Endpoints
             running = runner.IsRunning(name),
         });
 
-        api.MapDelete("/projects/{name}", (string name) =>
+        api.MapDelete("/projects/{name}", async (string name) =>
         {
             runner.Stop(name);
+            await runner.StopWarmAsync(name);
             projects.Delete(name);
             return Results.NoContent();
         });
 
-        api.MapPost("/projects/{name}/rename", (string name, RenameRequest r) => projects.Rename(name, r.To));
+        api.MapPost("/projects/{name}/rename", async (string name, RenameRequest r) =>
+        {
+            await runner.StopWarmAsync(name);
+            return projects.Rename(name, r.To);
+        });
         // sharing: the native window uses the system file dialogs; --browser mode writes to the Exports folder and takes a path
         api.MapPost("/projects/{name}/export", (string name, DesktopShell shell) =>
         {
@@ -99,8 +104,17 @@ public static class Endpoints
             return path is null ? Results.Ok(new { cancelled = true }) : Results.Ok(new { cancelled = false, name = projects.Import(path).Name });
         });
         api.MapPost("/projects/{name}/duplicate", (string name) => projects.Duplicate(name));
-        api.MapPost("/projects/{name}/clean", (string name) => { projects.Clean(name); return Results.NoContent(); });
-        api.MapPut("/projects/{name}/settings", (string name, ProjectService.SettingsPatch p) => projects.UpdateSettings(name, p));
+        api.MapPost("/projects/{name}/clean", async (string name) =>
+        {
+            await runner.StopWarmAsync(name);
+            projects.Clean(name);
+            return Results.NoContent();
+        });
+        api.MapPut("/projects/{name}/settings", async (string name, ProjectService.SettingsPatch p) =>
+        {
+            if (p.Sdk is not null) await runner.StopWarmAsync(name); // switching SDK deletes the build output
+            return projects.UpdateSettings(name, p);
+        });
         api.MapGet("/projects/{name}/history", (string name) => runner.History(name));
         api.MapGet("/projects/{name}/baseline", (string name) => new { baseline = runner.Baseline(name) });
         api.MapPut("/projects/{name}/baseline", (string name, BaselineRequest r) => { runner.SetBaseline(name, r.Baseline); return Results.NoContent(); });
@@ -133,6 +147,7 @@ public static class Endpoints
         {
             var info = projects.Get(name);
             var dir = projects.Dir(name);
+            await runner.StopWarmAsync(name);
             var csprojPath = Path.Combine(dir, ProjectService.CsprojName);
             var before = await File.ReadAllTextAsync(csprojPath, ct);
 
@@ -161,8 +176,9 @@ public static class Endpoints
             return new { id = r.Id, version, restoreMs = sw.ElapsedMilliseconds, packages = projects.Packages(name) };
         });
 
-        api.MapDelete("/projects/{name}/packages/{id}", (string name, string id) =>
+        api.MapDelete("/projects/{name}/packages/{id}", async (string name, string id) =>
         {
+            await runner.StopWarmAsync(name);
             projects.RemovePackage(name, id);
             projects.EnsureKit(projects.Dir(name));
             return projects.Packages(name);
@@ -172,7 +188,12 @@ public static class Endpoints
 
         // ───────────────────────── C# language services (Roslyn) ─────────────────────────
 
-        api.MapPost("/projects/{name}/code/open", (string name) => new { ok = code.Open(name) });
+        api.MapPost("/projects/{name}/code/open", (string name) =>
+        {
+            // The build starts once the references are restored.
+            _ = runner.WarmAsync(name, code.Open(name));
+            return new { ok = true };
+        });
         api.MapPost("/projects/{name}/code/complete", async (string name, CodeRequest r, CancellationToken ct) =>
             await code.CompleteAsync(name, r.Path ?? "", r.Text ?? "", r.Offset, r.Trigger, ct));
         api.MapPost("/projects/{name}/code/resolve", async (string name, ResolveRequest r, CancellationToken ct) =>

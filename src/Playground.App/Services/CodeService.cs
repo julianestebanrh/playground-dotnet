@@ -99,14 +99,13 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
 
     // ───────────────────────────── lifecycle ─────────────────────────────
 
-    /// <summary>Starts (or reuses) the background load of the project's references and warms Roslyn up. Returns immediately.</summary>
-    public bool Open(string project)
+    /// <summary>Starts (or reuses) the background load of the project's references and warms Roslyn up. Returns that load, unawaited.</summary>
+    public Task Open(string project)
     {
         var ctx = Context(project);
         ctx.LastUsed = DateTime.UtcNow;
         EnsureSweeper();
-        _ = EnsureRefsAsync(ctx, CancellationToken.None);
-        return true;
+        return EnsureRefsAsync(ctx, CancellationToken.None);
     }
 
     public void Forget(string project) => contexts.TryRemove(project, out _);

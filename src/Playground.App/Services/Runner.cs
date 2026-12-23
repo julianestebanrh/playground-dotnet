@@ -15,6 +15,8 @@ public sealed class RunSession
     public Channel<object> Events { get; } = Channel.CreateUnbounded<object>(new() { SingleReader = true });
     public CancellationTokenSource Cts { get; } = new();
     public Process? Process { get; set; }
+    /// <summary>Set once the build is done and the program is starting: its output must not be overwritten from then on.</summary>
+    public bool Launching { get; set; }
     public Task? Work { get; set; }
 
     public void Post(object ev) => Events.Writer.TryWrite(ev);
@@ -29,6 +31,11 @@ public sealed record RunOptions(string? Config, int? TimeoutSec, bool Rebuild);
 public sealed partial class Runner(ProjectService projects, SdkService sdks, DbService db)
 {
     readonly ConcurrentDictionary<string, RunSession> _active = new();
+    // One build at a time per project: a Run clicked while the project is warming waits for that build and reuses it.
+    readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, (CancellationTokenSource Cts, Task Work)> _warming = new(StringComparer.OrdinalIgnoreCase);
+    // Warnings of a warm build, shown by the first Run that reuses it.
+    readonly ConcurrentDictionary<string, (string Stamp, List<object> Diags)> _warmDiags = new(StringComparer.OrdinalIgnoreCase);
 
     [GeneratedRegex(@"^(?<file>.+?)\((?<l>\d+),(?<c>\d+)(?:,(?<l2>\d+),(?<c2>\d+))?\):\s+(?<sev>error|warning)\s+(?<code>[A-Za-z]+\d+):\s+(?<msg>.*?)(?:\s+\[[^\]]+\.csproj\])?\s*$")]
     private static partial Regex FileDiag();
@@ -67,7 +74,72 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
     public void StopAll()
     {
         foreach (var s in _active.Values) s.Cts.Cancel();
+        lock (_warming) foreach (var w in _warming.Values) w.Cts.Cancel();
     }
+
+    /// <summary>Restores and builds in the background so the first Run finds the cache. Only one project warms at a time.</summary>
+    /// <param name="after">Work that restores the same project; it is awaited while holding the gate, so a Run never restores beside it.</param>
+    public Task WarmAsync(string project, Task? after = null)
+    {
+        lock (_warming)
+        {
+            foreach (var (other, w) in _warming)
+                if (!other.Equals(project, StringComparison.OrdinalIgnoreCase)) w.Cts.Cancel();
+
+            var previous = Task.CompletedTask;
+            if (_warming.TryGetValue(project, out var last))
+            {
+                if (!last.Work.IsCompleted && !last.Cts.IsCancellationRequested) return last.Work;
+                previous = last.Work; // chained, so whoever awaits the newest also waits for a cancelled one to die
+            }
+            var cts = new CancellationTokenSource();
+            var turn = Gate(project).WaitAsync(cts.Token); // asked for here, so a Run clicked next queues behind this build
+            var work = Task.Run(async () => { await previous; await WarmCoreAsync(project, after, turn, cts.Token); });
+            _warming[project] = (cts, work);
+            return work;
+        }
+    }
+
+    /// <summary>Cancels a warm build and waits for it, before its project is changed, moved or deleted.</summary>
+    public async Task StopWarmAsync(string project)
+    {
+        Task work;
+        lock (_warming)
+        {
+            if (!_warming.Remove(project, out var w)) return;
+            w.Cts.Cancel();
+            work = w.Work;
+        }
+        _warmDiags.TryRemove(project, out _);
+        await work;
+    }
+
+    async Task WarmCoreAsync(string project, Task? after, Task turn, CancellationToken ct)
+    {
+        try
+        {
+            await turn;
+            try
+            {
+                if (after is not null) await after.WaitAsync(ct);
+                // A program that is already running may hold the files a build would overwrite.
+                if (_active.TryGetValue(project, out var session) && session.Launching) return;
+
+                var build = await BuildAsync(new RunSession { Project = project }, PlanFor(project, null), rebuild: false, ct);
+                if (build is { FailedPhase: null, Cached: false, Diags.Count: > 0 } && !ct.IsCancellationRequested)
+                    _warmDiags[project] = (build.Stamp, build.Diags);
+            }
+            finally { Gate(project).Release(); }
+        }
+        catch (Exception) { /* Warming only saves time: Run repeats the work and reports what goes wrong. */ }
+    }
+
+    bool IsWarming(string project)
+    {
+        lock (_warming) return _warming.TryGetValue(project, out var w) && !w.Work.IsCompleted;
+    }
+
+    SemaphoreSlim Gate(string project) => _gates.GetOrAdd(project, _ => new SemaphoreSlim(1, 1));
 
     public bool Stop(string project)
     {
@@ -92,119 +164,56 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
 
     // ───────────────────────────── pipeline ─────────────────────────────
 
-    async Task ExecuteAsync(RunSession run, RunOptions options)
+    sealed record Plan(string Project, ProjectInfo Info, string Dir, string Config, SdkInfo Sdk, Dictionary<string, string?> Env, string Dll);
+
+    sealed record Build(string Stamp, bool Cached, long RestoreMs, long BuildMs, int Exit, string? FailedPhase, List<object> Diags);
+
+    Plan PlanFor(string project, string? requestedConfig)
     {
-        var ct = run.Cts.Token;
-        var info = projects.Get(run.Project);
-        var dir = projects.Dir(run.Project);
-        var config = options.Config ?? info.Config;
+        var info = projects.Get(project);
+        var dir = projects.Dir(project);
+        var config = requestedConfig ?? info.Config;
         if (config is not ("Release" or "Debug")) config = "Release";
-
         var sdk = sdks.Resolve(info.Sdk);
-        if (info.Sdk != sdk.Version)
-            run.Post(new { t = "err", s = $"SDK {info.Sdk ?? "(none)"} is not installed; using {sdk.Version} instead. Pick one in the toolbar to silence this.\n" });
-
-        var total = Stopwatch.StartNew();
-        run.Post(new { t = "start", project = run.Project, sdk = sdk.Version, tfm = info.Tfm, config });
-
-        projects.EnsureKit(dir);
-
         var env = new Dictionary<string, string?>
         {
             ["DOTNET_ROOT"] = sdk.Root,
             ["DOTNET_MULTILEVEL_LOOKUP"] = "0",
             ["DOTNET_gcServer"] = "0",
         };
-
-        var asm = Regex.Replace(run.Project, @"[^A-Za-z0-9_]", "_");
+        var asm = Regex.Replace(project, @"[^A-Za-z0-9_]", "_");
         if (char.IsDigit(asm[0])) asm = "P" + asm;
-        var csproj = Path.Combine(dir, ProjectService.CsprojName);
-        var outDir = Path.Combine(dir, ".pg", "bin", config);
-        var dll = Path.Combine(outDir, asm + ".dll");
-        var hashFile = Path.Combine(dir, ".pg", "build.hash");
-        var hash = ComputeHash(dir, config, sdk.Version);
+        return new Plan(project, info, dir, config, sdk, env, Path.Combine(dir, ".pg", "bin", config, asm + ".dll"));
+    }
 
-        long restoreMs = 0, buildMs = 0;
-        var cached = !options.Rebuild && File.Exists(dll) && File.Exists(hashFile) && File.ReadAllText(hashFile) == config + "|" + hash;
-        var diagnostics = new List<(string File, int Line, int Col, string Sev, string Code, string Msg)>();
-        var seen = new HashSet<string>();
+    async Task ExecuteAsync(RunSession run, RunOptions options)
+    {
+        var ct = run.Cts.Token;
+        var plan = PlanFor(run.Project, options.Config);
+        var (_, info, dir, config, sdk, env, dll) = plan;
+        if (info.Sdk != sdk.Version)
+            run.Post(new { t = "err", s = $"SDK {info.Sdk ?? "(none)"} is not installed; using {sdk.Version} instead. Pick one in the toolbar to silence this.\n" });
 
-        void Diagnose(string raw)
+        var total = Stopwatch.StartNew();
+        run.Post(new { t = "start", project = run.Project, sdk = sdk.Version, tfm = info.Tfm, config });
+
+        Build build;
+        var building = Gate(run.Project);
+        var turn = building.WaitAsync(ct);
+        if (!turn.IsCompleted && IsWarming(run.Project))
+            run.Post(new { t = "log", s = "Waiting for the background build started when the project opened…\n" });
+        await turn;
+        try
         {
-            var line = raw.TrimEnd();
-            if (line.Length == 0) return;
-            if (FileDiag().Match(line) is { Success: true } m)
-            {
-                var rel = SafeRel(dir, m.Groups["file"].Value);
-                var key = $"{rel}:{m.Groups["l"].Value}:{m.Groups["c"].Value}:{m.Groups["code"].Value}";
-                if (!seen.Add(key)) return;
-                run.Post(new
-                {
-                    t = "diag", file = rel, line = int.Parse(m.Groups["l"].Value), col = int.Parse(m.Groups["c"].Value),
-                    endLine = m.Groups["l2"].Success ? int.Parse(m.Groups["l2"].Value) : (int?)null,
-                    endCol = m.Groups["c2"].Success ? int.Parse(m.Groups["c2"].Value) : (int?)null,
-                    sev = m.Groups["sev"].Value, code = m.Groups["code"].Value, msg = m.Groups["msg"].Value,
-                });
-                diagnostics.Add((rel, int.Parse(m.Groups["l"].Value), int.Parse(m.Groups["c"].Value), m.Groups["sev"].Value, m.Groups["code"].Value, m.Groups["msg"].Value));
-            }
-            else if (GlobalDiag().Match(line) is { Success: true } g)
-            {
-                var key = $"{g.Groups["code"].Value}:{g.Groups["msg"].Value}";
-                if (!seen.Add(key)) return;
-                run.Post(new { t = "diag", file = (string?)null, line = 0, col = 0, sev = g.Groups["sev"].Value, code = g.Groups["code"].Value, msg = g.Groups["msg"].Value });
-                diagnostics.Add(("", 0, 0, g.Groups["sev"].Value, g.Groups["code"].Value, g.Groups["msg"].Value));
-            }
-            else if (!NoiseRx().IsMatch(line)) run.Post(new { t = "log", s = line + "\n" });
+            build = await BuildAsync(run, plan, options.Rebuild, ct);
+            if (_warmDiags.TryRemove(run.Project, out var warm) && build.Cached && warm.Stamp == build.Stamp)
+                foreach (var diag in warm.Diags) run.Post(diag);
+            run.Launching = build.FailedPhase is null; // inside the gate, so a queued warm build sees it
         }
+        finally { building.Release(); }
 
-        if (!cached)
-        {
-            // 1. restore, only when the project file is newer than the last restore
-            var assets = Path.Combine(dir, "obj", "project.assets.json");
-            if (!File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(csproj))
-            {
-                run.Post(new { t = "phase", name = "restore", state = "start" });
-                var sw = Stopwatch.StartNew();
-                var rlines = new LineSplitter(Diagnose);
-                var code = await Proc.Stream(
-                    Proc.Info(sdk.Dotnet, ["restore", csproj, "--nologo", "-v", "q", "-p:NuGetAudit=false"], dir, env),
-                    (s, _) => rlines.Append(s), ct, TimeSpan.FromMinutes(5));
-                rlines.Flush();
-                restoreMs = sw.ElapsedMilliseconds;
-                run.Post(new { t = "phase", name = "restore", state = code == 0 ? "ok" : "fail", ms = restoreMs });
-                if (code != 0) { Finish(run, false, code, restoreMs, 0, 0, total, dir, config, sdk, false, "restore"); return; }
-            }
-
-            // 2. build (incremental: the shared Roslyn compiler server stays warm between runs)
-            run.Post(new { t = "phase", name = "build", state = "start" });
-            var bsw = Stopwatch.StartNew();
-            var blines = new LineSplitter(Diagnose);
-            var bcode = await Proc.Stream(
-                Proc.Info(sdk.Dotnet,
-                [
-                    "build", csproj, "-c", config, "--no-restore", "-o", outDir, "--nologo", "-v", "q",
-                    "-clp:NoSummary;ForceNoAlign", "-p:GenerateFullPaths=true", "-p:ProduceReferenceAssembly=false",
-                    "-p:UseSharedCompilation=true", "-p:TreatWarningsAsErrors=false", "-p:NuGetAudit=false",
-                ], dir, env),
-                (s, _) => blines.Append(s), ct, TimeSpan.FromMinutes(5));
-            blines.Flush();
-            buildMs = bsw.ElapsedMilliseconds;
-
-            if (bcode != 0 || !File.Exists(dll))
-            {
-                run.Post(new { t = "phase", name = "build", state = "fail", ms = buildMs });
-                if (!diagnostics.Any(d => d.Sev == "error"))
-                    run.Post(new { t = "err", s = "The build failed without a recognizable error. See the build log above.\n" });
-                Finish(run, false, bcode, restoreMs, buildMs, 0, total, dir, config, sdk, false, "build");
-                return;
-            }
-            File.WriteAllText(hashFile, config + "|" + hash);
-            run.Post(new { t = "phase", name = "build", state = "ok", ms = buildMs, warnings = diagnostics.Count(d => d.Sev == "warning") });
-        }
-        else
-        {
-            run.Post(new { t = "phase", name = "build", state = "cached", ms = 0 });
-        }
+        var (_, cached, restoreMs, buildMs, _, failedPhase, _) = build;
+        if (failedPhase is not null) { Finish(run, false, build.Exit, restoreMs, buildMs, 0, total, dir, config, sdk, false, failedPhase); return; }
 
         // 3. run
         run.Post(new { t = "phase", name = "run", state = "start" });
@@ -278,6 +287,106 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
 
         Finish(run, exit == 0 && !ct.IsCancellationRequested, exit, restoreMs, buildMs, runMs, total, dir, config, sdk, cached, null,
             procMetrics, benches, sqlCount, sqlMs);
+    }
+
+    /// <summary>Restore and build, skipped when nothing changed since the last one. Callers hold the project's gate.</summary>
+    async Task<Build> BuildAsync(RunSession run, Plan plan, bool rebuild, CancellationToken ct)
+    {
+        var (project, _, dir, config, sdk, env, dll) = plan;
+        projects.EnsureKit(dir);
+
+        var csproj = Path.Combine(dir, ProjectService.CsprojName);
+        var outDir = Path.GetDirectoryName(dll)!;
+        var hashFile = Path.Combine(dir, ".pg", "build.hash");
+        var stamp = config + "|" + ComputeHash(dir, config, sdk.Version);
+
+        long restoreMs = 0, buildMs = 0;
+        var cached = !rebuild && File.Exists(dll) && File.Exists(hashFile) && File.ReadAllText(hashFile) == stamp;
+        var diagnostics = new List<(string File, int Line, int Col, string Sev, string Code, string Msg)>();
+        var events = new List<object>();
+        void Report(object diag) { events.Add(diag); run.Post(diag); }
+        var seen = new HashSet<string>();
+
+        void Diagnose(string raw)
+        {
+            var line = raw.TrimEnd();
+            if (line.Length == 0) return;
+            if (FileDiag().Match(line) is { Success: true } m)
+            {
+                var rel = SafeRel(dir, m.Groups["file"].Value);
+                var key = $"{rel}:{m.Groups["l"].Value}:{m.Groups["c"].Value}:{m.Groups["code"].Value}";
+                if (!seen.Add(key)) return;
+                Report(new
+                {
+                    t = "diag", file = rel, line = int.Parse(m.Groups["l"].Value), col = int.Parse(m.Groups["c"].Value),
+                    endLine = m.Groups["l2"].Success ? int.Parse(m.Groups["l2"].Value) : (int?)null,
+                    endCol = m.Groups["c2"].Success ? int.Parse(m.Groups["c2"].Value) : (int?)null,
+                    sev = m.Groups["sev"].Value, code = m.Groups["code"].Value, msg = m.Groups["msg"].Value,
+                });
+                diagnostics.Add((rel, int.Parse(m.Groups["l"].Value), int.Parse(m.Groups["c"].Value), m.Groups["sev"].Value, m.Groups["code"].Value, m.Groups["msg"].Value));
+            }
+            else if (GlobalDiag().Match(line) is { Success: true } g)
+            {
+                var key = $"{g.Groups["code"].Value}:{g.Groups["msg"].Value}";
+                if (!seen.Add(key)) return;
+                Report(new { t = "diag", file = (string?)null, line = 0, col = 0, sev = g.Groups["sev"].Value, code = g.Groups["code"].Value, msg = g.Groups["msg"].Value });
+                diagnostics.Add(("", 0, 0, g.Groups["sev"].Value, g.Groups["code"].Value, g.Groups["msg"].Value));
+            }
+            else if (!NoiseRx().IsMatch(line)) run.Post(new { t = "log", s = line + "\n" });
+        }
+
+        if (!cached)
+        {
+            // 1. restore, only when the project file is newer than the last restore
+            var assets = Path.Combine(dir, "obj", "project.assets.json");
+            if (!File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(csproj))
+            {
+                run.Post(new { t = "phase", name = "restore", state = "start" });
+                var sw = Stopwatch.StartNew();
+                var rlines = new LineSplitter(Diagnose);
+                var code = await Proc.Stream(
+                    Proc.Info(sdk.Dotnet, ["restore", csproj, "--nologo", "-v", "q", "-p:NuGetAudit=false"], dir, env),
+                    (s, _) => rlines.Append(s), ct, TimeSpan.FromMinutes(5));
+                rlines.Flush();
+                restoreMs = sw.ElapsedMilliseconds;
+                run.Post(new { t = "phase", name = "restore", state = code == 0 ? "ok" : "fail", ms = restoreMs });
+                if (code != 0) return new Build(stamp, false, restoreMs, 0, code, "restore", events);
+            }
+
+            // 2. build. Never incremental: MSBuild goes by timestamps, so it would keep the old assembly for a file saved while
+            // the last build compiled, and would not repeat the warnings. The shared compiler server keeps this quick.
+            run.Post(new { t = "phase", name = "build", state = "start" });
+            var bsw = Stopwatch.StartNew();
+            var blines = new LineSplitter(Diagnose);
+            var bcode = await Proc.Stream(
+                Proc.Info(sdk.Dotnet,
+                [
+                    "build", csproj, "-c", config, "--no-restore", "--no-incremental", "-o", outDir, "--nologo", "-v", "q",
+                    "-clp:NoSummary;ForceNoAlign", "-p:GenerateFullPaths=true", "-p:ProduceReferenceAssembly=false",
+                    "-p:UseSharedCompilation=true", "-p:TreatWarningsAsErrors=false", "-p:NuGetAudit=false",
+                ], dir, env),
+                (s, _) => blines.Append(s), ct, TimeSpan.FromMinutes(5));
+            blines.Flush();
+            buildMs = bsw.ElapsedMilliseconds;
+
+            if (bcode != 0 || !File.Exists(dll))
+            {
+                run.Post(new { t = "phase", name = "build", state = "fail", ms = buildMs });
+                if (!diagnostics.Any(d => d.Sev == "error"))
+                    run.Post(new { t = "err", s = "The build failed without a recognizable error. See the build log above.\n" });
+                return new Build(stamp, false, restoreMs, buildMs, bcode, "build", events);
+            }
+            // Sources that changed meanwhile may or may not be in the assembly: stamp nothing, so the next Run builds again.
+            if (config + "|" + ComputeHash(dir, config, sdk.Version) == stamp) File.WriteAllText(hashFile, stamp);
+            else File.Delete(hashFile);
+            run.Post(new { t = "phase", name = "build", state = "ok", ms = buildMs, warnings = diagnostics.Count(d => d.Sev == "warning") });
+        }
+        else
+        {
+            run.Post(new { t = "phase", name = "build", state = "cached", ms = 0 });
+        }
+
+        return new Build(stamp, cached, restoreMs, buildMs, 0, null, events);
     }
 
     void Finish(RunSession run, bool ok, int exit, long restoreMs, long buildMs, long runMs, Stopwatch total, string dir, string config,
