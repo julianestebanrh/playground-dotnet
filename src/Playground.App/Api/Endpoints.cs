@@ -116,17 +116,17 @@ public static class Endpoints
         api.MapGet("/projects/{name}/packages/updates", async (string name, CancellationToken ct) =>
         {
             var info = projects.Get(name);
-            var updates = new List<object>();
-            foreach (var package in projects.Packages(name))
+            // All packages at once: one at a time, each would add its own round trip to nuget.org.
+            var updates = await Task.WhenAll(projects.Packages(name).Select(async package =>
             {
                 try
                 {
                     var latest = NuGetService.NewerVersion(await nuget.VersionsAsync(package.Id, ct), package.Version, AlignedMajor(package.Id, info));
-                    if (latest is not null) updates.Add(new { id = package.Id, latest });
+                    return latest is null ? null : new { id = package.Id, latest };
                 }
-                catch (Exception ex) when (ex is HttpRequestException or ApiException || (ex is TaskCanceledException && !ct.IsCancellationRequested)) { /* offline or not on nuget.org */ }
-            }
-            return updates;
+                catch (Exception ex) when (ex is HttpRequestException or ApiException || (ex is TaskCanceledException && !ct.IsCancellationRequested)) { return null; /* offline or not on nuget.org */ }
+            }));
+            return updates.Where(u => u is not null);
         });
 
         api.MapPost("/projects/{name}/packages", async (string name, AddPackage r, CancellationToken ct) =>

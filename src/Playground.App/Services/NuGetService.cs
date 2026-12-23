@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Playground.App.Core;
@@ -15,7 +16,7 @@ public sealed partial class NuGetService
     [GeneratedRegex(@"^[A-Za-z0-9_.\-]{1,100}$")]
     public static partial Regex IdRx();
 
-    readonly Dictionary<string, (DateTime At, List<string> Versions)> _versions = new(StringComparer.OrdinalIgnoreCase);
+    readonly ConcurrentDictionary<string, (DateTime At, List<string> Versions)> _versions = new(StringComparer.OrdinalIgnoreCase);
 
     public async Task<List<PackageHit>> SearchAsync(string query, bool prerelease, CancellationToken ct)
     {
