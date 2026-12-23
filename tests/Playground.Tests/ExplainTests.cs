@@ -288,6 +288,29 @@ public sealed class ExplainTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task The_record_of_queries_already_sent_is_bounded()
+    {
+        var queries = await Capture("Microsoft.Data.Sqlite", "10.0.0", """
+            using var conn = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=data.db").Profile();
+            conn.Open();
+            void Run(int n)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = $"select {n}";
+                cmd.ExecuteScalar();
+            }
+            for (var i = 0; i <= 1000; i++) Run(i);
+            Run(1000);
+            Run(0);
+            """);
+
+        Assert.Equal(1003, queries.Count);
+        Assert.All(queries.Take(1001), q => Assert.Equal(JsonValueKind.Object, q.GetProperty("target").ValueKind));
+        Assert.Equal(JsonValueKind.Null, queries[1001].GetProperty("target").ValueKind); // still remembered
+        Assert.Equal(JsonValueKind.Object, queries[1002].GetProperty("target").ValueKind); // the oldest was let go
+    }
+
     [ServerFact("PG_TEST_POSTGRES")]
     public Task PostgreSql_plans_are_asked_for_without_running_anything() => AgainstServer(
         "postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES")!, "Npgsql", "10.0.0", "Npgsql.NpgsqlConnection",
