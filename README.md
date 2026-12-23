@@ -110,7 +110,7 @@ dotnet test tests/Playground.Tests     # unit + language-service tests (path gua
 scripts/smoke.sh [template]            # end to end: security gate, create, build, run, metrics, language service
 ```
 
-The SQL plan tests against PostgreSQL and MySQL are skipped unless `PG_TEST_POSTGRES` / `PG_TEST_MYSQL` hold a connection string to a throwaway database (the user must be able to create tables and functions).
+The SQL plan tests against PostgreSQL and MySQL are skipped unless `PG_TEST_POSTGRES` / `PG_TEST_MYSQL` hold a connection string to a throwaway database (the user must be able to create tables and functions). On a MySQL server with binary logging on, creating a function also takes the `SUPER` privilege, or `log_bin_trust_function_creators=1` set on the server.
 
 ## Known limits
 

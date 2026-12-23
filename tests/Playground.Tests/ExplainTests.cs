@@ -212,15 +212,22 @@ public sealed class ExplainTests : IAsyncLifetime
             }
             for (var i = 0; i < 3; i++) Run("select id from item where price > $p0", 1, i);
             Run("select $p0 || $p1 || $p2 || $p3 || $p4", 5, new string('x', 1900));
+            Run("select id from item where price > $p0 -- " + new string('x', 4000), 1, 1);
             """);
 
-        Assert.Equal(4, queries.Count);
+        Assert.Equal(5, queries.Count);
         Assert.Equal(JsonValueKind.Object, queries[0].GetProperty("target").ValueKind);
         Assert.Equal(JsonValueKind.Array, queries[0].GetProperty("args").ValueKind);
         Assert.All(queries.Skip(1).Take(2), q => Assert.Equal(JsonValueKind.Null, q.GetProperty("target").ValueKind));
         Assert.All(queries.Skip(1).Take(2), q => Assert.Equal(JsonValueKind.Null, q.GetProperty("args").ValueKind));
-        // 9500 characters of values: more than a query's plan is worth carrying around.
+        // 9500 characters of values: more than a query's plan is worth carrying around. Where it ran still is,
+        // so the person is told why there is no plan instead of being offered no button.
+        Assert.Equal(JsonValueKind.Object, queries[3].GetProperty("target").ValueKind);
         Assert.Equal(JsonValueKind.Null, queries[3].GetProperty("args").ValueKind);
+        // A text that had to be shortened cannot be explained, so its values are not worth carrying either.
+        Assert.EndsWith("…", queries[4].GetProperty("text").GetString());
+        Assert.Equal(JsonValueKind.Object, queries[4].GetProperty("target").ValueKind);
+        Assert.Equal(JsonValueKind.Null, queries[4].GetProperty("args").ValueKind);
     }
 
     [Theory]
@@ -363,8 +370,7 @@ public sealed class ExplainTests : IAsyncLifetime
     public Task MySql_plans_are_asked_for_without_running_anything() => AgainstServer(
         "mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!, "MySqlConnector", "3.0.0", "MySqlConnector.MySqlConnection",
         cs => new MySqlConnector.MySqlConnection(cs),
-        t => ["set global log_bin_trust_function_creators = 1",
-              $"create function {t}_side() returns int deterministic modifies sql data begin insert into {t}_hit values (1); return 1; end"]);
+        t => [$"create function {t}_side() returns int deterministic modifies sql data begin insert into {t}_hit values (1); return 1; end"]);
 
     /// <summary>Runs a real program against the server, then asks for plans of what it did and of writes.</summary>
     async Task AgainstServer(string provider, string connectionString, string package, string version, string type,
@@ -402,12 +408,15 @@ public sealed class ExplainTests : IAsyncLifetime
 
             foreach (var write in (string[])[$"insert into {t} values (3, 3)", $"update {t} set price = 9", $"delete from {t}"])
                 Assert.NotEmpty((await Explain(captured with { Sql = write, Args = [], ParamCount = 0 })).Rows);
-            // A function that writes, called from a query: the plan may be refused, but the function must not run.
-            try { await Explain(captured with { Sql = $"select {t}_side()", Args = [], ParamCount = 0 }); }
-            catch (ApiException) { }
-            // A value the driver cannot send must be reported like any other reason.
-            try { await Explain(captured with { Args = [new QueryArg("@id", "UInt64", null, "1")] }); }
-            catch (ApiException) { }
+            // A function that writes, called from a query: a plan or the server's reason for none, but the function must
+            // not run (counted below).
+            var refused = await Record.ExceptionAsync(async () =>
+                Assert.NotEmpty((await Explain(captured with { Sql = $"select {t}_side()", Args = [], ParamCount = 0 })).Rows));
+            if (refused is not null) Assert.DoesNotContain("in time", Assert.IsType<ApiException>(refused).Message);
+            // Npgsql cannot send this type, which must be reported like any other reason; MySqlConnector can.
+            var unsigned = captured with { Args = [new QueryArg("@id", "UInt64", null, "1")] };
+            if (provider == "postgres") Assert.Equal(400, (await Assert.ThrowsAsync<ApiException>(() => Explain(unsigned))).Status);
+            else Assert.NotEmpty((await Explain(unsigned)).Rows);
 
             Assert.Equal(2L, Convert.ToInt64(await Server($"select count(*) from {t}")));
             Assert.Equal(3L, Convert.ToInt64(await Server($"select sum(price) from {t}")));
