@@ -139,9 +139,9 @@ public sealed class RunnerWarmTests : IAsyncLifetime
         File.WriteAllText(Path.Combine(projects.Dir(name), "Directory.Build.targets"), """
             <Project>
               <Target Name="Stall" BeforeTargets="ResolveAssemblyReferences">
-                <Touch Files="$(MSBuildThisFileDirectory)stalled" AlwaysCreate="true" />
-                <Exec Command="sleep 60" Condition="'$(OS)' != 'Windows_NT'" />
-                <Exec Command="ping -n 61 127.0.0.1 > nul" Condition="'$(OS)' == 'Windows_NT'" />
+                <!-- The command reports itself and becomes the sleep, so a stop has nothing left to miss. -->
+                <Exec Command="touch stalled; exec sleep 60" Condition="'$(OS)' != 'Windows_NT'" />
+                <Exec Command="type nul > stalled &amp;&amp; ping -n 61 127.0.0.1 > nul" Condition="'$(OS)' == 'Windows_NT'" />
               </Target>
             </Project>
             """);
