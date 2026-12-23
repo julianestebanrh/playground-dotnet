@@ -109,8 +109,10 @@ public class ArchiveTests : IDisposable
         Assert.Equal(400, Assert.Throws<ApiException>(() => projects.Import(path)).Status);
     }
 
-    [Fact]
-    public void Import_counts_the_bytes_it_writes_instead_of_trusting_declared_sizes()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Import_never_writes_past_the_size_cap(bool declaresNothing)
     {
         var path = Path.Combine(work, "bomb.zip");
         using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
@@ -122,11 +124,25 @@ public class ArchiveTests : IDisposable
         using (var zip = ZipFile.Open(path, ZipArchiveMode.Update))
         using (var writer = new StreamWriter(zip.CreateEntry(ProjectService.CsprojName).Open()))
             writer.Write(Csproj);
-        var bytes = File.ReadAllBytes(path);
-        bytes.AsSpan(Central(bytes, 24), 4).Clear(); // declared uncompressed size of big.txt: 0
-        File.WriteAllBytes(path, bytes);
+        if (declaresNothing)
+        {
+            var bytes = File.ReadAllBytes(path);
+            bytes.AsSpan(Central(bytes, 24), 4).Clear(); // declared uncompressed size of big.txt: 0
+            File.WriteAllBytes(path, bytes);
+        }
 
-        Assert.Equal(400, Assert.Throws<ApiException>(() => projects.Import(path)).Status);
+        ProjectInfo? info = null;
+        var error = Record.Exception(() => info = projects.Import(path));
+
+        // From 10.0.16 the runtime cuts an entry at its declared size, so a lying zip can import as an empty file.
+        // Older runtimes hand over every byte, and counting them is what stops it.
+        if (declaresNothing && info is not null)
+        {
+            created.Add(info.Name);
+            Assert.Equal(0, new FileInfo(Path.Combine(Paths.Projects, info.Name, "big.txt")).Length);
+            return;
+        }
+        Assert.Equal(400, Assert.IsType<ApiException>(error).Status);
         Assert.False(Directory.Exists(Path.Combine(Paths.Projects, "bomb")));
     }
 
