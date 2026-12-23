@@ -17,6 +17,8 @@ public sealed partial class DbService
     [GeneratedRegex(@"\A(?:select|with|insert|update|delete|replace)\b", RegexOptions.IgnoreCase)]
     private static partial Regex Explainable();
 
+    public TimeSpan PlanTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     public async Task<ResultSet> ExplainAsync(string project, ExplainRequest request, CancellationToken ct)
     {
         var sql = SingleQuery(request.Sql);
@@ -31,38 +33,49 @@ public sealed partial class DbService
             _ => throw new ApiException(400, "Plans are available for SQLite, PostgreSQL and MySQL."),
         };
 
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(PlanTimeout);
         try
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(30));
-            await using var conn = Create(provider, cs);
-            await conn.OpenAsync(timeout.Token);
-            // EXPLAIN never runs the statement. The transaction is a second lock, and SQLite is opened read-only instead.
-            // MySQL refuses to explain a write in a read-only transaction, so for writes it is only rolled back.
-            var writes = !sql.StartsWith("select", StringComparison.OrdinalIgnoreCase) && !sql.StartsWith("with", StringComparison.OrdinalIgnoreCase);
-            if (provider != "sqlite")
-                await Exec(conn, provider == "postgres" ? "BEGIN READ ONLY" : writes ? "START TRANSACTION" : "START TRANSACTION READ ONLY", timeout.Token);
-            try
-            {
-                await using var cmd = conn.CreateCommand();
-                cmd.CommandText = (provider == "sqlite" ? "EXPLAIN QUERY PLAN " : "EXPLAIN ") + sql;
-                cmd.CommandTimeout = 25;
-                foreach (var arg in args) cmd.Parameters.Add(Parameter(cmd, arg));
-                await using var reader = await cmd.ExecuteReaderAsync(timeout.Token);
-                var columns = Enumerable.Range(0, reader.FieldCount).Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
-                var rows = new List<object?[]>();
-                while (rows.Count < 500 && await reader.ReadAsync(timeout.Token))
-                    rows.Add([.. Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader.IsDBNull(i) ? null : reader.GetValue(i)))]);
-                return provider == "sqlite" ? Tree(rows) : new ResultSet(columns, rows, false, -1);
-            }
-            finally
-            {
-                if (provider != "sqlite") await Rollback(conn);
-            }
+            // Not every driver watches the token while it connects, so the wait has its own limit.
+            return await Task.Run(() => Plan(provider, cs, sql, args, timeout.Token)).WaitAsync(timeout.Token);
         }
-        catch (Exception ex) when (ex is DbException or InvalidOperationException or FormatException or OverflowException or ArgumentException)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            throw new ApiException(400, "The database did not answer in time.");
+        }
+        catch (Exception ex) when (ex is not (ApiException or OperationCanceledException))
+        {
+            // Whatever the driver throws (a value it cannot send, say) is the reason there is no plan.
             throw new ApiException(400, ex.Message.Split('\n')[0]);
+        }
+    }
+
+    async Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct)
+    {
+        await using var conn = Create(provider, cs);
+        await conn.OpenAsync(ct);
+        // EXPLAIN never runs the statement. The transaction is a second lock, and SQLite is opened read-only instead.
+        // MySQL refuses to explain a write in a read-only transaction, so for writes it is only rolled back.
+        var writes = !sql.StartsWith("select", StringComparison.OrdinalIgnoreCase) && !sql.StartsWith("with", StringComparison.OrdinalIgnoreCase);
+        if (provider != "sqlite")
+            await Exec(conn, provider == "postgres" ? "BEGIN READ ONLY" : writes ? "START TRANSACTION" : "START TRANSACTION READ ONLY", ct);
+        try
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = (provider == "sqlite" ? "EXPLAIN QUERY PLAN " : "EXPLAIN ") + sql;
+            cmd.CommandTimeout = 25;
+            foreach (var arg in args) cmd.Parameters.Add(Parameter(cmd, arg));
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            var columns = Enumerable.Range(0, reader.FieldCount).Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
+            var rows = new List<object?[]>();
+            while (rows.Count < 500 && await reader.ReadAsync(ct))
+                rows.Add([.. Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader.IsDBNull(i) ? null : reader.GetValue(i)))]);
+            return provider == "sqlite" ? Tree(rows) : new ResultSet(columns, rows, false, -1);
+        }
+        finally
+        {
+            if (provider != "sqlite") await Rollback(conn);
         }
     }
 
@@ -127,7 +140,10 @@ public sealed partial class DbService
         foreach (var segment in full[current.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
         {
             current = Path.Combine(current, segment);
-            if (new FileInfo(current).LinkTarget is { } link)
+            string? link;
+            try { link = new FileInfo(current).LinkTarget; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new ApiException(400, "The database path cannot be read."); }
+            if (link is not null)
                 current = RealPath(Path.GetFullPath(link, Path.GetDirectoryName(current)!), depth + 1);
         }
         return current;

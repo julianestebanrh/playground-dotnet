@@ -321,8 +321,17 @@ public static class Pg
         if (_benching) return;
         var ps = command.Parameters.Cast<DbParameter>().ToList();
         var shown = ps.Count > 0 ? string.Join(", ", ps.Take(8).Select(p => $"{p.ParameterName}={p.Value}")) : null;
-        Emit("sql", new { text = Shorten(command.CommandText, 4000), ms, kind, paramCount = ps.Count, parameters = shown, error, target = Target(command.Connection), args = Args(ps) });
+        // The Queries tab asks for the plan of the first command of each group, so only the first with a given text
+        // carries what that takes: a loop of a thousand inserts must not send a thousand copies of its values.
+        var sql = command.CommandText;
+        var target = FirstWith(sql) ? Target(command.Connection) : null;
+        var args = target is null || sql.Length > 4000 ? null : Args(ps); // a shortened text cannot be explained
+        Emit("sql", new { text = Shorten(sql, 4000), ms, kind, paramCount = ps.Count, parameters = shown, error, target, args });
     }
+
+    // Hashes, not the texts: this lives in the program being measured. A collision only costs one Explain button.
+    static readonly HashSet<int> _seen = [];
+    static bool FirstWith(string sql) { lock (_seen) return _seen.Add(sql.GetHashCode()); }
 
     static object? Target(DbConnection? connection)
     {
@@ -346,11 +355,12 @@ public static class Pg
         catch { return null; } // a plan is a convenience: never fail the program's query over it
     }
 
-    // Null when the values cannot be sent back exactly (binary data, arrays, very long text).
+    // Null when the values cannot be sent back exactly (binary data, arrays) or are too much to carry around.
     static List<object>? Args(List<DbParameter> parameters)
     {
         if (parameters.Count > 100) return null;
         var args = new List<object>(parameters.Count);
+        var length = 0;
         foreach (var p in parameters)
         {
             var value = p.Value is Enum e ? Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType())) : p.Value;
@@ -367,6 +377,7 @@ public static class Pg
                     text = Convert.ToString(value, CultureInfo.InvariantCulture); break;
                 default: return null;
             }
+            if ((length += text?.Length ?? 0) > 8000) return null;
             args.Add(new { name = p.ParameterName, type = text is null ? null : value!.GetType().Name, dbType = p.DbType.ToString(), value = text });
         }
         return args;

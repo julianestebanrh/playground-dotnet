@@ -108,6 +108,8 @@ dotnet test tests/Playground.Tests     # unit + language-service tests (path gua
 scripts/smoke.sh [template]            # end to end: security gate, create, build, run, metrics, language service
 ```
 
+The SQL plan tests against PostgreSQL and MySQL are skipped unless `PG_TEST_POSTGRES` / `PG_TEST_MYSQL` hold a connection string to a throwaway database (the user must be able to create tables and functions).
+
 ## Known limits
 
 - IntelliSense covers completion, hover, signature help and diagnostics for C#. Not included: go to definition, find references, rename and refactorings; quick fixes are limited to the ones that change only the current file. The first request after opening a project takes 1-2 s (Roslyn warm-up and reference resolution, which also restores the project if needed) and the language service holds roughly 150-250 MB of memory once used. Unsaved edits in *other* files are only seen after the 700 ms autosave.
