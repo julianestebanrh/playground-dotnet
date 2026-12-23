@@ -212,15 +212,22 @@ public sealed class ExplainTests : IAsyncLifetime
             }
             for (var i = 0; i < 3; i++) Run("select id from item where price > $p0", 1, i);
             Run("select $p0 || $p1 || $p2 || $p3 || $p4", 5, new string('x', 1900));
+            Run("select id from item where price > $p0 -- " + new string('x', 4000), 1, 1);
             """);
 
-        Assert.Equal(4, queries.Count);
+        Assert.Equal(5, queries.Count);
         Assert.Equal(JsonValueKind.Object, queries[0].GetProperty("target").ValueKind);
         Assert.Equal(JsonValueKind.Array, queries[0].GetProperty("args").ValueKind);
         Assert.All(queries.Skip(1).Take(2), q => Assert.Equal(JsonValueKind.Null, q.GetProperty("target").ValueKind));
         Assert.All(queries.Skip(1).Take(2), q => Assert.Equal(JsonValueKind.Null, q.GetProperty("args").ValueKind));
-        // 9500 characters of values: more than a query's plan is worth carrying around.
+        // 9500 characters of values: more than a query's plan is worth carrying around. Where it ran still is,
+        // so the person is told why there is no plan instead of being offered no button.
+        Assert.Equal(JsonValueKind.Object, queries[3].GetProperty("target").ValueKind);
         Assert.Equal(JsonValueKind.Null, queries[3].GetProperty("args").ValueKind);
+        // A text that had to be shortened cannot be explained, so its values are not worth carrying either.
+        Assert.EndsWith("…", queries[4].GetProperty("text").GetString());
+        Assert.Equal(JsonValueKind.Object, queries[4].GetProperty("target").ValueKind);
+        Assert.Equal(JsonValueKind.Null, queries[4].GetProperty("args").ValueKind);
     }
 
     [Theory]
@@ -288,6 +295,87 @@ public sealed class ExplainTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task The_record_of_queries_already_sent_is_bounded()
+    {
+        var queries = await Capture("Microsoft.Data.Sqlite", "10.0.0", """
+            using var conn = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=data.db").Profile();
+            conn.Open();
+            void Run(int n)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = $"select {n}";
+                cmd.ExecuteScalar();
+            }
+            for (var i = 0; i <= 1000; i++) Run(i);
+            Run(1000);
+            Run(0);
+            """);
+
+        Assert.Equal(1003, queries.Count);
+        Assert.All(queries.Take(1001), q => Assert.Equal(JsonValueKind.Object, q.GetProperty("target").ValueKind));
+        Assert.Equal(JsonValueKind.Null, queries[1001].GetProperty("target").ValueKind); // still remembered
+        Assert.Equal(JsonValueKind.Object, queries[1002].GetProperty("target").ValueKind); // the oldest was let go
+    }
+
+    [Theory]
+    [InlineData("postgres", "Host=127.0.0.1;Port={0};Database=shop;Username=u;Password=p;Timeout=60")]
+    [InlineData("mysql", "Server=127.0.0.1;Port={0};Database=shop;User ID=u;Password=p;Connection Timeout=60")]
+    public async Task A_connect_given_up_on_does_not_outlive_the_wait_for_long(string provider, string template)
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0); // accepts and never answers
+        silent.Start();
+        var port = ((IPEndPoint)silent.LocalEndpoint).Port.ToString();
+        var saved = db.Add("hung-" + name, provider, string.Format(template, port));
+        db.PlanTimeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            var explaining = Explain(new("select 1", new QueryTarget(provider, "127.0.0.1", port, "shop", null), [], 0));
+            using var accepted = await silent.AcceptSocketAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            await Assert.ThrowsAsync<ApiException>(() => explaining);
+
+            // Whatever the driver sent is read away; the end of it is the driver hanging up.
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var buffer = new byte[4096];
+            try { while (await accepted.ReceiveAsync(buffer, SocketFlags.None, limit.Token) > 0) { } }
+            catch (SocketException) { } // reset rather than closed: hung up all the same
+            catch (OperationCanceledException) { Assert.Fail("the abandoned connect was still open 10 seconds later"); }
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Theory]
+    [InlineData("postgres", "Host=x;Timeout=60", "Timeout")]
+    [InlineData("postgres", "Host=x;Timeout=0", "Timeout")]
+    [InlineData("mysql", "Server=x;Connection Timeout=60", "Connection Timeout")]
+    [InlineData("mysql", "Server=x;Connection Timeout=0", "Connection Timeout")]
+    public void The_connect_limit_lets_the_wait_give_up_first(string provider, string connectionString, string key)
+    {
+        var bounded = new DbConnectionStringBuilder
+        {
+            ConnectionString = DbService.ConnectingWithin(provider, connectionString, TimeSpan.FromSeconds(1)),
+        };
+
+        // Equal limits race, and the driver winning answers with its own words instead of "did not answer in time".
+        Assert.Equal("2", bounded[key].ToString());
+    }
+
+    [Theory]
+    [InlineData("select * from item where price > @p", "not a number", true)]
+    [InlineData("select * from no_such_table where price > @p", "1", false)]
+    public async Task Only_a_failure_the_database_did_not_report_is_written_down(string sql, string value, bool written)
+    {
+        var log = new StringWriter();
+        var previous = Console.Error;
+        Console.SetError(log);
+        try { await Assert.ThrowsAsync<ApiException>(() => Explain(Request(sql, args: new QueryArg("@p", "Int32", null, value)))); }
+        finally { Console.SetError(previous); }
+
+        // With the type and where it was thrown, which the message shown to the person leaves out.
+        if (written) Assert.Contains("System.FormatException", log.ToString());
+        else Assert.DoesNotContain("SqliteException", log.ToString());
+    }
+
     [ServerFact("PG_TEST_POSTGRES")]
     public Task PostgreSql_plans_are_asked_for_without_running_anything() => AgainstServer(
         "postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES")!, "Npgsql", "10.0.0", "Npgsql.NpgsqlConnection",
@@ -298,8 +386,7 @@ public sealed class ExplainTests : IAsyncLifetime
     public Task MySql_plans_are_asked_for_without_running_anything() => AgainstServer(
         "mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!, "MySqlConnector", "3.0.0", "MySqlConnector.MySqlConnection",
         cs => new MySqlConnector.MySqlConnection(cs),
-        t => ["set global log_bin_trust_function_creators = 1",
-              $"create function {t}_side() returns int deterministic modifies sql data begin insert into {t}_hit values (1); return 1; end"]);
+        t => [$"create function {t}_side() returns int deterministic modifies sql data begin insert into {t}_hit values (1); return 1; end"]);
 
     /// <summary>Runs a real program against the server, then asks for plans of what it did and of writes.</summary>
     async Task AgainstServer(string provider, string connectionString, string package, string version, string type,
@@ -337,12 +424,15 @@ public sealed class ExplainTests : IAsyncLifetime
 
             foreach (var write in (string[])[$"insert into {t} values (3, 3)", $"update {t} set price = 9", $"delete from {t}"])
                 Assert.NotEmpty((await Explain(captured with { Sql = write, Args = [], ParamCount = 0 })).Rows);
-            // A function that writes, called from a query: the plan may be refused, but the function must not run.
-            try { await Explain(captured with { Sql = $"select {t}_side()", Args = [], ParamCount = 0 }); }
-            catch (ApiException) { }
-            // A value the driver cannot send must be reported like any other reason.
-            try { await Explain(captured with { Args = [new QueryArg("@id", "UInt64", null, "1")] }); }
-            catch (ApiException) { }
+            // A function that writes, called from a query: a plan or the server's reason for none, but the function must
+            // not run (counted below).
+            var refused = await Record.ExceptionAsync(async () =>
+                Assert.NotEmpty((await Explain(captured with { Sql = $"select {t}_side()", Args = [], ParamCount = 0 })).Rows));
+            if (refused is not null) Assert.DoesNotContain("in time", Assert.IsType<ApiException>(refused).Message);
+            // Npgsql cannot send this type, which must be reported like any other reason; MySqlConnector can.
+            var unsigned = captured with { Args = [new QueryArg("@id", "UInt64", null, "1")] };
+            if (provider == "postgres") Assert.Equal(400, (await Assert.ThrowsAsync<ApiException>(() => Explain(unsigned))).Status);
+            else Assert.NotEmpty((await Explain(unsigned)).Rows);
 
             Assert.Equal(2L, Convert.ToInt64(await Server($"select count(*) from {t}")));
             Assert.Equal(3L, Convert.ToInt64(await Server($"select sum(price) from {t}")));

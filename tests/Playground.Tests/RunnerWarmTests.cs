@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
+using Playground.App.Core;
 using Playground.App.Services;
 using Xunit;
 
@@ -30,7 +32,7 @@ public sealed class RunnerWarmTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         await runner.StopWarmAsync(name);
-        projects.Delete(name);
+        if (Directory.Exists(Path.Combine(Paths.Projects, name))) projects.Delete(name); // a test may have done it
     }
 
     string Hash => Path.Combine(projects.Dir(name), ".pg", "build.hash");
@@ -140,7 +142,7 @@ public sealed class RunnerWarmTests : IAsyncLifetime
             <Project>
               <Target Name="Stall" BeforeTargets="ResolveAssemblyReferences">
                 <!-- The command reports itself and becomes the sleep, so a stop has nothing left to miss. -->
-                <Exec Command="touch stalled; exec sleep 60" Condition="'$(OS)' != 'Windows_NT'" />
+                <Exec Command="echo $$ > stalled.tmp; mv stalled.tmp stalled; exec sleep 60" Condition="'$(OS)' != 'Windows_NT'" />
                 <Exec Command="type nul > stalled &amp;&amp; ping -n 61 127.0.0.1 > nul" Condition="'$(OS)' == 'Windows_NT'" />
               </Target>
             </Project>
@@ -246,6 +248,40 @@ public sealed class RunnerWarmTests : IAsyncLifetime
         }
     }
 
+    static async Task<bool> Ends(int pid)
+    {
+        for (var i = 0; i < 50; i++, await Task.Delay(100))
+        {
+            try { using var process = Process.GetProcessById(pid); }
+            catch (ArgumentException) { return true; }
+        }
+        return false;
+    }
+
+    [Fact]
+    public async Task Deleting_a_project_ends_the_load_a_completion_request_started()
+    {
+        if (OperatingSystem.IsWindows()) return; // the stall does not say which process it is there
+        var code = new CodeService(projects, sdks);
+        var stalled = Stall();
+        var asking = code.CompleteAsync(name, "Program.cs", "System.", 7, null, CancellationToken.None);
+        await Appears(stalled);
+        var pid = int.Parse(File.ReadAllText(stalled));
+
+        Task<CompletionResult>? during = null;
+        await code.RemoveAsync(name, () =>
+        {
+            // Asked while the folder goes: answered at once, without loading again.
+            during = code.CompleteAsync(name, "Program.cs", "System.", 7, null, CancellationToken.None);
+            Assert.True(during.IsCompleted, "a load was started while the project was being deleted");
+            projects.Delete(name);
+        }).WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.True(await Ends(pid), "the load outlived the project");
+        Assert.False((await during!).Ready);
+        await asking;
+    }
+
     [Fact]
     public async Task A_load_that_never_finishes_is_given_up_after_its_time_limit()
     {
@@ -253,5 +289,7 @@ public sealed class RunnerWarmTests : IAsyncLifetime
         Stall();
 
         await code.Open(name).WaitAsync(TimeSpan.FromSeconds(30)); // the stall alone lasts a minute
+
+        Assert.Equal("loading the references timed out", code.LoadError(name));
     }
 }

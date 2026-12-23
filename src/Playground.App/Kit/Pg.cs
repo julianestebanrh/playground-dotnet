@@ -329,9 +329,23 @@ public static class Pg
         Emit("sql", new { text = Shorten(sql, 4000), ms, kind, paramCount = ps.Count, parameters = shown, error, target, args });
     }
 
-    // Hashes, not the texts: this lives in the program being measured. A collision only costs one Explain button.
+    // Hashes, not the texts, and only the latest ones: this lives in the program being measured. A collision only
+    // costs one Explain button; a text let go of and run again only carries its plan data once more.
+    const int RememberedTexts = 1000;
     static readonly HashSet<int> _seen = [];
-    static bool FirstWith(string sql) { lock (_seen) return _seen.Add(sql.GetHashCode()); }
+    static readonly Queue<int> _oldest = [];
+
+    static bool FirstWith(string sql)
+    {
+        var hash = sql.GetHashCode();
+        lock (_seen)
+        {
+            if (!_seen.Add(hash)) return false;
+            _oldest.Enqueue(hash);
+            if (_oldest.Count > RememberedTexts) _seen.Remove(_oldest.Dequeue());
+            return true;
+        }
+    }
 
     static object? Target(DbConnection? connection)
     {
