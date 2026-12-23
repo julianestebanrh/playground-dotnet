@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Playground.App.Services;
 using Xunit;
@@ -192,6 +193,57 @@ public sealed class RunnerWarmTests : IAsyncLifetime
             if (!ready) await Task.Delay(250);
         }
         Assert.True(ready);
+    }
+
+    /// <summary>Holds back what a task started under it does next, until the test lets it carry on.</summary>
+    sealed class Held : SynchronizationContext
+    {
+        readonly ConcurrentQueue<(SendOrPostCallback Work, object? State)> queue = new();
+
+        public override void Post(SendOrPostCallback d, object? state) => queue.Enqueue((d, state));
+
+        public T Start<T>(Func<T> start)
+        {
+            var previous = Current;
+            SetSynchronizationContext(this);
+            try { return start(); }
+            finally { SetSynchronizationContext(previous); }
+        }
+
+        public async Task<bool> RunUntil(Func<bool> done, TimeSpan limit)
+        {
+            for (var watch = System.Diagnostics.Stopwatch.StartNew(); !done(); await Task.Delay(20))
+            {
+                if (watch.Elapsed > limit) return false;
+                Start(() => { while (queue.TryDequeue(out var next)) next.Work(next.State); return true; });
+            }
+            return true;
+        }
+    }
+
+    [Fact]
+    public async Task Stopping_a_load_does_not_wait_for_one_started_afterwards()
+    {
+        var code = new CodeService(projects, sdks);
+        var stalled = Stall();
+        var held = new Held(); // so the stopped load cannot end before the newer one has started
+        using var stop = new CancellationTokenSource();
+        var load = held.Start(() => code.Open(name, stop.Token));
+        Assert.True(await held.RunUntil(() => File.Exists(stalled), TimeSpan.FromSeconds(60)));
+
+        stop.Cancel();
+        using var stopNewer = new CancellationTokenSource();
+        var newer = code.Open(name, stopNewer.Token); // as a completion request does
+        try
+        {
+            Assert.True(await held.RunUntil(() => load.IsCompleted, TimeSpan.FromSeconds(20)), "the stop waited for a load started after it");
+            Assert.False(newer.IsCompleted); // which it left running
+        }
+        finally
+        {
+            stopNewer.Cancel();
+            await newer.WaitAsync(TimeSpan.FromSeconds(20));
+        }
     }
 
     [Fact]

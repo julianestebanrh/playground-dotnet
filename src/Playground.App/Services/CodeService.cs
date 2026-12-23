@@ -117,21 +117,25 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
     async Task OpenAsync(Ctx ctx, CancellationToken ct)
     {
         var load = EnsureRefsAsync(ctx, CancellationToken.None);
-        using var stop = ct.Register(() => StopLoads(ctx));
-        await load;
-        if (ct.IsCancellationRequested) await ctx.Loads;
+        var stopped = Task.CompletedTask;
+        using (ct.Register(() => stopped = StopLoads(ctx))) // leaving the block waits for a stop in progress
+            await load;
+        await stopped;
     }
 
-    static void StopLoads(Ctx ctx)
+    /// <summary>Stops the loads running now and returns them: whoever waits must not wait for one started afterwards.</summary>
+    static Task StopLoads(Ctx ctx)
     {
         CancellationTokenSource stop;
+        Task stopped;
         lock (ctx)
         {
-            stop = ctx.LoadStop;
-            ctx.LoadStop = new();
+            (stop, stopped) = (ctx.LoadStop, ctx.Loads);
+            (ctx.LoadStop, ctx.Loads) = (new(), Task.CompletedTask);
             ctx.Key = ""; // a stopped load says nothing about the project: the next request loads again
         }
         stop.Cancel();
+        return stopped;
     }
 
     public void Forget(string project) => contexts.TryRemove(project, out _);
