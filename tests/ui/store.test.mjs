@@ -7,9 +7,11 @@ const root = new URL('../../src/Playground.App/wwwroot/', import.meta.url);
 // The UI imports its vendored libraries by site path (/lib/…), which only the server resolves.
 register(`data:text/javascript,export const resolve = (s, context, next) => next(s.startsWith('/lib/') ? new URL('.' + s, '${root.href}').href : s, context);`);
 
+// store.js reads this as it loads, whichever test imports it first.
+globalThis.matchMedia = () => ({ matches: false });
+
 test('a restored Databases view loads Docker without another click', async () => {
   const requested = [];
-  globalThis.matchMedia = () => ({ matches: false });
   globalThis.document = { getElementById: () => ({ textContent: JSON.stringify({ 'pg.view': 'dbs' }) }) };
   globalThis.fetch = async (path) => {
     requested.push(path);
