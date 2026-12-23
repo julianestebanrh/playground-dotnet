@@ -3,6 +3,7 @@ import { html, icon, cx, useRef, useEffect, useState, useMemo, fmtNs, fmtMs, fmt
 import { S, set, notify, run, sendInput, toast, pinBaseline } from './store.js';
 import { gotoLocation } from './editor.js';
 import { loadMonaco } from './editor.js';
+import { api, enc } from './api.js';
 import { keyOf, baselineFor, snapshot, change } from './compare.js';
 
 // ═════════════════════════ Output ═════════════════════════
@@ -223,6 +224,29 @@ function SqlHighlight({ text }) {
   return out ? html`<pre class="sqlfull" dangerouslySetInnerHTML=${{ __html: out }}></pre>` : html`<pre class="sqlfull">${text}</pre>`;
 }
 
+/** Asks the database that ran the query how it would run it. The query itself is not executed. */
+function QueryActions({ q }) {
+  const [plan, setPlan] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const explain = async (e) => {
+    e.stopPropagation();
+    setBusy(true);
+    try { setPlan(await api.post(`/api/projects/${enc(S.project)}/explain`, { sql: q.text, target: q.target, args: q.args, paramCount: q.paramCount })); }
+    catch (err) { setPlan({ error: err.message }); }
+    setBusy(false);
+  };
+  return html`<div style="padding:0 14px 10px;text-align:left">
+    <div class="row" style="gap:8px">
+      <button class="btn sm" onClick=${(e) => { e.stopPropagation(); navigator.clipboard?.writeText(q.text); toast('SQL copied', 'ok'); }}>${icon('copy', 13)} Copy SQL</button>
+      ${q.target && html`<button class="btn sm" disabled=${busy} onClick=${explain} title="Show the estimated plan. The query is not run.">${busy ? html`<span class="spinner"></span>` : icon('activity', 13)} Explain</button>`}
+    </div>
+    ${plan?.error && html`<div class="banner warn" style="margin-top:8px">${icon('alert')}<div class="sel">${plan.error}</div></div>`}
+    ${plan?.columns && html`<div style="margin-top:8px" onClick=${(e) => e.stopPropagation()}>${plan.columns.length === 1
+      ? html`<pre class="sqlfull">${plan.rows.map((r) => r[0]).join('\n')}</pre>`
+      : html`<${DataGrid} columns=${plan.columns} rows=${plan.rows} />`}</div>`}
+  </div>`;
+}
+
 export function QueriesPanel() {
   const r = S.run;
   const [mode, setMode] = useState('grouped');
@@ -281,7 +305,7 @@ export function QueriesPanel() {
             </tr>
             ${open === g.key && html`<tr key=${g.key + 'x'}><td colspan="6" style="padding:0"><${SqlHighlight} text=${g.sample.text} />
               ${g.sample.parameters && html`<div class="mono t2" style="padding:6px 14px 10px;text-align:left;font-size:11.5px">params: ${g.sample.parameters}</div>`}
-              <div style="padding:0 14px 10px;text-align:left"><button class="btn sm" onClick=${(e) => { e.stopPropagation(); navigator.clipboard?.writeText(g.sample.text); toast('SQL copied', 'ok'); }}>${icon('copy', 13)} Copy SQL</button></div></td></tr>`}
+              <${QueryActions} q=${g.sample} /></td></tr>`}
           <//>`)}
         </tbody></table>` : html`<table class="t"><thead><tr><th>#</th><th>At</th><th class="barcell">Duration</th><th>ms</th><th>SQL</th></tr></thead><tbody>
           ${r.sqls.map((q, i) => html`<tr key=${i}><td class="muted">${i + 1}</td><td class="t2">+${fmtMs(q.at)}</td>

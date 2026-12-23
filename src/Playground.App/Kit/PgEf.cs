@@ -14,11 +14,7 @@ namespace Playground;
 /// <summary>Reports every command EF Core sends to the database (text, duration, parameters) to the Queries tab.</summary>
 public sealed class PgSqlInterceptor : DbCommandInterceptor
 {
-    static void Report(DbCommand c, TimeSpan d, string kind, string? error = null)
-    {
-        var ps = c.Parameters.Cast<DbParameter>().Take(8).Select(p => $"{p.ParameterName}={p.Value}").ToArray();
-        Pg.TraceSql(c.CommandText, d.TotalMilliseconds, kind, c.Parameters.Count, ps.Length > 0 ? string.Join(", ", ps) : null, error);
-    }
+    static void Report(DbCommand c, TimeSpan d, string kind, string? error = null) => Pg.TraceCommand(c, d.TotalMilliseconds, kind, error);
 
     public override DbDataReader ReaderExecuted(DbCommand command, CommandExecutedEventData e, DbDataReader result)
     { Report(command, e.Duration, "reader"); return result; }

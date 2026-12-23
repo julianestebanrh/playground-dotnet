@@ -11,7 +11,7 @@ performance metrics: benchmarks, allocations, GC, JIT, and every SQL command you
 - **Format and quick fixes.** Shift+Alt+F formats the file; the light bulb (or ⌘/Ctrl + .) adds a missing `using`, implements an interface and applies Roslyn's other fixes.
 - **Share projects and stay current.** Export a project as a zip (sources only; no build output, history or local databases) and import it on another machine. The Packages view offers newer versions of installed NuGet packages.
 - **Compare benchmarks.** Each result shows the change against the previous comparable run, or against a run you pin as baseline (time and allocations).
-- **Metrics that explain things.** `Pg.Bench` (statistically sound micro-benchmarks), `Pg.Time`, process CPU / peak memory / GC / JIT, a SQL timeline with N+1, slow-query and repeated-query warnings, and a comparison against your previous run.
+- **Metrics that explain things.** `Pg.Bench` (statistically sound micro-benchmarks), `Pg.Time`, process CPU / peak memory / GC / JIT, a SQL timeline with N+1, slow-query and repeated-query warnings, the estimated plan of any captured query (SQLite, PostgreSQL, MySQL), and a comparison against your previous run.
 
 ## Run it
 
