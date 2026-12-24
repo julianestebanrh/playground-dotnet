@@ -28,7 +28,7 @@ public sealed partial class DbService
 
     public async Task<ResultSet> ExplainAsync(string project, ExplainRequest request, CancellationToken ct)
     {
-        var sql = SingleQuery(request.Sql);
+        var sql = SingleQuery(request.Target?.Provider ?? "", request.Sql);
         var args = request.Args ?? [];
         if (args.Count != request.ParamCount || args.Any(a => a is null))
             throw new ApiException(400, "This query's parameter values were not captured, so its plan cannot be asked for.");
@@ -45,9 +45,9 @@ public sealed partial class DbService
     /// <summary>The SQL console's Explain: one statement, on the database the console is open on.</summary>
     public async Task<QueryResult> ExplainConsoleAsync(string id, string? sql, CancellationToken ct)
     {
-        var statement = SingleQuery(sql);
         var (provider, cs) = Resolve(id);
         if (provider is not ("sqlite" or "postgres" or "mysql")) throw new ApiException(400, NoPlans);
+        var statement = SingleQuery(provider, sql);
         var sw = Stopwatch.StartNew();
         var plan = await PlanWithin(provider, cs, statement, [], ct);
         return new QueryResult([plan], sw.Elapsed.TotalMilliseconds, null, PlanWarnings(provider, plan));
@@ -138,36 +138,20 @@ public sealed partial class DbService
     }
 
     /// <summary>
-    /// The statement to prefix with EXPLAIN, from its first keyword on. Comments before it are dropped, not matched
-    /// over: what follows EXPLAIN must be that keyword, or ANALYZE or PRAGMA could follow it and run. A second
-    /// statement after it would simply run too, so there must be none.
+    /// The statement to prefix with EXPLAIN, without its comments. What is checked here is exactly what runs: what
+    /// follows EXPLAIN must be that keyword, or ANALYZE or PRAGMA could follow it and run. A second statement after it
+    /// would simply run too, so there must be none.
     /// </summary>
-    static string SingleQuery(string? sql)
+    static string SingleQuery(string provider, string? sql)
     {
-        var text = (sql ?? "").TrimEnd().TrimEnd(';').TrimEnd();
-        if (text.EndsWith('…')) throw new ApiException(400, "This query was too long to be captured whole.");
-        var statement = text[FirstKeyword(text)..];
+        var text = sql ?? "";
+        if (text.TrimEnd().TrimEnd(';').TrimEnd().EndsWith('…')) throw new ApiException(400, "This query was too long to be captured whole.");
+        var statement = WithoutComments(provider, text).Trim().TrimEnd(';').TrimEnd();
         // Deliberately strict: a ';' inside a string is refused too. "/*!" is SQL that MySQL runs despite looking like a comment.
-        if (statement.Contains(';') || text.Contains("/*!", StringComparison.Ordinal) || !Explainable().IsMatch(statement))
+        if (statement.Contains(';') || text.Contains("/*!", StringComparison.Ordinal) || text.Contains("/*M!", StringComparison.Ordinal)
+            || !Explainable().IsMatch(statement))
             throw new ApiException(400, "Only a single SELECT, INSERT, UPDATE or DELETE can be explained.");
         return statement;
-    }
-
-    /// <summary>Skips blanks and comments; block comments nest, as PostgreSQL reads them.</summary>
-    static int FirstKeyword(string sql)
-    {
-        var i = 0;
-        var depth = 0;
-        while (i < sql.Length)
-        {
-            var two = sql.AsSpan(i, Math.Min(2, sql.Length - i));
-            if (two is "/*") { depth++; i += 2; }
-            else if (depth > 0) { if (two is "*/") { depth--; i += 2; } else i++; }
-            else if (two is "--") { var end = sql.IndexOf('\n', i); i = end < 0 ? sql.Length : end + 1; }
-            else if (char.IsWhiteSpace(sql[i])) i++;
-            else break;
-        }
-        return i;
     }
 
     string ReadOnlySqlite(string project, string? file)
@@ -185,12 +169,13 @@ public sealed partial class DbService
 
     /// <summary>
     /// A database file that exists is opened read-only, and with no pooling (see above). The console may be on one
-    /// that does not exist yet: it is opened as running a query would open it.
+    /// that does not exist yet: an empty database in memory stands in for it, so that explaining does not create it.
     /// </summary>
     static string ReadOnlyIfThere(string cs)
     {
         var builder = new SqliteConnectionStringBuilder(cs) { Pooling = false };
         if (File.Exists(builder.DataSource)) builder.Mode = SqliteOpenMode.ReadOnly;
+        else if (builder.Mode == SqliteOpenMode.ReadWriteCreate && Path.IsPathFullyQualified(builder.DataSource)) builder.DataSource = ":memory:";
         return builder.ConnectionString;
     }
 

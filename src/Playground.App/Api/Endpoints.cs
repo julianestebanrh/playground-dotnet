@@ -79,15 +79,15 @@ public static class Endpoints
         api.MapDelete("/projects/{name}", async (string name) =>
         {
             runner.Stop(name);
-            await runner.StopWarmAsync(name);
-            await code.RemoveAsync(name, () => projects.Delete(name));
+            await runner.ChangeAsync(name, () => code.RemoveAsync(name, () => projects.Delete(name)));
             return Results.NoContent();
         });
 
         api.MapPost("/projects/{name}/rename", async (string name, RenameRequest r) =>
         {
-            await runner.StopWarmAsync(name);
-            return projects.Rename(name, r.To);
+            ProjectInfo? renamed = null;
+            await runner.ChangeAsync(name, () => code.RemoveAsync(name, () => renamed = projects.Rename(name, r.To)));
+            return renamed;
         });
         // sharing: the native window uses the system file dialogs; --browser mode writes to the Exports folder and takes a path
         api.MapPost("/projects/{name}/export", (string name, DesktopShell shell) =>

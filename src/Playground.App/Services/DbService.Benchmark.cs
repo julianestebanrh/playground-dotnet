@@ -15,7 +15,6 @@ public sealed partial class DbService
 {
     const int MaxBenchmarked = 5;
     const int MaxRuns = 50;
-    static readonly TimeSpan BenchmarkLimit = TimeSpan.FromSeconds(60); // connecting, plans, warm-up and timed runs
 
     /// <summary>How long the timed runs last, all the queries together. Each is timed at least once.</summary>
     public TimeSpan BenchmarkTime { get; set; } = TimeSpan.FromSeconds(3);
@@ -34,6 +33,9 @@ public sealed partial class DbService
 
     [GeneratedRegex(@"\G\$(?:[a-z_]\w*)?\$", RegexOptions.IgnoreCase)]
     private static partial Regex DollarQuote();
+
+    /// <summary>For connecting, plans, warm-up and timed runs together.</summary>
+    public TimeSpan BenchmarkLimit { get; set; } = TimeSpan.FromSeconds(60);
 
     public async Task<BenchmarkResult> BenchmarkAsync(string id, string? sql, CancellationToken ct)
     {
@@ -73,8 +75,8 @@ public sealed partial class DbService
         return queries;
     }
 
-    /// <summary>Each comment as a blank, read the way the database reads it. Strings and quoted names are kept whole.</summary>
-    static string WithoutComments(string provider, string sql)
+    /// <summary>Each comment as a blank, but for an optimizer hint inside a statement, which changes the plan; read the way the database reads it. Strings and quoted names are kept whole.</summary>
+    internal static string WithoutComments(string provider, string sql)
     {
         var mysql = provider == "mysql";
         var text = new StringBuilder(sql.Length);
@@ -88,7 +90,12 @@ public sealed partial class DbService
             if (c is '\'' or '"' or '`' || (c == '[' && provider == "sqlite"))
             {
                 var close = c == '[' ? ']' : c;
-                while (end < sql.Length && sql[end] != close) end += mysql && c != '`' && sql[end] == '\\' ? 2 : 1;
+                // PostgreSQL only escapes with a backslash in E'...'.
+                var escapes = mysql ? c != '`' : provider == "postgres" && c == '\'' && i > 0 && sql[i - 1] is 'E' or 'e'
+                    && (i < 2 || !(char.IsLetterOrDigit(sql[i - 2]) || sql[i - 2] == '_'));
+                // In an E'...' a doubled quote does not end it: what follows is still read with escapes.
+                while (end < sql.Length && (sql[end] != close || (escapes && !mysql && end + 1 < sql.Length && sql[end + 1] == close)))
+                    end += escapes && (sql[end] == '\\' || sql[end] == close) ? 2 : 1;
                 end++;
             }
             else if (c == '$' && provider == "postgres" && DollarQuote().Match(sql, i) is { Success: true } quote)
@@ -113,7 +120,7 @@ public sealed partial class DbService
                     else if (two is "/*" && provider == "postgres") { depth++; end += 2; }
                     else end++;
                 }
-                comment = true;
+                comment = !IsHint(text, sql.AsSpan(i, Math.Min(end, sql.Length) - i));
             }
             end = Math.Min(end, sql.Length);
             if (comment) text.Append(' ');
@@ -121,6 +128,17 @@ public sealed partial class DbService
             i = end;
         }
         return text.ToString();
+    }
+
+    /// <summary>
+    /// A hint follows something of its own statement, and holds no ';' that would split it into what runs.
+    /// </summary>
+    static bool IsHint(StringBuilder before, ReadOnlySpan<char> comment)
+    {
+        if (!comment.StartsWith("/*+") || comment.Contains(';')) return false;
+        for (var i = before.Length - 1; i >= 0 && before[i] != ';'; i--)
+            if (!char.IsWhiteSpace(before[i])) return true;
+        return false;
     }
 
     async Task<List<BenchmarkQuery>> Measure(string provider, string cs, List<string> queries, CancellationToken ct)
@@ -163,10 +181,12 @@ public sealed partial class DbService
 
     static async Task<(int Rows, double Ms)> Timed(DbConnection conn, string sql, CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested(); // SQLite does not watch the token while it works
+        ct.ThrowIfCancellationRequested();
+        // SQLite does not watch the token while it works: it has to be told to stop.
+        using var stop = conn is SqliteConnection sqlite ? ct.Register(() => SQLitePCL.raw.sqlite3_interrupt(sqlite.Handle)) : default;
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
-        cmd.CommandTimeout = 55;
+        cmd.CommandTimeout = 55; // under the benchmark's own limit, so that the database words which statement gave up
         var rows = 0;
         var watch = Stopwatch.StartNew();
         await using (var reader = await cmd.ExecuteReaderAsync(ct))

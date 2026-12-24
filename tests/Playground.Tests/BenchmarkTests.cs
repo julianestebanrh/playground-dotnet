@@ -43,6 +43,45 @@ public sealed class BenchmarkTests : IDisposable
 
     Task<BenchmarkResult> Bench(string sql) => db.BenchmarkAsync(id, sql, CancellationToken.None);
 
+    // A hint changes the plan, so it has to reach the database; at the head it would hide the keyword.
+    [Theory]
+    [InlineData("select /*+ NO_INDEX(t) */ 1 /* gone */", "select /*+ NO_INDEX(t) */ 1  ")]
+    [InlineData("/*+ SeqScan(t) */ select 1", "  select 1")]
+    public void Only_a_hint_inside_a_statement_is_kept(string sql, string left)
+    {
+        Assert.Equal(left, DbService.WithoutComments("mysql", sql));
+    }
+
+    // Only a hint that stays within its own query is kept: the rest is an ordinary comment.
+    [Theory]
+    [InlineData("select 1;\n/*+------*/\nselect 2", 2)]
+    [InlineData("select 1;\n/*+ trailing */", 1)]
+    [InlineData("select 1 /*+ ; select 2 -- */", 1)]
+    [InlineData("select /*+ a; b */ 1", 1)]
+    public async Task A_hint_like_comment_never_becomes_a_query(string sql, int count) =>
+        Assert.Equal(count, (await Bench(sql)).Queries.Count);
+
+    [Fact]
+    public void A_PostgreSql_escape_string_is_kept_whole()
+    {
+        foreach (var sql in new[] { @"select E'don\'t -- stop' as x", @"select E'it''s \' -- stop' as x" })
+            Assert.Equal(sql, DbService.WithoutComments("postgres", sql));
+    }
+
+    [Fact]
+    public async Task A_benchmark_out_of_time_says_so_and_stops_reading()
+    {
+        db.BenchmarkLimit = TimeSpan.FromSeconds(1);
+
+        var error = await Assert.ThrowsAsync<ApiException>(
+            () => Bench("with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from item, n"));
+
+        Assert.Equal("The database did not answer in time.", error.Message);
+        // A statement still reading would keep the write waiting.
+        var write = await db.QueryAsync(id, "insert into item(price, name) values (4, 'd')", 1, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(write.Error);
+    }
+
     [Fact]
     public async Task Explain_warns_about_a_whole_table_read_until_an_index_serves_the_filter()
     {
