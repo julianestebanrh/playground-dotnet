@@ -7,6 +7,7 @@ namespace Playground.Tests;
 /// Language-service tests against a real project and the installed SDK (the same way the app uses them).
 /// They return early on machines with no .NET SDK, because the service resolves references through `dotnet msbuild`.
 /// </summary>
+[Collection("dotnet root")] // loads real references, so it must not see the fake runtime of the uninstall tests
 public class CodeServiceTests : IAsyncLifetime
 {
     readonly SdkService sdks = new();
@@ -26,6 +27,14 @@ public class CodeServiceTests : IAsyncLifetime
     {
         if (!HasSdk) return;
         name = (await projects.CreateAsync("lang-tests", "hello", null, CancellationToken.None)).Name;
+        await LoadReferences();
+    }
+
+    /// <summary>Waits for the references without the editor's time limit, so a test that asks once gets an answer on a slow machine.</summary>
+    async Task LoadReferences()
+    {
+        await code.Open(name);
+        Assert.Null(code.LoadError(name));
     }
 
     public Task DisposeAsync() => name.Length > 0 ? code.RemoveAsync(name, () => projects.Delete(name)) : Task.CompletedTask;
@@ -86,7 +95,6 @@ public class CodeServiceTests : IAsyncLifetime
     public async Task Reports_semantic_errors_once_and_nothing_for_clean_code()
     {
         if (!HasSdk) return;
-        await Complete("//warm up\n");
         var bad = await code.DiagnosticsAsync(name, "Program.cs", "int x = \"s\";\nint y = ;\n", CancellationToken.None);
         Assert.NotNull(bad);
         Assert.Contains(bad!, d => d.Code == "CS0029" && d.L1 == 1 && d.Sev == "error");
@@ -100,7 +108,6 @@ public class CodeServiceTests : IAsyncLifetime
     public async Task Hover_shows_the_symbol_signature()
     {
         if (!HasSdk) return;
-        await Complete("//warm up\n");
         var text = "var s = string.Join(\",\", new[] { \"a\" });";
         var r = await code.HoverAsync(name, "Program.cs", text, text.IndexOf("Join", StringComparison.Ordinal) + 1, CancellationToken.None);
         Assert.NotNull(r);
@@ -111,7 +118,6 @@ public class CodeServiceTests : IAsyncLifetime
     public async Task Signature_help_tracks_the_active_parameter()
     {
         if (!HasSdk) return;
-        await Complete("//warm up\n");
         var text = "Math.Max(1, ";
         var r = await code.SignatureAsync(name, "Program.cs", text, text.Length, CancellationToken.None);
         Assert.NotNull(r);
@@ -128,7 +134,6 @@ public class CodeServiceTests : IAsyncLifetime
     public async Task Signature_help_highlights_the_overload_that_fits_the_arguments_typed_so_far(string text, string expected)
     {
         if (!HasSdk) return;
-        await Complete("//warm up\n");
         var r = await code.SignatureAsync(name, "Program.cs", text, text.Length, CancellationToken.None);
         Assert.NotNull(r);
         Assert.Equal(expected, r!.Signatures[r.Active].Label);
@@ -149,7 +154,7 @@ public class CodeServiceTests : IAsyncLifetime
     public async Task Evicted_workspaces_are_rebuilt_on_the_next_request()
     {
         if (!HasSdk) return;
-        await Complete("//warm up\n");
+        await Complete("//builds the workspace to evict\n");
         code.Evict(TimeSpan.Zero, keep: 0);
         var r = await Complete("var xs = new List<int>();\nxs.Cou");
         Assert.Contains(r.Items, i => i.Label == "Count");
@@ -173,7 +178,6 @@ public class CodeServiceTests : IAsyncLifetime
 
     async Task<List<FixDto>> Fixes(string text, string at)
     {
-        await Complete("xs.");
         var offset = text.IndexOf(at, StringComparison.Ordinal);
         return await code.FixesAsync(name, "Program.cs", text, offset, offset + at.Length, CancellationToken.None) ?? [];
     }
@@ -182,7 +186,6 @@ public class CodeServiceTests : IAsyncLifetime
     public async Task Formats_the_document()
     {
         if (!HasSdk) return;
-        await Complete("xs.");
         const string text = "class  A{void B( ){var x=1;}}\n";
         var edits = await code.FormatAsync(name, "Program.cs", text, CancellationToken.None);
         var formatted = Apply(text, edits!);
