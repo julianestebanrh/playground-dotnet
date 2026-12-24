@@ -5,15 +5,36 @@ import { S, toast, takeSql, keepResult } from './store.js';
 import { loadMonaco } from './editor.js';
 import { prefs } from './prefs.js';
 import { DataGrid } from './panels.js';
+import { compare } from './bench.js';
 
 const providerOf = (id) => (id.startsWith('sqlite:') ? 'sqlite' : S.connections.find((c) => c.id === id)?.provider || 'sqlite');
 const DEFAULT = '-- Ctrl/⌘ + Enter runs the selection (or everything)\nselect 1 as hello;';
+
+const Warning = (text, key) => html`<div key=${key} class="banner warn">${icon('alert')}<div class="sel">${text}</div></div>`;
+
+function Benchmark({ result }) {
+  const { sameRows, queries } = compare(result.queries);
+  return html`<div style="display:flex;flex-direction:column;gap:10px">
+    ${!sameRows && Warning('These queries return different numbers of rows, so only those that return the same number are compared.')}
+    <div class="grid-wrap"><table class="dgrid">
+      <thead><tr><th>#</th><th>Query</th><th>Median</th><th></th><th>Rows</th><th>Min</th><th>95%</th><th>Runs</th></tr></thead>
+      <tbody>${queries.map((q, i) => html`<tr key=${i}>
+        <td>${i + 1}</td><td title=${q.sql} style="white-space:normal;min-width:170px;max-width:240px;word-break:break-word">${q.sql.replace(/\s+/g, ' ')}</td>
+        <td><b>${fmtMs(q.medianMs)}</b></td>
+        <td>${q.verdict && html`<span class=${cx('pill', q.verdict === 'fastest' && 'ok')}>${q.verdict}</span>`}</td>
+        <td>${fmtInt(q.rows)}</td><td>${fmtMs(q.minMs)}</td><td>${fmtMs(q.p95Ms)}</td><td>${q.runs}</td></tr>`)}</tbody>
+    </table></div>
+    ${queries.map((q, i) => q.warnings.map((w, n) => Warning(queries.length > 1 ? `Query ${i + 1}: ${w}` : w, `${i}-${n}`)))}
+    ${queries.map((q, i) => html`<details key=${i}><summary class="muted">Plan of query ${i + 1}</summary><pre class="sqlfull">${q.plan}</pre></details>`)}
+    <div class="muted" style="font-size:11.5px">Measured on this computer with this data${queries.some((q) => q.runs < 5) ? ', and slow queries ran only a few times' : ''}. A small table may be read whole even with an index, and what is fast with few rows may not be with many.</div>
+  </div>`;
+}
 
 export function SqlConsole({ tab }) {
   const host = useRef(null);
   const ed = useRef(null);
   const [res, setRes] = useState(tab.res);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(''); // the request in flight
   const key = `pg.sql.${tab.conn}`;
 
   const exec = async (path = '/api/db/query') => {
@@ -22,12 +43,12 @@ export function SqlConsole({ tab }) {
     const sel = e.getSelection();
     let text = sel && !sel.isEmpty() ? e.getModel().getValueInRange(sel) : e.getValue();
     if (!text.trim()) return;
-    setBusy(true);
+    setBusy(path);
     let next;
     try { next = { ...await api.post(path, { id: tab.conn, sql: text, maxRows: 500 }), plan: path === '/api/db/explain' }; } catch (err) { next = { error: err.message, sets: [], ms: 0 }; }
     keepResult(tab.id, next);
     setRes(next);
-    setBusy(false);
+    setBusy('');
   };
 
   useEffect(() => {
@@ -60,14 +81,18 @@ export function SqlConsole({ tab }) {
   return html`<div class="sql-split">
     <div class="sql-ed" ref=${host}></div>
     <div class="sql-bar">
-      <button class="btn sm primary" disabled=${busy} onClick=${() => exec()}>${busy ? html`<span class="spinner"></span>` : icon('play', 12)} Run</button>
-      ${provider !== 'sqlserver' && html`<button class="btn sm" disabled=${busy} onClick=${() => exec('/api/db/explain')} title="Show the plan of a single statement, selected or alone in the editor. It is not run.">${icon('activity', 13)} Explain</button>`}
+      <button class="btn sm primary" disabled=${!!busy} onClick=${() => exec()}>${busy === '/api/db/query' ? html`<span class="spinner"></span>` : icon('play', 12)} Run</button>
+      ${provider !== 'sqlserver' && html`<button class="btn sm" disabled=${!!busy} onClick=${() => exec('/api/db/explain')} title="Show the plan of a single statement, selected or alone in the editor. It is not run.">${icon('activity', 13)} Explain</button>
+      <button class="btn sm" disabled=${!!busy} onClick=${() => exec('/api/db/benchmark')} title="Time each SELECT in the selection or the editor many times and compare them. Separate several with ';'. Only reads run.">${busy === '/api/db/benchmark' ? html`<span class="spinner"></span>` : icon('gauge', 13)} Benchmark</button>`}
       <span class="muted">${tab.label || tab.conn} · ${provider}</span><span class="grow"></span>
-      ${res && !res.error && html`<span class="pill ok">${fmtMs(res.ms)}</span>`}
+      ${res && !res.error && !res.queries && html`<span class="pill ok">${fmtMs(res.ms)}</span>`}
     </div>
     <div class="sql-results">
       ${!res && html`<div class="hint"><b>Run a query</b>Results appear here. Click a table in the Databases panel to preview its rows.</div>`}
       ${res?.error && html`<div class="banner err">${icon('alert')}<div class="sel">${res.error}</div></div>`}
+      ${res?.queries && html`<${Benchmark} result=${res} />`}
+      ${res?.plan && res.warnings?.map(Warning)}
+      ${res?.plan && !res.error && !res.warnings?.length && html`<div class="banner info">${icon('check')}<div>No full table scan or extra sort in this plan.</div></div>`}
       ${res?.sets?.map((s, i) => html`<div key=${i}>
         ${res.plan && s.columns.length === 1
           // A plan in one column is a tree drawn with indents, which table cells would collapse.

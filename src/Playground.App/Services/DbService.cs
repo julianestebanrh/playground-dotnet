@@ -33,7 +33,7 @@ public sealed class ConnectionInfo
 public sealed record TestResult(bool Ok, double Ms, string? Version, string? Error);
 public sealed record Col(string Name, string Type);
 public sealed record ResultSet(List<Col> Columns, List<object?[]> Rows, bool Truncated, int Affected);
-public sealed record QueryResult(List<ResultSet> Sets, double Ms, string? Error);
+public sealed record QueryResult(List<ResultSet> Sets, double Ms, string? Error, List<string>? Warnings = null);
 public sealed record TableInfo(string Name, string Kind, List<ColumnInfo> Columns);
 public sealed record ColumnInfo(string Name, string Type, bool Pk, bool Nullable);
 
