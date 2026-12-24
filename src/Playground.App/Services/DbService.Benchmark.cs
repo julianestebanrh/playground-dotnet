@@ -93,7 +93,9 @@ public sealed partial class DbService
                 // PostgreSQL only escapes with a backslash in E'...'.
                 var escapes = mysql ? c != '`' : provider == "postgres" && c == '\'' && i > 0 && sql[i - 1] is 'E' or 'e'
                     && (i < 2 || !(char.IsLetterOrDigit(sql[i - 2]) || sql[i - 2] == '_'));
-                while (end < sql.Length && sql[end] != close) end += escapes && sql[end] == '\\' ? 2 : 1;
+                // In an E'...' a doubled quote does not end it: what follows is still read with escapes.
+                while (end < sql.Length && (sql[end] != close || (escapes && !mysql && end + 1 < sql.Length && sql[end + 1] == close)))
+                    end += escapes && (sql[end] == '\\' || sql[end] == close) ? 2 : 1;
                 end++;
             }
             else if (c == '$' && provider == "postgres" && DollarQuote().Match(sql, i) is { Success: true } quote)

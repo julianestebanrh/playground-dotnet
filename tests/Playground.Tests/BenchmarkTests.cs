@@ -64,9 +64,8 @@ public sealed class BenchmarkTests : IDisposable
     [Fact]
     public void A_PostgreSql_escape_string_is_kept_whole()
     {
-        const string sql = @"select E'don\'t -- stop' as x";
-
-        Assert.Equal(sql, DbService.WithoutComments("postgres", sql));
+        foreach (var sql in new[] { @"select E'don\'t -- stop' as x", @"select E'it''s \' -- stop' as x" })
+            Assert.Equal(sql, DbService.WithoutComments("postgres", sql));
     }
 
     [Fact]
