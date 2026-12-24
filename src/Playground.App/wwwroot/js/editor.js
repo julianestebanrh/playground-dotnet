@@ -1,7 +1,7 @@
 // Monaco bootstrap (local AMD build, works offline), themes, C# snippets and the file editor component.
 import { html, useRef, useEffect, extOf } from './ui.js';
 import { api, enc } from './api.js';
-import { S, set, notify, markDirty, saveFile, registerBufferReader, run, openFile } from './store.js';
+import { S, set, notify, markDirty, saveFile, registerBufferReader, registerBufferReloader, run, openFile } from './store.js';
 
 let monacoPromise = null;
 
@@ -345,6 +345,12 @@ async function ensureModel(path) {
 }
 
 registerBufferReader((path) => models.get(path)?.model.getValue() ?? null);
+registerBufferReloader(async (path) => {
+  const model = models.get(path)?.model;
+  if (!model) return; // not open: it is read from disk when it is
+  const { content } = await api.get(`/api/projects/${enc(S.project)}/file?path=${enc(path)}`);
+  if (model.getValue() !== content) model.pushEditOperations([], [{ range: model.getFullModelRange(), text: content }], () => null);
+});
 
 let current = null;
 async function showFile(path) {
@@ -406,6 +412,9 @@ export function EditorView({ visible }) {
   }, [path, S.project, S.editorReady]);
 
   useEffect(() => { if (visible && editor) editor.layout(); }, [visible]);
+
+  const readOnly = S.singleFile && !!S.pkgBusy; // the server is rewriting Program.cs
+  useEffect(() => { editor?.updateOptions({ readOnly }); }, [readOnly, S.editorReady]);
 
   return html`<div class="editor-host" ref=${host} style=${{ display: visible ? 'block' : 'none' }}></div>`;
 }

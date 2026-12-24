@@ -39,7 +39,7 @@ function TreeNode({ node, depth, prefix, closed, toggle }) {
       return html`<div key=${f.path} class=${cx('item', on && 'on')} style=${{ paddingLeft: 8 + depth * 14 + 4 }} onClick=${() => openFile(f.path)}>
         ${fileIcon(f.path)}<span class="ellipsis">${name}</span>
         ${S.dirty[f.path] && html`<span class="pill warn" style="height:16px;padding:0 6px;font-size:9px">●</span>`}
-        <span class="acts">${name !== 'app.csproj' && html`<${IconBtn} icn="edit" title="Rename" onClick=${() => renameFile(f.path)} /><${IconBtn} icn="trash" title="Delete" onClick=${() => deleteFile(f.path)} />`}</span>
+        <span class="acts">${name !== 'app.csproj' && !(S.singleFile && f.path === 'Program.cs') && html`<${IconBtn} icn="edit" title="Rename" onClick=${() => renameFile(f.path)} /><${IconBtn} icn="trash" title="Delete" onClick=${() => deleteFile(f.path)} />`}</span>
       </div>`;
     })}
   <//>`;

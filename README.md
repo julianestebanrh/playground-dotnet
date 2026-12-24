@@ -37,7 +37,7 @@ The mac bundle is ad-hoc signed, not notarized: on first launch use right-click 
 
 ## Using it
 
-1. **New project** (`+` in the Projects list) → pick a template: Hello, LINQ Lab, Micro-benchmarks, Async & Parallel, EF Core + SQLite, Dapper + SQLite, PostgreSQL, SQL Server, Blank.
+1. **New project** (`+` in the Projects list) → pick a template: Hello, LINQ Lab, Micro-benchmarks, Async & Parallel, EF Core + SQLite, Dapper + SQLite, PostgreSQL, SQL Server, Single file, Blank. **Single file** (.NET 10 or later) is one `Program.cs` that `dotnet run Program.cs` can also run from the project folder: its packages are `#:package` lines in that file.
 2. **Run** with `⌘/Ctrl + Enter`. Pick *Release* (default, what you want for measuring) or *Debug*.
 3. Read the result in the bottom panel: **Output**, **Metrics**, **Queries**, **Tables**, **Problems**.
 4. `⌘/Ctrl + K` opens the command palette. `⌘/Ctrl + S` saves, `⌘/Ctrl + B` toggles the sidebar, `⌘/Ctrl + J` the bottom panel.
