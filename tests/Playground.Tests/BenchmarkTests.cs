@@ -52,6 +52,23 @@ public sealed class BenchmarkTests : IDisposable
         Assert.Equal(left, DbService.WithoutComments("mysql", sql));
     }
 
+    // Only a hint that stays within its own query is kept: the rest is an ordinary comment.
+    [Theory]
+    [InlineData("select 1;\n/*+------*/\nselect 2", 2)]
+    [InlineData("select 1;\n/*+ trailing */", 1)]
+    [InlineData("select 1 /*+ ; select 2 -- */", 1)]
+    [InlineData("select /*+ a; b */ 1", 1)]
+    public async Task A_hint_like_comment_never_becomes_a_query(string sql, int count) =>
+        Assert.Equal(count, (await Bench(sql)).Queries.Count);
+
+    [Fact]
+    public void A_PostgreSql_escape_string_is_kept_whole()
+    {
+        const string sql = @"select E'don\'t -- stop' as x";
+
+        Assert.Equal(sql, DbService.WithoutComments("postgres", sql));
+    }
+
     [Fact]
     public async Task A_benchmark_out_of_time_says_so_and_stops_reading()
     {

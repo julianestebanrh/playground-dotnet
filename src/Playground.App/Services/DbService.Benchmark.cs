@@ -90,7 +90,10 @@ public sealed partial class DbService
             if (c is '\'' or '"' or '`' || (c == '[' && provider == "sqlite"))
             {
                 var close = c == '[' ? ']' : c;
-                while (end < sql.Length && sql[end] != close) end += mysql && c != '`' && sql[end] == '\\' ? 2 : 1;
+                // PostgreSQL only escapes with a backslash in E'...'.
+                var escapes = mysql ? c != '`' : provider == "postgres" && c == '\'' && i > 0 && sql[i - 1] is 'E' or 'e'
+                    && (i < 2 || !(char.IsLetterOrDigit(sql[i - 2]) || sql[i - 2] == '_'));
+                while (end < sql.Length && sql[end] != close) end += escapes && sql[end] == '\\' ? 2 : 1;
                 end++;
             }
             else if (c == '$' && provider == "postgres" && DollarQuote().Match(sql, i) is { Success: true } quote)
@@ -115,7 +118,7 @@ public sealed partial class DbService
                     else if (two is "/*" && provider == "postgres") { depth++; end += 2; }
                     else end++;
                 }
-                comment = !(i + 2 < sql.Length && sql[i + 2] == '+' && !string.IsNullOrWhiteSpace(text.ToString()));
+                comment = !IsHint(text, sql.AsSpan(i, Math.Min(end, sql.Length) - i));
             }
             end = Math.Min(end, sql.Length);
             if (comment) text.Append(' ');
@@ -123,6 +126,17 @@ public sealed partial class DbService
             i = end;
         }
         return text.ToString();
+    }
+
+    /// <summary>
+    /// A hint follows something of its own statement, and holds no ';' that would split it into what runs.
+    /// </summary>
+    static bool IsHint(StringBuilder before, ReadOnlySpan<char> comment)
+    {
+        if (!comment.StartsWith("/*+") || comment.Contains(';')) return false;
+        for (var i = before.Length - 1; i >= 0 && before[i] != ';'; i--)
+            if (!char.IsWhiteSpace(before[i])) return true;
+        return false;
     }
 
     async Task<List<BenchmarkQuery>> Measure(string provider, string cs, List<string> queries, CancellationToken ct)
