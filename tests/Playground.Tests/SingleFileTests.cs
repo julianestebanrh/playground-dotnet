@@ -116,6 +116,26 @@ public sealed class SingleFileTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_editor_sees_the_kit_and_the_packages_and_accepts_the_directives()
+    {
+        if (!HasSdk) return;
+        projects.SetPackage(name, "Humanizer.Core", "2.14.1");
+        var code = new CodeService(projects, sdks);
+        try
+        {
+            await code.Open(name);
+            Assert.Null(code.LoadError(name));
+            var text = Source + "\nPg.SqliteConnectionString.Dump();\nHumanizer.InflectorExtensions.Pascalize(\"a\").Dump();\n";
+
+            var diagnostics = await code.DiagnosticsAsync(name, "Program.cs", text, CancellationToken.None);
+
+            Assert.NotNull(diagnostics);
+            Assert.DoesNotContain(diagnostics, d => d.Sev == "error");
+        }
+        finally { await code.RemoveAsync(name, () => { }); }
+    }
+
+    [Fact]
     public async Task A_compile_error_is_reported_on_Program_cs()
     {
         if (!HasSdk) return;
