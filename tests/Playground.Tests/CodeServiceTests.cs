@@ -30,13 +30,9 @@ public class CodeServiceTests : IAsyncLifetime
         await LoadReferences();
     }
 
-    /// <summary>
-    /// Waits for the references without the editor's time limit, so a test that asks once gets an answer on a slow machine.
-    /// Twice: the first load restores the project, which changes the key it is cached under, so the next request loads again.
-    /// </summary>
+    /// <summary>Waits for the references without the editor's time limit, so a test that asks once gets an answer on a slow machine.</summary>
     async Task LoadReferences()
     {
-        await code.Open(name);
         await code.Open(name);
         Assert.Null(code.LoadError(name));
     }
