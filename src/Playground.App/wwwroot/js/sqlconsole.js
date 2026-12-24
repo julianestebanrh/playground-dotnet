@@ -1,7 +1,7 @@
 // SQL console tab: Monaco (sql) on top, result grids below. Works for project SQLite files, Docker containers and saved connections.
-import { html, icon, cx, useRef, useEffect, useState, fmtMs, fmtInt } from './ui.js';
+import { html, icon, cx, useRef, useEffect, fmtMs, fmtInt } from './ui.js';
 import { api } from './api.js';
-import { S, toast, takeSql, keepResult, confirmDialog } from './store.js';
+import { S, toast, takeSql, startRun, endRun, confirmDialog } from './store.js';
 import { loadMonaco } from './editor.js';
 import { prefs } from './prefs.js';
 import { DataGrid } from './panels.js';
@@ -36,8 +36,9 @@ function Benchmark({ result }) {
 export function SqlConsole({ tab }) {
   const host = useRef(null);
   const ed = useRef(null);
-  const [res, setRes] = useState(tab.res);
-  const [busy, setBusy] = useState(''); // the request in flight
+  // Kept on the tab, so that a console rebuilt while a request is in flight still gets its answer.
+  const res = tab.res;
+  const busy = tab.busy || '';
   const key = `pg.sql.${tab.conn}`;
 
   const exec = async (path = '/api/db/query') => {
@@ -52,13 +53,11 @@ export function SqlConsole({ tab }) {
       const body = `${risky.map(noWhere).join(' ')} This cannot be undone.`;
       if (!(await confirmDialog({ title: 'Run without WHERE?', body, confirm: 'Run anyway', danger: true }))) return;
     }
-    setBusy(path);
+    const run = startRun(tab.id, path);
     let next;
     try { next = { ...await api.post(path, { id: tab.conn, sql: text, maxRows: 500 }), plan: path === '/api/db/explain' }; } catch (err) { next = { error: err.message, sets: [], ms: 0 }; }
     if (next.plan && !next.error && risky.length) next.warnings = [...risky.map(noWhere), ...(next.warnings || [])];
-    keepResult(tab.id, next);
-    setRes(next);
-    setBusy('');
+    endRun(tab.id, run, next);
   };
 
   useEffect(() => {

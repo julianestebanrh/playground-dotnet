@@ -73,7 +73,7 @@ test('a table click hands its query to the console once, so what is typed afterw
     if (path === '/api/prefs') saved.push(init.body);
     return new Response('[]');
   };
-  const { S, openSql, takeSql, keepResult } = await import(new URL('js/store.js', root));
+  const { S, openSql, takeSql, startRun, endRun } = await import(new URL('js/store.js', root));
   S.project = 'p';
 
   openSql('sqlite:p', 'data.db', 'select 1');
@@ -84,7 +84,7 @@ test('a table click hands its query to the console once, so what is typed afterw
   openSql('sqlite:p', 'data.db', 'select 2'); // another click asks again
   assert.equal(takeSql(id), 'select 2');
 
-  keepResult(id, { sets: [], ms: 1 });
+  endRun(id, startRun(id, '/api/db/query'), { sets: [], ms: 1 });
   assert.deepEqual(S.tabs.find((t) => t.id === id).res, { sets: [], ms: 1 });
   openSql('sqlite:p', 'data.db'); // anything that saves the tabs
   await new Promise((r) => setTimeout(r, 50));
@@ -92,3 +92,19 @@ test('a table click hands its query to the console once, so what is typed afterw
   assert.doesNotMatch(saved.join(), /"res"|"sql":/); // neither queries nor their rows are written to disk
 });
 
+
+test('an older SQL run never replaces the answer of a newer one', async () => {
+  const { S, openSql, startRun, endRun } = await import(new URL('js/store.js', root));
+  S.project = 'demo';
+  S.tabs = [];
+  openSql('sqlite:demo', 'data.db');
+  const tab = () => S.tabs.find((t) => t.id === 'sql:sqlite:demo');
+
+  const older = startRun('sql:sqlite:demo', '/api/db/query');
+  const newer = startRun('sql:sqlite:demo', '/api/db/explain');
+  endRun('sql:sqlite:demo', newer, { ms: 2 });
+  endRun('sql:sqlite:demo', older, { ms: 1 });
+
+  assert.deepEqual(tab().res, { ms: 2 });
+  assert.equal(tab().busy, '');
+});

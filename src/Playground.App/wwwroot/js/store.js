@@ -130,7 +130,7 @@ export async function openProject(name) {
 
 // A SQL tab's `sql` runs as soon as the tab shows, so it is not saved: reopening the app must not run queries.
 // Its text is restored from the draft the console keeps.
-function persistTabs() { if (S.project) prefs.set(`pg.tabs.${S.project}`, { tabs: S.tabs.map(({ sql, nonce, res, ...tab }) => tab), active: S.active }); }
+function persistTabs() { if (S.project) prefs.set(`pg.tabs.${S.project}`, { tabs: S.tabs.map(({ sql, nonce, res, busy, run, ...tab }) => tab), active: S.active }); }
 
 export async function reloadProject() {
   if (!S.project) return;
@@ -243,9 +243,23 @@ export function takeSql(id) {
   delete tab?.sql;
   return sql;
 }
-export function keepResult(id, res) {
+let runs = 0;
+/** Marks the tab as waiting for an answer and returns the run's number, for endRun. */
+export function startRun(id, path) {
   const tab = S.tabs.find((t) => t.id === id);
-  if (tab) tab.res = res;
+  if (!tab) return 0;
+  tab.run = ++runs;
+  tab.busy = path;
+  notify();
+  return tab.run;
+}
+/** Keeps the answer, unless something was asked after it, and shows it even if the console was rebuilt meanwhile. */
+export function endRun(id, run, res) {
+  const tab = S.tabs.find((t) => t.id === id);
+  if (!tab || tab.run !== run) return;
+  tab.res = res;
+  tab.busy = '';
+  notify();
 }
 export function activateTab(id) { S.active = id; persistTabs(); notify(); }
 export async function closeTab(id) {
