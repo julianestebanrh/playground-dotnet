@@ -62,6 +62,19 @@ public sealed class ConsoleRunTests : IDisposable
         Assert.Equal(affected, only.Affected);
     }
 
+    // The program recreates data.db on every run: Windows refuses to delete a file the app still holds open.
+    [Fact]
+    public async Task The_console_lets_go_of_the_database_file()
+    {
+        Assert.Equal(3, await Rows());
+
+        File.Delete(file);
+        var recreated = await Run("create table t(id integer primary key); insert into t values (7)");
+
+        Assert.Null(recreated.Error);
+        Assert.Equal(1, await Rows());
+    }
+
     [ServerFact("PG_TEST_POSTGRES")]
     public Task PostgreSql_says_how_many_rows_a_script_changed() =>
         AgainstServer("postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES")!);

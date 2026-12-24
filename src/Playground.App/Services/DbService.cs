@@ -134,7 +134,8 @@ public sealed partial class DbService(ProjectService projects)
 
     static DbConnection Create(string provider, string cs) => provider switch
     {
-        "sqlite" => new SqliteConnection(cs),
+        // No pooling: a pooled connection keeps the file open, and on Windows the program cannot recreate its data.db.
+        "sqlite" => new SqliteConnection(new SqliteConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
         "postgres" => new NpgsqlConnection(cs),
         "mysql" => new MySqlConnection(cs),
         "sqlserver" => new SqlConnection(cs),
