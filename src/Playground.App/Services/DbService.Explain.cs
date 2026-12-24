@@ -50,22 +50,27 @@ public sealed partial class DbService
         if (provider is not ("sqlite" or "postgres" or "mysql")) throw new ApiException(400, NoPlans);
         var sw = Stopwatch.StartNew();
         var plan = await PlanWithin(provider, cs, statement, [], ct);
-        return new QueryResult([plan], sw.Elapsed.TotalMilliseconds, null);
+        return new QueryResult([plan], sw.Elapsed.TotalMilliseconds, null, PlanWarnings(provider, plan));
     }
 
     const string NoPlans = "Plans are available for SQLite, PostgreSQL and MySQL.";
 
     /// <summary>Asks for the plan within <see cref="PlanTimeout"/>, with any failure worded for the person.</summary>
-    async Task<ResultSet> PlanWithin(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct)
+    Task<ResultSet> PlanWithin(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct) =>
+        Within(provider, cs, PlanTimeout, "Explain", (bounded, token) => Plan(provider, bounded, sql, args, token), ct);
+
+    /// <summary>Runs work on a database within a limit, with any failure worded for the person.</summary>
+    static async Task<T> Within<T>(string provider, string cs, TimeSpan limit, string what,
+        Func<string, CancellationToken, Task<T>> work, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(PlanTimeout);
+        timeout.CancelAfter(limit);
         try
         {
             // Not every driver watches the token while it connects, so the wait has its own limit, and so does the
             // connect: given up on, it would otherwise go on until the limit of the saved connection.
-            var bounded = ConnectingWithin(provider, cs, PlanTimeout);
-            return await Task.Run(() => Plan(provider, bounded, sql, args, timeout.Token)).WaitAsync(timeout.Token);
+            var bounded = ConnectingWithin(provider, cs, limit);
+            return await Task.Run(() => work(bounded, timeout.Token)).WaitAsync(timeout.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -73,9 +78,9 @@ public sealed partial class DbService
         }
         catch (Exception ex) when (ex is not (ApiException or OperationCanceledException))
         {
-            // Whatever the driver throws (a value it cannot send, say) is the reason there is no plan. What the
+            // Whatever the driver throws (a value it cannot send, say) is the reason there is no result. What the
             // database did not report may be a bug here, so it is also written down, with where it happened.
-            if (ex is not DbException) Console.Error.WriteLine($"Explain failed: {ex}");
+            if (ex is not DbException) Console.Error.WriteLine($"{what} failed: {ex}");
             throw new ApiException(400, ex.Message.Split('\n')[0]);
         }
     }
