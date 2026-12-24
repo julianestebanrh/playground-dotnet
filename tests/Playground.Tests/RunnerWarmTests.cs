@@ -57,6 +57,39 @@ public sealed class RunnerWarmTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_warm_up_asked_for_while_the_project_changes_does_not_start()
+    {
+        var restored = false;
+
+        await runner.ChangeAsync(name, async () =>
+        {
+            await runner.WarmAsync(name, _ => { restored = true; return Task.CompletedTask; });
+        });
+
+        Assert.False(restored);
+        Assert.False(File.Exists(Hash));
+
+        await runner.WarmAsync(name); // once the change is over it builds as always
+        Assert.True(File.Exists(Hash));
+    }
+
+    [Fact]
+    public async Task Two_deletes_at_once_delete_the_project_once()
+    {
+        var held = new TaskCompletionSource();
+        var first = runner.ChangeAsync(name, async () => { projects.Dir(name); await held.Task; projects.Delete(name); });
+        var second = runner.ChangeAsync(name, () => { projects.Delete(name); return Task.CompletedTask; });
+        var early = second.IsCompleted;
+        held.SetResult();
+
+        var refused = await Record.ExceptionAsync(() => Task.WhenAll(first, second));
+
+        Assert.False(early, "the second delete did not wait for the first");
+        Assert.Equal(404, Assert.IsType<ApiException>(refused).Status);
+        Assert.False(Directory.Exists(Path.Combine(Paths.Projects, name)));
+    }
+
+    [Fact]
     public async Task The_first_run_after_a_warm_build_is_cached_and_keeps_the_warnings()
     {
         await runner.WarmAsync(name);

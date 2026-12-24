@@ -77,6 +77,27 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
         lock (_warming) foreach (var w in _warming.Values) w.Cts.Cancel();
     }
 
+    readonly ConcurrentDictionary<string, SemaphoreSlim> _changes = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> _changing = new(StringComparer.OrdinalIgnoreCase); // guarded by _warming
+
+    /// <summary>Runs a change that moves or removes the project's folder: one at a time, with no warm-up beside it.</summary>
+    public async Task ChangeAsync(string project, Func<Task> change)
+    {
+        var turn = _changes.GetOrAdd(project, _ => new SemaphoreSlim(1, 1));
+        await turn.WaitAsync();
+        try
+        {
+            lock (_warming) _changing.Add(project);
+            await StopWarmAsync(project);
+            await change();
+        }
+        finally
+        {
+            lock (_warming) _changing.Remove(project);
+            turn.Release();
+        }
+    }
+
     /// <summary>Restores and builds in the background so the first Run finds the cache. Only one project warms at a time.</summary>
     /// <param name="restore">
     /// Starts work that restores the same project; it is awaited while holding the gate, so a Run never restores beside it.
@@ -86,6 +107,7 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
     {
         lock (_warming)
         {
+            if (_changing.Contains(project)) return Task.CompletedTask;
             foreach (var (other, w) in _warming)
                 if (!other.Equals(project, StringComparison.OrdinalIgnoreCase)) w.Cts.Cancel();
 
