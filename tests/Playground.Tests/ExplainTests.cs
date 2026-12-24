@@ -58,6 +58,74 @@ public sealed class ExplainTests : IAsyncLifetime
     static string Text(ResultSet plan) => string.Join("\n", plan.Rows.Select(r => r[0]));
 
     [Fact]
+    public async Task Explaining_on_a_project_with_no_database_does_not_create_one()
+    {
+        File.Delete(Database);
+
+        var result = await ConsoleExplain("select 1");
+
+        Assert.NotEmpty(Assert.Single(result.Sets).Rows);
+        Assert.False(File.Exists(Database));
+    }
+
+    [Theory]
+    [InlineData("select * from item; -- note")]
+    [InlineData("select * from item; /* note; more */")]
+    [InlineData("-- first\nselect * from item -- ; delete from item")]
+    public async Task A_statement_with_comments_around_it_is_explained(string sql)
+    {
+        Assert.Contains("item", Text(Assert.Single((await ConsoleExplain(sql)).Sets)));
+    }
+
+    [Theory]
+    [InlineData("select 1; /* x */ delete from item")]
+    [InlineData("select 1; -- x\ndelete from item")]
+    public async Task A_second_statement_behind_a_comment_is_still_refused(string sql)
+    {
+        var error = await Assert.ThrowsAsync<ApiException>(() => ConsoleExplain(sql));
+
+        Assert.StartsWith("Only a single", error.Message);
+        Assert.Equal(2L, Sql("select count(*) from item"));
+    }
+
+    // Nothing listens there: getting as far as connecting means the statement was accepted.
+    [Fact]
+    public async Task A_leading_MySql_hash_comment_is_not_taken_for_the_statement()
+    {
+        var saved = db.Add("hash-" + name, "mysql", "Server=127.0.0.1;Port=1;User ID=u;Password=p;Database=d");
+        try
+        {
+            var error = await Assert.ThrowsAsync<ApiException>(() => ConsoleExplain("# note\nselect 1", saved.Id));
+
+            Assert.DoesNotContain("Only a single", error.Message);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("  -- only a comment")]
+    public async Task Blank_sql_is_refused(string sql)
+    {
+        var error = await Assert.ThrowsAsync<ApiException>(() => ConsoleExplain(sql));
+
+        Assert.StartsWith("Only a single", error.Message);
+    }
+
+    [Fact]
+    public async Task Sql_Server_has_no_plans()
+    {
+        var saved = db.Add("mssql-" + name, "sqlserver", "Server=127.0.0.1,1;User ID=u;Password=p");
+        try
+        {
+            var error = await Assert.ThrowsAsync<ApiException>(() => ConsoleExplain("select 1", saved.Id));
+
+            Assert.Equal("Plans are available for SQLite, PostgreSQL and MySQL.", error.Message);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Fact]
     public async Task A_captured_query_shows_the_plan_the_database_would_use()
     {
         var plan = await Explain(Request("-- tagged by EF\n\nSELECT * FROM item WHERE price > @p;", args: new QueryArg("@p", "Int32", null, "1")));

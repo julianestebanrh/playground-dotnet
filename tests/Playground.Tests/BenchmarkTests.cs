@@ -43,6 +43,29 @@ public sealed class BenchmarkTests : IDisposable
 
     Task<BenchmarkResult> Bench(string sql) => db.BenchmarkAsync(id, sql, CancellationToken.None);
 
+    // A hint changes the plan, so it has to reach the database; at the head it would hide the keyword.
+    [Theory]
+    [InlineData("select /*+ NO_INDEX(t) */ 1 /* gone */", "select /*+ NO_INDEX(t) */ 1  ")]
+    [InlineData("/*+ SeqScan(t) */ select 1", "  select 1")]
+    public void Only_a_hint_inside_a_statement_is_kept(string sql, string left)
+    {
+        Assert.Equal(left, DbService.WithoutComments("mysql", sql));
+    }
+
+    [Fact]
+    public async Task A_benchmark_out_of_time_says_so_and_stops_reading()
+    {
+        db.BenchmarkLimit = TimeSpan.FromSeconds(1);
+
+        var error = await Assert.ThrowsAsync<ApiException>(
+            () => Bench("with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from item, n"));
+
+        Assert.Equal("The database did not answer in time.", error.Message);
+        // A statement still reading would keep the write waiting.
+        var write = await db.QueryAsync(id, "insert into item(price, name) values (4, 'd')", 1, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(write.Error);
+    }
+
     [Fact]
     public async Task Explain_warns_about_a_whole_table_read_until_an_index_serves_the_filter()
     {
