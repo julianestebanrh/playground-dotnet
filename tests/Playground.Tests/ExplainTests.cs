@@ -383,6 +383,11 @@ public sealed class ExplainTests : IAsyncLifetime
     [InlineData("insert into item(price) values (3); delete from item")]
     [InlineData("-- note\nselect 1;\ndelete from item;")]
     [InlineData("analyze delete from item")]
+    [InlineData("/* a */ analyze delete from item")]
+    [InlineData("explain delete from item")]
+    [InlineData("pragma user_version=5")]
+    [InlineData("attach database 'a.db' as a")]
+    [InlineData("delete from item /*!x*/")]
     [InlineData("drop table item")]
     public async Task The_console_explain_refuses_anything_but_one_statement_and_runs_nothing(string sql)
     {
@@ -485,7 +490,9 @@ public sealed class ExplainTests : IAsyncLifetime
             else Assert.NotEmpty((await Explain(unsigned)).Rows);
 
             // The SQL console's Explain, on the same saved connection.
-            foreach (var one in (string[])[$"select id from {t};", $"delete from {t}"])
+            foreach (var one in (string[])[$"select id from {t};", $"delete from {t}",
+                $"with x as (select 1 as n) delete from {t} where id in (select n from x)",
+                $"with x as (select 1 as n) update {t} set price = 9 where id in (select n from x)"])
                 Assert.NotEmpty(Assert.Single((await db.ExplainConsoleAsync(saved.Id, one, CancellationToken.None)).Sets).Rows);
             await Assert.ThrowsAsync<ApiException>(() => db.ExplainConsoleAsync(saved.Id, $"select 1; delete from {t}", CancellationToken.None));
 

@@ -20,6 +20,10 @@ public sealed partial class DbService
     [GeneratedRegex(@"\A(?:select|with|insert|update|delete|replace)\b", RegexOptions.IgnoreCase)]
     private static partial Regex Explainable();
 
+    // What a WITH can lead besides a SELECT. A column or string that merely says so only costs the read-only lock.
+    [GeneratedRegex(@"\b(?:update|delete)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex UpdateOrDelete();
+
     public TimeSpan PlanTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     public async Task<ResultSet> ExplainAsync(string project, ExplainRequest request, CancellationToken ct)
@@ -105,7 +109,8 @@ public sealed partial class DbService
         await conn.OpenAsync(ct);
         // EXPLAIN never runs the statement. The transaction is a second lock, and SQLite is opened read-only instead.
         // MySQL refuses to explain a write in a read-only transaction, so for writes it is only rolled back.
-        var writes = !sql.StartsWith("select", StringComparison.OrdinalIgnoreCase) && !sql.StartsWith("with", StringComparison.OrdinalIgnoreCase);
+        var writes = !sql.StartsWith("select", StringComparison.OrdinalIgnoreCase)
+            && (!sql.StartsWith("with", StringComparison.OrdinalIgnoreCase) || UpdateOrDelete().IsMatch(sql));
         if (provider != "sqlite")
             await Exec(conn, provider == "postgres" ? "BEGIN READ ONLY" : writes ? "START TRANSACTION" : "START TRANSACTION READ ONLY", ct);
         try
