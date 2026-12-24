@@ -25,7 +25,7 @@ function Dialog({ title, onClose, size, children, footer }) {
 // ───────────── generic confirm / prompt ─────────────
 function Confirm({ d }) {
   const ok = () => closeDialog(true);
-  useEffect(() => { const k = (e) => e.key === 'Enter' && ok(); document.addEventListener('keydown', k); return () => document.removeEventListener('keydown', k); }, []);
+  useEffect(() => { const k = (e) => e.key === 'Enter' && !e.repeat && ok(); document.addEventListener('keydown', k); return () => document.removeEventListener('keydown', k); }, []);
   return html`<${Dialog} title=${d.title} size="sm" onClose=${() => closeDialog(false)} footer=${html`
     <button class="btn" onClick=${() => closeDialog(false)}>Cancel</button>
     <button class=${cx('btn', d.danger ? 'stop' : 'primary')} onClick=${ok}>${d.confirm || 'OK'}</button>`}>
