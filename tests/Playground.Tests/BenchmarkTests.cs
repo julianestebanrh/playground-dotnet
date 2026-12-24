@@ -126,6 +126,8 @@ public sealed class BenchmarkTests : IDisposable
     [InlineData("with x as (select 1) replace -- hi\ninto item(id, price) select 1, 999")]
     [InlineData("select * from item into/**/outfile '/tmp/items'")]
     [InlineData("select * from item into -- c\ndumpfile '/tmp/items'")]
+    [InlineData("select \\Ninto outfile '/tmp/items'")] // \N is NULL to MariaDB, so the INTO touches it
+    [InlineData("select \\Ninto dumpfile '/tmp/items'")]
     public async Task A_comment_does_not_hide_a_write_from_the_guard(string sql)
     {
         var refused = await Assert.ThrowsAsync<ApiException>(() => Bench(sql));

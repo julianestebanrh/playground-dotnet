@@ -25,8 +25,8 @@ public sealed partial class DbService
     private static partial Regex WriteKeyword();
 
     // INTO writes a table or, in MySQL even inside a read-only transaction, a file. The word alone is refused,
-    // so that nothing written between it and what follows can hide it.
-    [GeneratedRegex(@"(?<![a-z_])into(?![a-z_])", RegexOptions.IgnoreCase)]
+    // so that nothing written between it and what follows can hide it. It may touch what precedes it, as after \N (NULL).
+    [GeneratedRegex(@"(?:(?<![a-z_])|(?<=\\N))into(?![a-z_])", RegexOptions.IgnoreCase)]
     private static partial Regex Into();
 
     [GeneratedRegex(@"\A(?:select|with)\b", RegexOptions.IgnoreCase)]
