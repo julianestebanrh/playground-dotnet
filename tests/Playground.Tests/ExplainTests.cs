@@ -376,6 +376,61 @@ public sealed class ExplainTests : IAsyncLifetime
         else Assert.DoesNotContain("SqliteException", log.ToString());
     }
 
+    Task<QueryResult> ConsoleExplain(string sql, string? id = null) => db.ExplainConsoleAsync(id ?? $"sqlite:{name}", sql, CancellationToken.None);
+
+    [Theory]
+    [InlineData("select 1; delete from item")]
+    [InlineData("insert into item(price) values (3); delete from item")]
+    [InlineData("-- note\nselect 1;\ndelete from item;")]
+    [InlineData("analyze delete from item")]
+    [InlineData("/* a */ analyze delete from item")]
+    [InlineData("explain delete from item")]
+    [InlineData("pragma user_version=5")]
+    [InlineData("attach database 'a.db' as a")]
+    [InlineData("delete from item /*!x*/")]
+    [InlineData("drop table item")]
+    public async Task The_console_explain_refuses_anything_but_one_statement_and_runs_nothing(string sql)
+    {
+        var refused = await Assert.ThrowsAsync<ApiException>(() => ConsoleExplain(sql));
+
+        Assert.Equal(400, refused.Status);
+        Assert.Equal(2L, Sql("select count(*) from item"));
+    }
+
+    [Fact]
+    public async Task The_console_explain_shows_the_plan_for_a_project_and_for_a_saved_database()
+    {
+        var saved = db.Add(name, "sqlite", $"Data Source={Database}");
+        try
+        {
+            foreach (var id in (string?[])[null, saved.Id])
+            {
+                var plan = Assert.Single((await ConsoleExplain("-- by price\nselect * from item where price > 1;", id)).Sets);
+                Assert.Equal("QUERY PLAN", Assert.Single(plan.Columns).Name);
+                Assert.Contains("ix_price", Text(plan));
+            }
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Fact]
+    public async Task The_console_explain_says_when_there_are_no_steps()
+    {
+        var plan = Assert.Single((await ConsoleExplain("insert into item(price) values (3);")).Sets);
+
+        Assert.Equal("SQLite reports no steps for this statement.", Text(plan));
+        Assert.Equal(2L, Sql("select count(*) from item"));
+    }
+
+    [Fact]
+    public async Task The_console_explain_works_before_the_project_has_a_database_file()
+    {
+        SqliteConnection.ClearAllPools();
+        File.Delete(Database);
+
+        Assert.Single((await ConsoleExplain("-- Ctrl/⌘ + Enter runs the selection\nselect 1 as hello;")).Sets);
+    }
+
     [ServerFact("PG_TEST_POSTGRES")]
     public Task PostgreSql_plans_are_asked_for_without_running_anything() => AgainstServer(
         "postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES")!, "Npgsql", "10.0.0", "Npgsql.NpgsqlConnection",
@@ -433,6 +488,13 @@ public sealed class ExplainTests : IAsyncLifetime
             var unsigned = captured with { Args = [new QueryArg("@id", "UInt64", null, "1")] };
             if (provider == "postgres") Assert.Equal(400, (await Assert.ThrowsAsync<ApiException>(() => Explain(unsigned))).Status);
             else Assert.NotEmpty((await Explain(unsigned)).Rows);
+
+            // The SQL console's Explain, on the same saved connection.
+            foreach (var one in (string[])[$"select id from {t};", $"delete from {t}",
+                $"with x as (select 1 as n) delete from {t} where id in (select n from x)",
+                $"with x as (select 1 as n) update {t} set price = 9 where id in (select n from x)"])
+                Assert.NotEmpty(Assert.Single((await db.ExplainConsoleAsync(saved.Id, one, CancellationToken.None)).Sets).Rows);
+            await Assert.ThrowsAsync<ApiException>(() => db.ExplainConsoleAsync(saved.Id, $"select 1; delete from {t}", CancellationToken.None));
 
             Assert.Equal(2L, Convert.ToInt64(await Server($"select count(*) from {t}")));
             Assert.Equal(3L, Convert.ToInt64(await Server($"select sum(price) from {t}")));
