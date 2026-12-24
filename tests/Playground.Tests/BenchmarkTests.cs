@@ -6,6 +6,7 @@ using Xunit;
 namespace Playground.Tests;
 
 /// <summary>Plan warnings and the benchmark of the SQL console. A benchmark repeats a query, so it must only read.</summary>
+[Collection("dotnet root")] // with ExplainTests: each rewrites the saved connections, which are one file
 public sealed class BenchmarkTests : IDisposable
 {
     readonly DbService db = new(new ProjectService(new SdkService(), new NuGetService())) { BenchmarkTime = TimeSpan.FromMilliseconds(100) };
@@ -120,6 +121,81 @@ public sealed class BenchmarkTests : IDisposable
         Assert.Equal(3L, Count());
     }
 
+    [Theory]
+    [InlineData("with x as (select 1) replace/**/into item(id, price) select 1, 999")]
+    [InlineData("with x as (select 1) replace -- hi\ninto item(id, price) select 1, 999")]
+    [InlineData("select * from item into/**/outfile '/tmp/items'")]
+    [InlineData("select * from item into -- c\ndumpfile '/tmp/items'")]
+    public async Task A_comment_does_not_hide_a_write_from_the_guard(string sql)
+    {
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench(sql));
+
+        Assert.Contains("only runs SELECT", refused.Message);
+        Assert.Equal(3L, Count());
+    }
+
+    [Fact]
+    public async Task A_connection_that_names_its_file_by_URI_is_still_only_read()
+    {
+        Run("create index ix_price on item(price)");
+        var saved = db.Add("uri", "sqlite", $"Data Source=file:{file}");
+        SqliteConnection.ClearAllPools();
+        var before = File.ReadAllBytes(file);
+        try
+        {
+            // Passes the text check and writes, unless the file is opened read-only.
+            await Record.ExceptionAsync(() => db.BenchmarkAsync(saved.Id, "select * from pragma_optimize(0x10002)", CancellationToken.None));
+            SqliteConnection.ClearAllPools();
+
+            Assert.Equal(before, File.ReadAllBytes(file));
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Fact]
+    public async Task A_benchmark_never_creates_the_database_file()
+    {
+        SqliteConnection.ClearAllPools();
+        File.Delete(file);
+
+        await Assert.ThrowsAsync<ApiException>(() => Bench("select 1"));
+
+        Assert.False(File.Exists(file));
+    }
+
+    [Theory]
+    [InlineData("select id from item; -- old: x; select price from item", 1)]
+    [InlineData("-- products; by price\nselect * from item", 1)]
+    [InlineData("/* a; b */ select 1; select 2 -- the last", 2)]
+    [InlineData("select 1 --1; delete from item", 1)]
+    [InlineData("select '--', '/*' from item; select 2", 2)]
+    public async Task A_semicolon_in_a_comment_does_not_split_a_query(string sql, int queries)
+    {
+        Assert.Equal(queries, (await Bench(sql)).Queries.Count);
+        Assert.Equal(3L, Count());
+    }
+
+    [Theory]
+    [InlineData("select * from item where name = 'a;b'")]
+    [InlineData("select * from item where name = 'into'")]
+    public async Task A_query_with_a_semicolon_inside_it_is_refused_and_says_so(string sql)
+    {
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench(sql));
+
+        Assert.Contains("';'", refused.Message);
+        Assert.Equal(3L, Count());
+    }
+
+    [Fact]
+    public async Task A_warning_names_only_the_table()
+    {
+        var warnings = await Warnings("select * from item left join tag on tag.item_id > item.price");
+
+        Assert.Contains(warnings, w => w.StartsWith("Full scan of tag:"));
+        Assert.DoesNotContain(warnings, w => w.Contains("LEFT-JOIN"));
+        Assert.Empty(await Warnings("select * from (values (1), (2), (3))"));
+    }
+
     [Fact]
     public async Task At_most_five_queries_are_compared()
     {
@@ -170,6 +246,14 @@ public sealed class BenchmarkTests : IDisposable
             Assert.Contains(result.Queries[1].Warnings, w => w.Contains("sorted"));
             var explained = await db.ExplainConsoleAsync(saved.Id, $"select * from {t} where price = 2", CancellationToken.None);
             Assert.Contains(explained.Warnings!, w => w.StartsWith($"Full scan of {t}:"));
+
+            // Comments as this server reads them: what is inside one neither splits nor hides.
+            var commented = provider == "mysql"
+                ? $"select id from {t} # one; select 2\n where id = 1 -- and; this"
+                : $"select id from {t} /* one /* nested; */ still; */ where id = 1 --and; this";
+            Assert.Equal(1, Assert.Single((await db.BenchmarkAsync(saved.Id, commented, CancellationToken.None)).Queries).Rows);
+            var hidden = provider == "mysql" ? "into # c\n outfile" : "into/**/";
+            await Assert.ThrowsAsync<ApiException>(() => db.BenchmarkAsync(saved.Id, $"select * from {t} {hidden} '/tmp/{t}'", CancellationToken.None));
 
             // A function that writes, called from a SELECT: the server refuses it, and nothing is written.
             var refused = await Assert.ThrowsAsync<ApiException>(() => db.BenchmarkAsync(saved.Id, $"select {t}_side()", CancellationToken.None));

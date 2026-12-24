@@ -1,6 +1,8 @@
 using System.Data.Common;
 using System.Diagnostics;
+using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.Data.Sqlite;
 using Playground.App.Core;
 
 namespace Playground.App.Services;
@@ -18,41 +20,50 @@ public sealed partial class DbService
     /// <summary>How long the timed runs last, all the queries together. Each is timed at least once.</summary>
     public TimeSpan BenchmarkTime { get; set; } = TimeSpan.FromSeconds(3);
 
-    // What a WITH can lead besides a SELECT. replace() is also a function, so only REPLACE INTO counts.
-    [GeneratedRegex(@"\b(?:insert|update|delete)\b|\breplace\s+into\b", RegexOptions.IgnoreCase)]
+    // What a WITH can lead besides a SELECT. replace() is also a function: REPLACE INTO is caught by INTO.
+    [GeneratedRegex(@"\b(?:insert|update|delete)\b", RegexOptions.IgnoreCase)]
     private static partial Regex WriteKeyword();
 
-    // MySQL writes a file for these even in a read-only transaction.
-    [GeneratedRegex(@"\binto\s+(?:outfile|dumpfile)\b", RegexOptions.IgnoreCase)]
-    private static partial Regex IntoFile();
+    // INTO writes a table or, in MySQL even inside a read-only transaction, a file. The word alone is refused,
+    // so that nothing written between it and what follows can hide it.
+    [GeneratedRegex(@"(?<![a-z_])into(?![a-z_])", RegexOptions.IgnoreCase)]
+    private static partial Regex Into();
 
     [GeneratedRegex(@"\A(?:select|with)\b", RegexOptions.IgnoreCase)]
     private static partial Regex ReadKeyword();
 
+    [GeneratedRegex(@"\G\$(?:[a-z_]\w*)?\$", RegexOptions.IgnoreCase)]
+    private static partial Regex DollarQuote();
+
     public async Task<BenchmarkResult> BenchmarkAsync(string id, string? sql, CancellationToken ct)
     {
-        var queries = Selects(sql);
         var (provider, cs) = Resolve(id);
         if (provider is not ("sqlite" or "postgres" or "mysql")) throw new ApiException(400, "Benchmarks are available for SQLite, PostgreSQL and MySQL.");
+        var queries = Selects(provider, sql);
+        // Read-only whatever the connection string says, which also means a missing file is not created.
+        if (provider == "sqlite") cs = new SqliteConnectionStringBuilder(cs) { Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ConnectionString;
         var sw = Stopwatch.StartNew();
         var measured = await Within(provider, cs, BenchmarkLimit, "Benchmark", (bounded, token) => Measure(provider, bounded, queries, token), ct);
         return new BenchmarkResult(measured, sw.Elapsed.TotalMilliseconds);
     }
 
     /// <summary>
-    /// The queries in the text, split at every ';'. One inside a string leaves pieces that are refused or that the
-    /// database rejects. Read-only mode is what stops a write; this check says so before anything runs.
+    /// The queries in the text, without their comments and split at every ';'. What is checked here is exactly what
+    /// runs: with no ';' left in a piece, no database can find a second statement in it.
     /// </summary>
-    static List<string> Selects(string? sql)
+    static List<string> Selects(string provider, string? sql)
     {
-        const string OnlyReads = "Benchmark only runs SELECT queries: repeating anything else could change your data.";
+        const string OnlyReads = "Benchmark only runs SELECT queries: repeating anything else could change your data. "
+            + "Each ';' starts a new query, and the word INTO is refused, even inside a string.";
+        sql ??= "";
+        // SQL that MySQL and MariaDB run although it looks like a comment.
+        if (sql.Contains("/*!", StringComparison.Ordinal) || sql.Contains("/*M!", StringComparison.Ordinal)) throw new ApiException(400, OnlyReads);
         var queries = new List<string>();
-        foreach (var piece in (sql ?? "").Split(';'))
+        foreach (var piece in WithoutComments(provider, sql).Split(';'))
         {
-            if (piece.Contains("/*!", StringComparison.Ordinal)) throw new ApiException(400, OnlyReads);
-            var statement = piece[FirstKeyword(piece)..].Trim();
+            var statement = piece.Trim();
             if (statement.Length == 0) continue;
-            var reads = ReadKeyword().IsMatch(statement) && !IntoFile().IsMatch(statement)
+            var reads = ReadKeyword().IsMatch(statement) && !Into().IsMatch(statement)
                 && (statement.StartsWith("select", StringComparison.OrdinalIgnoreCase) || !WriteKeyword().IsMatch(statement));
             if (!reads) throw new ApiException(400, OnlyReads);
             queries.Add(statement);
@@ -62,13 +73,62 @@ public sealed partial class DbService
         return queries;
     }
 
+    /// <summary>Each comment as a blank, read the way the database reads it. Strings and quoted names are kept whole.</summary>
+    static string WithoutComments(string provider, string sql)
+    {
+        var mysql = provider == "mysql";
+        var text = new StringBuilder(sql.Length);
+        var i = 0;
+        while (i < sql.Length)
+        {
+            var c = sql[i];
+            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
+            var end = i + 1;
+            var comment = false;
+            if (c is '\'' or '"' or '`' || (c == '[' && provider == "sqlite"))
+            {
+                var close = c == '[' ? ']' : c;
+                while (end < sql.Length && sql[end] != close) end += mysql && c != '`' && sql[end] == '\\' ? 2 : 1;
+                end++;
+            }
+            else if (c == '$' && provider == "postgres" && DollarQuote().Match(sql, i) is { Success: true } quote)
+            {
+                var close = sql.IndexOf(quote.Value, i + quote.Length, StringComparison.Ordinal);
+                end = close < 0 ? sql.Length : close + quote.Length;
+            }
+            else if ((c == '-' && next == '-' && (!mysql || i + 2 >= sql.Length || sql[i + 2] <= ' ')) || (mysql && c == '#'))
+            {
+                var line = sql.IndexOf('\n', i);
+                (end, comment) = (line < 0 ? sql.Length : line, true);
+            }
+            else if (c == '/' && next == '*')
+            {
+                // PostgreSQL nests block comments; the others end at the first "*/".
+                var depth = 1;
+                end = i + 2;
+                while (end < sql.Length && depth > 0)
+                {
+                    var two = sql.AsSpan(end, Math.Min(2, sql.Length - end));
+                    if (two is "*/") { depth--; end += 2; }
+                    else if (two is "/*" && provider == "postgres") { depth++; end += 2; }
+                    else end++;
+                }
+                comment = true;
+            }
+            end = Math.Min(end, sql.Length);
+            if (comment) text.Append(' ');
+            else text.Append(sql, i, end - i);
+            i = end;
+        }
+        return text.ToString();
+    }
+
     async Task<List<BenchmarkQuery>> Measure(string provider, string cs, List<string> queries, CancellationToken ct)
     {
         // Plans first: a query the database rejects is refused before anything is timed.
         var plans = new List<ResultSet>();
         foreach (var query in queries) plans.Add(await Plan(provider, cs, query, [], ct));
 
-        if (provider == "sqlite") cs = ReadOnlyIfThere(cs);
         await using var conn = Create(provider, cs);
         await conn.OpenAsync(ct);
         if (provider != "sqlite")

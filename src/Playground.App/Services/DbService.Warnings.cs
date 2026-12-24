@@ -6,7 +6,7 @@ namespace Playground.App.Services;
 public sealed partial class DbService
 {
     // SQLite: "SCAN item" reads the table. "SCAN item USING INDEX ..." and virtual tables do not count.
-    [GeneratedRegex(@"\ASCAN (?!CONSTANT ROW\z|SUBQUERY |\()(?!.* (?:USING|VIRTUAL TABLE) )(.+)\z")]
+    [GeneratedRegex(@"\ASCAN (?!CONSTANT ROW|SUBQUERY |\(|\d+-ROW VALUES )(?!.* (?:USING|VIRTUAL TABLE) )(.+?)(?: LEFT-JOIN)?\z")]
     private static partial Regex SqliteScan();
 
     [GeneratedRegex(@"\ASEARCH (.+?) USING AUTOMATIC ")]

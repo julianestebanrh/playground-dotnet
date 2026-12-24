@@ -5,6 +5,7 @@ using Xunit;
 namespace Playground.Tests;
 
 /// <summary>What Run in the SQL console says about the rows a script changed.</summary>
+[Collection("dotnet root")] // with ExplainTests: each rewrites the saved connections, which are one file
 public sealed class ConsoleRunTests : IDisposable
 {
     readonly DbService db = new(new ProjectService(new SdkService(), new NuGetService()));
