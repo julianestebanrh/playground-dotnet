@@ -230,7 +230,7 @@ export function DatabasesView() {
       ${S.project && html`<div class="section-label">SQLite · this project</div>
         <div class="card" style="padding:10px">
           <div class="row"><button class="btn ghost icon sm" onClick=${() => setSqliteOpen(!sqliteOpen)}>${icon(sqliteOpen ? 'chevdown' : 'chevright', 14)}</button>
-            <div class="grow"><b>data.db</b><div class="muted mono" style="font-size:10.5px">Pg.SqliteConnectionString</div></div>
+            <div class="grow"><b>data.db</b><div class="muted mono ellipsis" style="font-size:10.5px" title="Pg.SqliteConnectionString">Pg.SqliteConnectionString</div></div>
             <button class="btn sm" onClick=${() => openSql(sqliteId, 'data.db')}>${icon('terminal', 13)} SQL</button></div>
           ${sqliteOpen && html`<div style="margin-top:6px"><${SchemaTree} connId=${sqliteId} /></div>`}
         </div>`}
