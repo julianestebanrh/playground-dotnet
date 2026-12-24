@@ -213,6 +213,15 @@ public sealed partial class DbService(ProjectService projects)
                 sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
                 if (truncated) while (await reader.ReadAsync(timeout.Token)) { }
             } while (sets.Count < 8 && await reader.NextResultAsync(timeout.Token));
+            // Statements after the last result shown still run here, inside the time limit.
+            while (await reader.NextResultAsync(timeout.Token)) { }
+            // A statement that returns no rows has no result of its own when another one does (a delete after a
+            // select), so the rows the whole script changed are told first, above any rows. -1 means it only read.
+            if (reader.RecordsAffected >= 0)
+            {
+                sets.RemoveAll(s => s.Columns.Count == 0);
+                sets.Insert(0, new ResultSet([], [], false, reader.RecordsAffected));
+            }
             return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, null);
         }
         catch (Exception ex)

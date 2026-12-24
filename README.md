@@ -61,7 +61,7 @@ var cs = Pg.Connection("name");                                 // connection st
 
 - **SQLite**: `Pg.SqliteConnectionString` points at `data.db` inside the project.
 - **Docker**: *Databases & Docker → + PostgreSQL / MySQL / SQL Server*. Containers are named `pg-<name>`, bound to `127.0.0.1`, with a named volume so data survives restarts. SQL Server requires you to accept Microsoft's EULA in the dialog.
-- **Existing servers**: add a connection string; test it; open the SQL console or the schema browser; read its connection string from code with `Pg.Connection("name")`. In the SQL console, **Explain** shows the plan of one SELECT, INSERT, UPDATE or DELETE without running it (SQLite, PostgreSQL and MySQL): select it if the editor holds more than one. As with captured queries, a `;` inside a string is refused.
+- **Existing servers**: add a connection string; test it; open the SQL console or the schema browser; read its connection string from code with `Pg.Connection("name")`. In the SQL console, **Explain** shows the plan of one SELECT, INSERT, UPDATE or DELETE without running it (SQLite, PostgreSQL and MySQL): select it if the editor holds more than one. As with captured queries, a `;` inside a string is refused. **Run** executes everything in the editor (or the selection), and says how many rows were changed even when the script also returns rows.
 
 ## How it works
 
