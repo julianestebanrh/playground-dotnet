@@ -130,7 +130,7 @@ export async function openProject(name) {
 
 // A SQL tab's `sql` runs as soon as the tab shows, so it is not saved: reopening the app must not run queries.
 // Its text is restored from the draft the console keeps.
-function persistTabs() { if (S.project) prefs.set(`pg.tabs.${S.project}`, { tabs: S.tabs.map(({ sql, nonce, ...tab }) => tab), active: S.active }); }
+function persistTabs() { if (S.project) prefs.set(`pg.tabs.${S.project}`, { tabs: S.tabs.map(({ sql, nonce, res, ...tab }) => tab), active: S.active }); }
 
 export async function reloadProject() {
   if (!S.project) return;
@@ -234,6 +234,18 @@ export function openSql(conn, label, sql) {
   else if (sql) S.tabs = S.tabs.map((t) => (t.id === id ? { ...t, sql, nonce: Date.now() } : t));
   S.active = id;
   persistTabs(); notify();
+}
+// The console is rebuilt every time its tab shows, so what must outlive that is kept on the tab.
+/** The query a click in the Databases panel asked for, once: from then on the tab shows what was typed in it. */
+export function takeSql(id) {
+  const tab = S.tabs.find((t) => t.id === id);
+  const sql = tab?.sql;
+  delete tab?.sql;
+  return sql;
+}
+export function keepResult(id, res) {
+  const tab = S.tabs.find((t) => t.id === id);
+  if (tab) tab.res = res;
 }
 export function activateTab(id) { S.active = id; persistTabs(); notify(); }
 export async function closeTab(id) {

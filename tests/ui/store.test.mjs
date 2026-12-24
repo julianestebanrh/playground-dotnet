@@ -66,3 +66,29 @@ test('a refused preference save is reported again once saving has worked in betw
   await save('four');
   assert.equal(warnings(), 2);
 });
+
+test('a table click hands its query to the console once, so what is typed afterwards stays', async () => {
+  const saved = [];
+  globalThis.fetch = async (path, init) => {
+    if (path === '/api/prefs') saved.push(init.body);
+    return new Response('[]');
+  };
+  const { S, openSql, takeSql, keepResult } = await import(new URL('js/store.js', root));
+  S.project = 'p';
+
+  openSql('sqlite:p', 'data.db', 'select 1');
+  const { id } = S.tabs.at(-1);
+  assert.equal(takeSql(id), 'select 1');
+  assert.equal(takeSql(id), undefined); // the tab shows again: the draft wins
+
+  openSql('sqlite:p', 'data.db', 'select 2'); // another click asks again
+  assert.equal(takeSql(id), 'select 2');
+
+  keepResult(id, { sets: [], ms: 1 });
+  assert.deepEqual(S.tabs.find((t) => t.id === id).res, { sets: [], ms: 1 });
+  openSql('sqlite:p', 'data.db'); // anything that saves the tabs
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(saved.length > 0);
+  assert.doesNotMatch(saved.join(), /"res"|"sql":/); // neither queries nor their rows are written to disk
+});
+
