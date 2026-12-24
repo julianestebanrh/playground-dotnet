@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
@@ -32,9 +33,27 @@ public sealed partial class DbService
         {
             "sqlite" => ("sqlite", ReadOnlySqlite(project, target.File)),
             "postgres" or "mysql" => (target.Provider, SavedConnection(target)),
-            _ => throw new ApiException(400, "Plans are available for SQLite, PostgreSQL and MySQL."),
+            _ => throw new ApiException(400, NoPlans),
         };
+        return await PlanWithin(provider, cs, sql, args, ct);
+    }
 
+    /// <summary>The SQL console's Explain: one statement, on the database the console is open on.</summary>
+    public async Task<QueryResult> ExplainConsoleAsync(string id, string? sql, CancellationToken ct)
+    {
+        var statement = SingleQuery(sql);
+        var (provider, cs) = Resolve(id);
+        if (provider is not ("sqlite" or "postgres" or "mysql")) throw new ApiException(400, NoPlans);
+        var sw = Stopwatch.StartNew();
+        var plan = await PlanWithin(provider, cs, statement, [], ct);
+        return new QueryResult([plan], sw.Elapsed.TotalMilliseconds, null);
+    }
+
+    const string NoPlans = "Plans are available for SQLite, PostgreSQL and MySQL.";
+
+    /// <summary>Asks for the plan within <see cref="PlanTimeout"/>, with any failure worded for the person.</summary>
+    async Task<ResultSet> PlanWithin(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct)
+    {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(PlanTimeout);
         try
@@ -81,6 +100,7 @@ public sealed partial class DbService
 
     async Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct)
     {
+        if (provider == "sqlite") cs = ReadOnlyIfThere(cs);
         await using var conn = Create(provider, cs);
         await conn.OpenAsync(ct);
         // EXPLAIN never runs the statement. The transaction is a second lock, and SQLite is opened read-only instead.
@@ -151,6 +171,17 @@ public sealed partial class DbService
         if (!File.Exists(full)) throw new ApiException(404, "The database file no longer exists.");
         // No pooling: an idle handle would stop Windows from deleting or renaming the project.
         return new SqliteConnectionStringBuilder { DataSource = full, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ConnectionString;
+    }
+
+    /// <summary>
+    /// A database file that exists is opened read-only, and with no pooling (see above). The console may be on one
+    /// that does not exist yet: it is opened as running a query would open it.
+    /// </summary>
+    static string ReadOnlyIfThere(string cs)
+    {
+        var builder = new SqliteConnectionStringBuilder(cs) { Pooling = false };
+        if (File.Exists(builder.DataSource)) builder.Mode = SqliteOpenMode.ReadOnly;
+        return builder.ConnectionString;
     }
 
     static string? SqliteFile(string connectionString)

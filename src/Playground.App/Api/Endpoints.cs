@@ -272,6 +272,7 @@ public static class Endpoints
         api.MapPost("/db/test", async (TestRequest r, CancellationToken ct) =>
             r.Id is not null ? await db.TestAsync(r.Id, ct) : await db.TestRawAsync(r.Provider ?? "", r.ConnectionString ?? "", ct));
         api.MapPost("/projects/{name}/explain", async (string name, ExplainRequest r, CancellationToken ct) => await db.ExplainAsync(name, r, ct));
+        api.MapPost("/db/explain", async (QueryRequest r, CancellationToken ct) => await db.ExplainConsoleAsync(r.Id ?? "", r.Sql, ct));
         api.MapPost("/db/query", async (QueryRequest r, CancellationToken ct) => await db.QueryAsync(r.Id ?? "", r.Sql ?? "", Math.Clamp(r.MaxRows ?? 500, 1, 5000), ct));
         api.MapGet("/db/schema", async (string id, CancellationToken ct) =>
         {

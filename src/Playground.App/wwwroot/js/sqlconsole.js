@@ -16,15 +16,14 @@ export function SqlConsole({ tab }) {
   const [busy, setBusy] = useState(false);
   const key = `pg.sql.${tab.conn}`;
 
-  const exec = async (prefix = '') => {
+  const exec = async (path = '/api/db/query') => {
     const e = ed.current;
     if (!e) return;
     const sel = e.getSelection();
     let text = sel && !sel.isEmpty() ? e.getModel().getValueInRange(sel) : e.getValue();
     if (!text.trim()) return;
-    if (prefix) text = prefix + text.replace(/;\s*$/, '');
     setBusy(true);
-    try { setRes(await api.post('/api/db/query', { id: tab.conn, sql: text, maxRows: 500 })); } catch (err) { setRes({ error: err.message, sets: [], ms: 0 }); }
+    try { setRes({ ...await api.post(path, { id: tab.conn, sql: text, maxRows: 500 }), plan: path === '/api/db/explain' }); } catch (err) { setRes({ error: err.message, sets: [], ms: 0 }); }
     setBusy(false);
   };
 
@@ -49,13 +48,12 @@ export function SqlConsole({ tab }) {
   useEffect(() => { if (tab.sql && ed.current) { ed.current.setValue(tab.sql); exec(); } }, [tab.nonce]);
 
   const provider = providerOf(tab.conn);
-  const explain = provider === 'sqlite' ? 'explain query plan ' : provider === 'sqlserver' ? null : 'explain ';
 
   return html`<div class="sql-split">
     <div class="sql-ed" ref=${host}></div>
     <div class="sql-bar">
       <button class="btn sm primary" disabled=${busy} onClick=${() => exec()}>${busy ? html`<span class="spinner"></span>` : icon('play', 12)} Run</button>
-      ${explain && html`<button class="btn sm" disabled=${busy} onClick=${() => exec(explain)} title="Show the query plan">${icon('activity', 13)} Explain</button>`}
+      ${provider !== 'sqlserver' && html`<button class="btn sm" disabled=${busy} onClick=${() => exec('/api/db/explain')} title="Show the plan of a single statement, selected or alone in the editor. It is not run.">${icon('activity', 13)} Explain</button>`}
       <span class="muted">${tab.label || tab.conn} · ${provider}</span><span class="grow"></span>
       ${res && !res.error && html`<span class="pill ok">${fmtMs(res.ms)}</span>`}
     </div>
@@ -63,7 +61,10 @@ export function SqlConsole({ tab }) {
       ${!res && html`<div class="hint"><b>Run a query</b>Results appear here. Click a table in the Databases panel to preview its rows.</div>`}
       ${res?.error && html`<div class="banner err">${icon('alert')}<div class="sel">${res.error}</div></div>`}
       ${res?.sets?.map((s, i) => html`<div key=${i}>
-        ${s.columns.length > 0
+        ${res.plan && s.columns.length === 1
+          // A plan in one column is a tree drawn with indents, which table cells would collapse.
+          ? html`<pre class="sqlfull">${s.rows.map((r) => r[0]).join('\n')}</pre>`
+          : s.columns.length > 0
           ? html`<div class="row muted" style="margin-bottom:6px;font-size:11.5px">${fmtInt(s.rows.length)} row${s.rows.length === 1 ? '' : 's'}${s.truncated ? ' (first 500 shown)' : ''}</div><${DataGrid} columns=${s.columns} rows=${s.rows} />`
           : html`<div class="banner info">${icon('check')}<div>${s.affected >= 0 ? `${fmtInt(s.affected)} row${s.affected === 1 ? '' : 's'} affected` : 'Statement executed'}</div></div>`}
       </div>`)}
