@@ -250,9 +250,13 @@ public static class Templates
             """).Dump("Revenue per country");
 
         Pg.Section("The index matters");
-        Pg.Time("customer #42 (indexed)", () => db.Query<double>("select total from orders where customer_id = @id", new { id = 42 }).Count());
+        int Orders() => db.Query<double>("select total from orders where customer_id = @id", new { id = 42 }).Count();
+        Orders(); // the first call pays for the JIT and cold caches, which would hide what the index does
+        Pg.Time("customer #42 (indexed)", () => Orders());
         db.Execute("drop index ix_orders_customer");
-        Pg.Time("customer #42 (no index)", () => db.Query<double>("select total from orders where customer_id = @id", new { id = 42 }).Count());
+        Orders();
+        Pg.Time("customer #42 (no index)", () => Orders());
+        db.Execute("create index ix_orders_customer on orders(customer_id)"); // back, for the SQL tab
 
         Pg.Section("N+1 with raw SQL (watch the Queries tab)");
         Pg.Time("one query per customer", () =>
