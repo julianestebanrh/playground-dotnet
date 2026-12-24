@@ -349,7 +349,10 @@ registerBufferReloader(async (path) => {
   const model = models.get(path)?.model;
   if (!model) return; // not open: it is read from disk when it is
   const { content } = await api.get(`/api/projects/${enc(S.project)}/file?path=${enc(path)}`);
-  if (model.getValue() !== content) model.pushEditOperations([], [{ range: model.getFullModelRange(), text: content }], () => null);
+  if (model.getValue() === content) return;
+  model.pushStackElement(); // its own undo step, apart from what was typed before
+  model.pushEditOperations([], [{ range: model.getFullModelRange(), text: content }], () => null);
+  model.pushStackElement();
 });
 
 let current = null;

@@ -55,9 +55,17 @@ public static partial class FileApp
         for (var i = 0; i < lines.Count; i++)
         {
             var line = lines[i].Trim();
-            if (comment) { comment = !line.Contains("*/"); continue; }
-            if (line.StartsWith("#:", StringComparison.Ordinal)) found.Add(i);
-            else if (line.StartsWith("/*", StringComparison.Ordinal)) comment = !line.Contains("*/");
+            var plain = !comment && !line.StartsWith("/*", StringComparison.Ordinal);
+            // Past the block comments: code can follow one on the same line, and a directive cannot.
+            while (comment || line.StartsWith("/*", StringComparison.Ordinal))
+            {
+                var end = line.IndexOf("*/", comment ? 0 : 2, StringComparison.Ordinal);
+                comment = end < 0;
+                if (comment) line = "";
+                else line = line[(end + 2)..].TrimStart();
+                if (comment) break;
+            }
+            if (plain && line.StartsWith("#:", StringComparison.Ordinal)) found.Add(i);
             else if (line.Length > 0 && !line.StartsWith("//", StringComparison.Ordinal) && !line.StartsWith('#')) break;
         }
         return found;

@@ -423,7 +423,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     static void RefuseSecondSource(string dir, string file)
     {
-        if (IsSingleFile(dir) && Path.GetExtension(file).ToLowerInvariant() is ".cs" or ".csproj")
+        if (IsSingleFile(dir) && Path.GetExtension(Path.TrimEndingDirectorySeparator(file)).ToLowerInvariant() is ".cs" or ".csproj")
             throw new ApiException(400, $"A single-file project keeps all its C# in {FileApp.Entry}. Use another template for more files.");
     }
 

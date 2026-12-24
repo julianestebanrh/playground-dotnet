@@ -127,8 +127,10 @@ public sealed partial class ProjectService
         if (info.Config is not ("Release" or "Debug")) info.Config = "Release";
         info.Created = DateTime.UtcNow;
         var single = IsSingleFile(dir);
-        var usable = single ? sdks.Installed().FirstOrDefault(s => s.Major >= FileApp.MinSdk) : sdks.Default();
-        if (sdks.Find(info.Sdk) is null && usable is { } sdk)
+        var usable = sdks.Default();
+        if (single && !(usable?.Major >= FileApp.MinSdk)) usable = sdks.Installed().FirstOrDefault(s => s.Major >= FileApp.MinSdk);
+        var named = sdks.Find(info.Sdk);
+        if ((named is null || (single && named.Major < FileApp.MinSdk)) && usable is { } sdk)
         {
             info.Sdk = sdk.Version;
             info.Tfm = $"net{sdk.Major}.0";

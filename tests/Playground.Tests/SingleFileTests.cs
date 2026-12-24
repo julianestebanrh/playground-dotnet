@@ -16,6 +16,14 @@ public class FileAppTests
         => Assert.Equal([new PackageRef("Dapper", "2.1.35")], FileApp.Packages(Code));
 
     [Fact]
+    public void Code_after_a_block_comment_on_the_same_line_ends_the_directives()
+    {
+        Assert.Equal([new PackageRef("A", "1.0")], FileApp.Packages("/* about */\n/* more\n*/\n#:package A@1.0\n"));
+        Assert.Empty(FileApp.Packages("/* x */ var v = @\"\n#:package Fake@1.0\n\";\n"));
+        Assert.Empty(FileApp.Packages("/*\n*/ var v = @\"\n#:package Fake@1.0\n\";\n"));
+    }
+
+    [Fact]
     public void Adds_a_package_after_the_other_directives()
         => Assert.Equal(Code.Replace("Dapper@2.1.35\n", "Dapper@2.1.35\n#:package Humanizer.Core@2.14.1\n"), FileApp.WithPackage(Code, "Humanizer.Core", "2.14.1"));
 
@@ -160,6 +168,8 @@ public sealed class SingleFileTests : IAsyncLifetime
         Assert.Throws<ApiException>(() => projects.Write(name, "Directory.Build.props", "<Project />"));
         projects.Create(name, "notes.md", null); // other text files are welcome
         projects.RenameFile(name, "notes.md", "read.md");
+        Assert.Throws<ApiException>(() => projects.Write(name, "Other.cs/", "x"));
+        Assert.False(Directory.Exists(Path.Combine(Dir, "Other.cs")));
         Assert.Throws<ApiException>(() => projects.RenameFile(name, "read.md", "Read.cs"));
     }
 
@@ -193,6 +203,30 @@ public sealed class SingleFileTests : IAsyncLifetime
             Assert.Equal("single", info.Template);
             Assert.True(File.Exists(Path.Combine(projects.Dir(info.Name), "Program.cs")));
             Assert.False(File.Exists(Path.Combine(projects.Dir(info.Name), ProjectService.CsprojName)));
+        }
+        finally { File.Delete(zip); }
+    }
+
+    [Fact]
+    public void An_import_from_a_machine_with_another_sdk_takes_the_default_one()
+    {
+        if (!HasSdk || sdks.Default() is not { Major: >= 10 } standard) return;
+        var zip = Path.Combine(Path.GetTempPath(), name + "-sdk.zip");
+        try
+        {
+            projects.Export(name, zip);
+            using (var archive = ZipFile.Open(zip, ZipArchiveMode.Update))
+            {
+                archive.GetEntry("playground.json")!.Delete();
+                using var writer = new StreamWriter(archive.CreateEntry("playground.json").Open());
+                writer.Write("""{"name":"n","template":"single","sdk":"0.0.1","tfm":"net8.0","config":"Release"}""");
+            }
+
+            var info = projects.Import(zip);
+            created.Add(info.Name);
+
+            Assert.Equal(standard.Version, info.Sdk);
+            Assert.Equal($"net{standard.Major}.0", info.Tfm);
         }
         finally { File.Delete(zip); }
     }
