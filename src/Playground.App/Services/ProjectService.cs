@@ -97,6 +97,8 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     {
         var template = Templates.Get(templateId);
         var sdk = sdks.Resolve(sdkVersion);
+        var single = template.Id == FileApp.TemplateId;
+        if (single) RequireFileApps(sdk);
 
         name = string.IsNullOrWhiteSpace(name) ? template.Name : name.Trim();
         name = Regex.Replace(name, @"[^A-Za-z0-9 _.\-]", "").Trim().Trim('.');
@@ -119,7 +121,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         foreach (var (file, content) in template.Files)
             await File.WriteAllTextAsync(Path.Combine(dir, file), content.Replace("\r\n", "\n"), ct);
 
-        await File.WriteAllTextAsync(Path.Combine(dir, CsprojName), RenderCsproj(unique, info.Tfm, packages), ct);
+        if (!single) await File.WriteAllTextAsync(Path.Combine(dir, CsprojName), RenderCsproj(unique, info.Tfm, packages), ct);
         WriteGlobalJson(dir, sdk);
         Save(info);
         EnsureKit(dir);
@@ -145,8 +147,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         var info = Get(to);
         info.Name = to;
         Save(info);
-        SetCsprojProperty(target, "AssemblyName", AssemblyIdentifier(to));
-        SetCsprojProperty(target, "RootNamespace", AssemblyIdentifier(to));
+        SetAssemblyName(target, to);
         CleanBuild(target); // absolute paths inside obj/ would point at the old folder
         return info;
     }
@@ -163,9 +164,16 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         info.Name = unique;
         info.Created = DateTime.UtcNow;
         Save(info);
-        SetCsprojProperty(dst, "AssemblyName", AssemblyIdentifier(unique));
-        SetCsprojProperty(dst, "RootNamespace", AssemblyIdentifier(unique));
+        SetAssemblyName(dst, unique);
         return info;
+    }
+
+    /// <summary>Names the assembly after the project. The metadata must already hold the new name.</summary>
+    void SetAssemblyName(string dir, string name)
+    {
+        if (IsSingleFile(dir)) { EnsureKit(dir); return; }
+        SetCsprojProperty(dir, "AssemblyName", AssemblyIdentifier(name));
+        SetCsprojProperty(dir, "RootNamespace", AssemblyIdentifier(name));
     }
 
     static void CopyDir(string src, string dst)
@@ -216,16 +224,19 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         }
         if (patch.Connections is { } cons) info.Connections = cons.Distinct().ToList();
         if (patch.Args is not null) info.Args = string.IsNullOrWhiteSpace(patch.Args) ? null : patch.Args;
+        var single = IsSingleFile(dir);
         if (patch.Sdk is { } v && v != info.Sdk)
         {
             var sdk = sdks.Find(v) ?? throw new ApiException(404, $"SDK {v} is not installed.");
+            if (single) RequireFileApps(sdk);
             info.Sdk = sdk.Version;
             info.Tfm = $"net{sdk.Major}.0";
-            SetCsprojProperty(dir, "TargetFramework", info.Tfm);
+            if (!single) SetCsprojProperty(dir, "TargetFramework", info.Tfm);
             WriteGlobalJson(dir, sdk);
             CleanBuild(dir);
         }
         Save(info);
+        if (single) EnsureKit(dir); // the target framework is in the managed props, written from the metadata
         return info;
     }
 
@@ -249,6 +260,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     {
         var dir = Dir(name);
         var list = new List<FileEntry>();
+        var single = IsSingleFile(dir);
         Walk(dir, "");
         return list.OrderBy(f => f.Path.Contains('/') ? 1 : 0).ThenBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToList();
 
@@ -258,6 +270,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
             {
                 var n = Path.GetFileName(f);
                 if (n == MetaName || !TextExt.Contains(Path.GetExtension(n))) continue;
+                if (single && rel.Length == 0 && n == FileApp.PropsName) continue;
                 list.Add(new FileEntry(rel + n, new FileInfo(f).Length));
             }
             foreach (var d in Directory.EnumerateDirectories(current))
@@ -275,7 +288,8 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         var full = Paths.Inside(dir, rel);
         var relNorm = Path.GetRelativePath(dir, full).Replace('\\', '/');
         var first = relNorm.Split('/')[0];
-        if (first.StartsWith('.') || HiddenDirs.Contains(first) || relNorm == MetaName)
+        if (first.StartsWith('.') || HiddenDirs.Contains(first) || relNorm == MetaName
+            || (relNorm.Equals(FileApp.PropsName, StringComparison.OrdinalIgnoreCase) && IsSingleFile(dir)))
             throw new ApiException(400, "That file is managed by Playground.");
         return full;
     }
@@ -291,6 +305,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     public void Write(string name, string rel, string content)
     {
         var f = FilePath(name, rel);
+        if (!File.Exists(f)) RefuseSecondSource(Dir(name), f);
         Directory.CreateDirectory(Path.GetDirectoryName(f)!);
         File.WriteAllText(f, content.Replace("\r\n", "\n"), new UTF8Encoding(false));
         File.SetLastWriteTimeUtc(Path.Combine(Dir(name), MetaName), DateTime.UtcNow);
@@ -314,6 +329,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     {
         var f = FilePath(name, rel);
         if (rel.Replace('\\', '/') == CsprojName) throw new ApiException(400, "The project file cannot be deleted.");
+        if (IsSingleSource(Dir(name), f)) throw new ApiException(400, $"{FileApp.Entry} is the whole program: it cannot be deleted.");
         if (File.Exists(f)) File.Delete(f);
         else if (Directory.Exists(f)) Directory.Delete(f, true);
         else throw new ApiException(404, "File not found.");
@@ -324,7 +340,9 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         var a = FilePath(name, from);
         var b = FilePath(name, to);
         if (from == CsprojName) throw new ApiException(400, "The project file cannot be renamed.");
+        if (IsSingleSource(Dir(name), a)) throw new ApiException(400, $"{FileApp.Entry} is the whole program: it cannot be renamed.");
         if (File.Exists(b) || Directory.Exists(b)) throw new ApiException(409, "Target already exists.");
+        RefuseSecondSource(Dir(name), b);
         Directory.CreateDirectory(Path.GetDirectoryName(b)!);
         if (File.Exists(a)) File.Move(a, b);
         else if (Directory.Exists(a)) Directory.Move(a, b);
@@ -372,6 +390,43 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         return sb.ToString();
     }
 
+    public static bool IsSingleFile(string dir)
+        => !File.Exists(Path.Combine(dir, CsprojName)) && File.Exists(Path.Combine(dir, FileApp.Entry));
+
+    /// <summary>What dotnet is asked to restore and build; it also holds the package list.</summary>
+    public static string BuildFile(string dir) => Path.Combine(dir, IsSingleFile(dir) ? FileApp.Entry : CsprojName);
+
+    /// <summary>A restore is needed when this file is newer than the last one. Call <see cref="EnsureKit"/> first.</summary>
+    public static string DefinitionFile(string dir) => Path.Combine(dir, IsSingleFile(dir) ? FileApp.PropsName : CsprojName);
+
+    /// <summary>The build file and, for a file-based app, where to leave obj/: by default it goes to the user's app data.</summary>
+    public static string[] BuildFileArgs(string dir)
+        => IsSingleFile(dir) ? [BuildFile(dir), $"--artifacts-path={Path.Combine(dir, "obj", "file")}"] : [BuildFile(dir)];
+
+    // SDK 10.0.100 takes "--nologo" on a restore of a file-based app for a project file.
+    public static string[] RestoreArgs(string dir)
+        => ["restore", .. BuildFileArgs(dir), .. IsSingleFile(dir) ? Array.Empty<string>() : ["--nologo"], "-v", "q", "-p:NuGetAudit=false"];
+
+    public static string AssetsFile(string dir, int sdkMajor)
+        => !IsSingleFile(dir) ? Path.Combine(dir, "obj", "project.assets.json")
+            : sdkMajor > FileApp.MinSdk ? Path.Combine(dir, "obj", "file", "obj", FileApp.Entry, "project.assets.json")
+            : Path.Combine(dir, "obj", "file", "obj", "project.assets.json");
+
+    static void RequireFileApps(SdkInfo sdk)
+    {
+        if (sdk.Major < FileApp.MinSdk)
+            throw new ApiException(400, "A single-file project needs the .NET 10 SDK or later. Install one from the SDKs panel.");
+    }
+
+    static bool IsSingleSource(string dir, string file)
+        => IsSingleFile(dir) && Path.GetRelativePath(dir, file).Equals(FileApp.Entry, StringComparison.OrdinalIgnoreCase);
+
+    static void RefuseSecondSource(string dir, string file)
+    {
+        if (IsSingleFile(dir) && Path.GetExtension(file).ToLowerInvariant() is ".cs" or ".csproj")
+            throw new ApiException(400, $"A single-file project keeps all its C# in {FileApp.Entry}. Use another template for more files.");
+    }
+
     XDocument LoadCsproj(string dir) => XDocument.Load(Path.Combine(dir, CsprojName), LoadOptions.PreserveWhitespace);
 
     static void SetCsprojProperty(string dir, string prop, string value)
@@ -385,9 +440,12 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         doc.Save(path);
     }
 
-    public List<PackageRef> Packages(string name)
+    public List<PackageRef> Packages(string name) => PackagesIn(Dir(name));
+
+    List<PackageRef> PackagesIn(string dir)
     {
-        var doc = LoadCsproj(Dir(name));
+        if (IsSingleFile(dir)) return FileApp.Packages(File.ReadAllText(Path.Combine(dir, FileApp.Entry)));
+        var doc = LoadCsproj(dir);
         return doc.Descendants("PackageReference")
             .Select(e => new PackageRef((string?)e.Attribute("Include") ?? "", (string?)e.Attribute("Version") ?? (string?)e.Element("Version") ?? ""))
             .Where(p => p.Id.Length > 0).ToList();
@@ -398,6 +456,11 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         if (!NuGetService.IdRx().IsMatch(id)) throw new ApiException(400, "Invalid package id.");
         if (!Regex.IsMatch(version, @"^[0-9A-Za-z.\-+*\[\](), ]{1,64}$")) throw new ApiException(400, "Invalid version.");
         var dir = Dir(name);
+        if (IsSingleFile(dir))
+        {
+            Write(name, FileApp.Entry, FileApp.WithPackage(File.ReadAllText(Path.Combine(dir, FileApp.Entry)), id, version));
+            return;
+        }
         var doc = LoadCsproj(dir);
         var existing = doc.Descendants("PackageReference")
             .FirstOrDefault(e => string.Equals((string?)e.Attribute("Include"), id, StringComparison.OrdinalIgnoreCase));
@@ -419,6 +482,14 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     public void RemovePackage(string name, string id)
     {
         var dir = Dir(name);
+        if (IsSingleFile(dir))
+        {
+            var source = File.ReadAllText(Path.Combine(dir, FileApp.Entry));
+            var without = FileApp.WithoutPackage(source, id);
+            if (without == source) throw new ApiException(404, "Package not referenced.");
+            Write(name, FileApp.Entry, without);
+            return;
+        }
         var doc = LoadCsproj(dir);
         var found = doc.Descendants("PackageReference")
             .Where(e => string.Equals((string?)e.Attribute("Include"), id, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -432,11 +503,25 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     /// <summary>Copies the Playground Kit into the project (.pg/) when missing or outdated. Returns true when anything changed.</summary>
     public bool EnsureKit(string dir)
     {
+        lock (KitGate) return SyncKit(dir);
+    }
+
+    /// <summary>The build, the language service and a package change can all get here at once.</summary>
+    static readonly Lock KitGate = new();
+
+    bool SyncKit(string dir)
+    {
         var pg = Path.Combine(dir, ".pg");
         Directory.CreateDirectory(pg);
         var changed = Sync(Path.Combine(pg, "Pg.cs"), ReadKit("Pg.cs"));
+        if (IsSingleFile(dir))
+        {
+            var project = Path.GetFileName(dir);
+            changed |= Sync(Path.Combine(dir, FileApp.PropsName),
+                FileApp.Props(AssemblyIdentifier(project), Get(project).Tfm, File.ReadAllText(Path.Combine(dir, FileApp.Entry))));
+        }
 
-        var needsEf = LoadCsproj(dir).Descendants("PackageReference").Select(e => (string?)e.Attribute("Include") ?? "")
+        var needsEf = PackagesIn(dir).Select(p => p.Id)
             .Any(id => id.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.OrdinalIgnoreCase)
                     || id.EndsWith("EntityFrameworkCore.PostgreSQL", StringComparison.OrdinalIgnoreCase)
                     || id.Contains("EntityFrameworkCore", StringComparison.OrdinalIgnoreCase));
