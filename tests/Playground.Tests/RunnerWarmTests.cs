@@ -248,6 +248,100 @@ public sealed class RunnerWarmTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task The_request_after_a_first_load_starts_no_other()
+    {
+        var code = new CodeService(projects, sdks);
+        await code.Open(name); // restores: the project never was
+        Assert.Null(code.LoadError(name));
+
+        var again = code.Open(name);
+
+        Assert.True(again.IsCompleted, "the request after the first load started another one");
+        await again;
+    }
+
+    /// <summary>
+    /// Holds the restore open after it has written the assets file, and counts how often references are resolved
+    /// (once by every load that gets that far).
+    /// </summary>
+    /// <returns>The file that appears once the restore is being held.</returns>
+    string HoldRestore(int seconds)
+    {
+        File.WriteAllText(Path.Combine(projects.Dir(name), "Directory.Build.targets"), $$"""
+            <Project>
+              <Target Name="Hold" AfterTargets="Restore">
+                <Exec Command="echo x > restored; exec sleep {{seconds}}" Condition="'$(OS)' != 'Windows_NT'" />
+                <Exec Command="type nul > restored &amp;&amp; ping -n {{seconds + 1}} 127.0.0.1 > nul" Condition="'$(OS)' == 'Windows_NT'" />
+              </Target>
+              <Target Name="Count" BeforeTargets="ResolveAssemblyReferences">
+                <WriteLinesToFile File="resolutions" Lines="x" />
+              </Target>
+            </Project>
+            """);
+        return Path.Combine(projects.Dir(name), "restored");
+    }
+
+    int Resolutions() => File.ReadAllLines(Path.Combine(projects.Dir(name), "resolutions")).Length;
+
+    [Fact]
+    public async Task A_request_made_while_a_load_restores_joins_it()
+    {
+        var code = new CodeService(projects, sdks);
+        var restored = HoldRestore(seconds: 5);
+        var first = code.Open(name);
+        await Appears(restored);
+
+        var during = code.Open(name);
+        await Task.WhenAll(first, during).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Null(code.LoadError(name));
+        Assert.Equal(1, Resolutions());
+    }
+
+    [Fact]
+    public async Task A_request_after_a_stopped_restore_loads_again()
+    {
+        var code = new CodeService(projects, sdks);
+        var restored = HoldRestore(seconds: 60);
+        using var stop = new CancellationTokenSource();
+        var load = code.Open(name, stop.Token);
+        await Appears(restored);
+
+        stop.Cancel();
+        await code.Open(name).WaitAsync(TimeSpan.FromSeconds(60)); // not the stopped one
+        await load.WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Null(code.LoadError(name));
+        Assert.Equal(1, Resolutions());
+    }
+
+    [Fact]
+    public async Task A_load_that_fails_after_its_restore_is_retried_by_the_next_request()
+    {
+        var code = new CodeService(projects, sdks);
+        await code.Open(name); // so there are references from before
+        Assert.Null(code.LoadError(name));
+
+        var dir = projects.Dir(name);
+        File.WriteAllText(Path.Combine(dir, "Directory.Build.targets"), """
+            <Project>
+              <Target Name="Break" BeforeTargets="ResolveAssemblyReferences">
+                <Error Condition="Exists('broken')" Text="broken" />
+              </Target>
+            </Project>
+            """);
+        File.WriteAllText(Path.Combine(dir, "broken"), "");
+        File.Delete(Path.Combine(dir, "obj", "project.assets.json")); // so the next load restores
+        await code.Open(name);
+        Assert.Equal("could not resolve references", code.LoadError(name));
+
+        File.Delete(Path.Combine(dir, "broken"));
+        await code.Open(name);
+
+        Assert.Null(code.LoadError(name));
+    }
+
     static async Task<bool> Ends(int pid)
     {
         for (var i = 0; i < 50; i++, await Task.Delay(100))

@@ -49,6 +49,7 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
         public CancellationTokenSource LoadStop = new(); // cancels all of them
         public bool Removing; // the project is being deleted: nothing may load it again
         public string Key = "";
+        public bool Restoring; // the load for Key runs a restore, so the assets file changes under it
         public AdhocWorkspace? Ws;
         public ProjectId? Pid;
         public RefSet? Refs;
@@ -172,26 +173,32 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
         var info = projects.Get(ctx.Name);
         var sdk = sdks.Resolve(info.Sdk);
         var assets = Path.Combine(dir, "obj", "project.assets.json");
-        var key = $"{sdk.Version}|{File.GetLastWriteTimeUtc(csproj).Ticks}|{(File.Exists(assets) ? File.GetLastWriteTimeUtc(assets).Ticks : 0)}";
+        var inputs = $"{sdk.Version}|{File.GetLastWriteTimeUtc(csproj).Ticks}";
 
         Task<RefSet?> task;
         lock (ctx)
         {
             if (ctx.Removing) return null;
+            var key = CacheKey(inputs, assets); // read under the lock: a load that restores moves ctx.Key to it
+            // The assets file a running restore writes is that load's own doing: no reason to start another one.
+            if (ctx.Restoring && ctx.Loading is { IsCompleted: false } && ctx.Key.StartsWith(inputs + "|", StringComparison.Ordinal)) key = ctx.Key;
             if (ctx.Refs is not null && ctx.Key == key) return ctx.Refs;
             if (ctx.Loading is { IsCompleted: false } running && ctx.Key == key) task = running;
             else if (ctx.Key == key && ctx.Refs is null && ctx.Loading is not null && DateTime.UtcNow - ctx.FailedAt < TimeSpan.FromSeconds(20)) return null;
             else
             {
                 ctx.Key = key;
-                ctx.Loading = task = LoadRefsAsync(ctx, key, dir, csproj, assets, sdk, ctx.LoadStop.Token);
+                ctx.Restoring = !File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(csproj);
+                ctx.Loading = task = LoadRefsAsync(ctx, key, inputs, ctx.Restoring, dir, csproj, assets, sdk, ctx.LoadStop.Token);
                 ctx.Loads = Task.WhenAll(ctx.Loads, task);
             }
         }
         return await task.WaitAsync(ct);
     }
 
-    async Task<RefSet?> LoadRefsAsync(Ctx ctx, string key, string dir, string csproj, string assets, SdkInfo sdk, CancellationToken stop)
+    static string CacheKey(string inputs, string assets) => $"{inputs}|{(File.Exists(assets) ? File.GetLastWriteTimeUtc(assets).Ticks : 0)}";
+
+    async Task<RefSet?> LoadRefsAsync(Ctx ctx, string key, string inputs, bool restore, string dir, string csproj, string assets, SdkInfo sdk, CancellationToken stop)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(LoadTimeout);
@@ -209,10 +216,12 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
                 return result;
             }
 
-            if (!File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(csproj))
+            var cacheKey = key; // what the result is kept under
+            if (restore)
             {
                 var (rc, _) = await Dotnet(["restore", csproj, "--nologo", "-v", "q", "-p:NuGetAudit=false"], TimeSpan.FromMinutes(5));
                 if (rc != 0) { ctx.Error = "restore failed"; ctx.FailedAt = DateTime.UtcNow; return null; }
+                cacheKey = CacheKey(inputs, assets); // read now, so that a change made while msbuild runs is still noticed
             }
 
             var (code, output) = await Dotnet(
@@ -263,7 +272,8 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
                 allowUnsafe: string.Equals(Prop("AllowUnsafeBlocks"), "true", StringComparison.OrdinalIgnoreCase));
 
             var set = new RefSet(refs.ToImmutable(), parse, options, usings.ToString());
-            lock (ctx) { if (ctx.Key == key) { ctx.Refs = set; ctx.Error = null; } } // a newer load may have superseded this one
+            // Unless a newer load superseded this one. Only a success moves the key: a failed load is retried as before.
+            lock (ctx) { if (ctx.Key == key) { ctx.Key = cacheKey; ctx.Refs = set; ctx.Error = null; } }
             return set;
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { return null; }
