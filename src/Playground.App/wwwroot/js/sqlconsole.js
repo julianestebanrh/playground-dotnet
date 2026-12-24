@@ -1,14 +1,17 @@
 // SQL console tab: Monaco (sql) on top, result grids below. Works for project SQLite files, Docker containers and saved connections.
 import { html, icon, cx, useRef, useEffect, useState, fmtMs, fmtInt } from './ui.js';
 import { api } from './api.js';
-import { S, toast, takeSql, keepResult } from './store.js';
+import { S, toast, takeSql, keepResult, confirmDialog } from './store.js';
 import { loadMonaco } from './editor.js';
 import { prefs } from './prefs.js';
 import { DataGrid } from './panels.js';
 import { compare } from './bench.js';
+import { unfiltered } from './sqlguard.js';
 
 const providerOf = (id) => (id.startsWith('sqlite:') ? 'sqlite' : S.connections.find((c) => c.id === id)?.provider || 'sqlite');
 const DEFAULT = '-- Ctrl/⌘ + Enter runs the selection (or everything)\nselect 1 as hello;';
+
+const noWhere = ({ verb, table }) => `${verb} on ${table} has no WHERE: it ${verb === 'DELETE' ? 'deletes' : 'changes'} every row.`;
 
 const Warning = (text, key) => html`<div key=${key} class="banner warn">${icon('alert')}<div class="sel">${text}</div></div>`;
 
@@ -43,9 +46,16 @@ export function SqlConsole({ tab }) {
     const sel = e.getSelection();
     let text = sel && !sel.isEmpty() ? e.getModel().getValueInRange(sel) : e.getValue();
     if (!text.trim()) return;
+    const risky = unfiltered(text, providerOf(tab.conn));
+    if (path === '/api/db/query' && risky.length) {
+      document.activeElement?.blur(); // so that typing in the editor cannot run it again behind the dialog
+      const body = `${risky.map(noWhere).join(' ')} This cannot be undone.`;
+      if (!(await confirmDialog({ title: 'Run without WHERE?', body, confirm: 'Run anyway', danger: true }))) return;
+    }
     setBusy(path);
     let next;
     try { next = { ...await api.post(path, { id: tab.conn, sql: text, maxRows: 500 }), plan: path === '/api/db/explain' }; } catch (err) { next = { error: err.message, sets: [], ms: 0 }; }
+    if (next.plan && !next.error && risky.length) next.warnings = [...risky.map(noWhere), ...(next.warnings || [])];
     keepResult(tab.id, next);
     setRes(next);
     setBusy('');
