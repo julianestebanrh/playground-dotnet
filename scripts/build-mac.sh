@@ -37,6 +37,11 @@ cp "$root/src/Playground.App/Assets/icon.icns" "$app/Contents/Resources/icon.icn
 chmod +x "$app/Contents/MacOS/PlaygroundDotNet"
 # Ad-hoc signature so Gatekeeper does not treat the bundle as damaged on Apple Silicon.
 codesign --force --deep --sign - "$app" >/dev/null 2>&1 || echo "  (codesign skipped)"
-( cd "$out" && ditto -c -k --keepParent "Playground .NET.app" "PlaygroundDotNet-$rid.zip" )
+# A disk image with LZMA (ULMO) is about a quarter smaller than a zip of the same bundle.
+# The staging folder adds the /Applications link, so installing is one drag.
+stage="$out/dmg"; dmg="$out/PlaygroundDotNet-$rid.dmg"
+mkdir -p "$stage"; ditto "$app" "$stage/Playground .NET.app"; ln -s /Applications "$stage/Applications"
+hdiutil create -quiet -format ULMO -fs HFS+ -volname "Playground .NET" -srcfolder "$stage" "$dmg"
+rm -rf "$stage"
 echo "✔ $app"
-echo "✔ $out/PlaygroundDotNet-$rid.zip"
+echo "✔ $dmg"
