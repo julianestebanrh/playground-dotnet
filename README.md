@@ -39,7 +39,7 @@ scripts/install-hooks.sh
 Set `VERSION` (or pass `-Version` to `build-win.ps1`) to stamp the app with a version. The release workflow takes it from the `v*` tag; other builds report 1.0.0.
 
 On macOS, open the `.dmg` and drag the app onto Applications. The bundle is ad-hoc signed, not notarized: on first launch use right-click → Open, or run
-`xattr -dr com.apple.quarantine "/Applications/Playground .NET.app"` once it is copied. Apple Silicon needs the `osx-arm64` disk image and Intel Macs the `osx-x64` one (the bundles are thin, not universal). Releases do not include the Intel image by default: build it with `scripts/build-mac.sh osx-x64`, or run the CI workflow by hand with **Also build the Intel macOS package** checked (on a `v*` tag it joins the draft release).
+`xattr -dr com.apple.quarantine "/Applications/Playground .NET.app"` once it is copied. Apple Silicon needs the `osx-arm64` disk image and Intel Macs the `osx-x64` one (the bundles are thin, not universal). Releases do not include the Intel image by default: build it with `scripts/build-mac.sh osx-x64`, or run the CI workflow by hand with **Also build the Intel macOS package** checked (on a `v*` tag it joins the draft release; running that tag again without the box removes it from the draft).
 
 ## Using it
 
