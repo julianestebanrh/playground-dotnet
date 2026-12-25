@@ -4,6 +4,13 @@
 # Git clients started from the desktop may not have Homebrew on PATH.
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 
+# One line per ref on stdin, with the commit being sent in the second field: all zeros when the ref is deleted.
+sends=
+while read -r _ sha _; do
+  case $sha in *[!0]*) sends=yes ;; esac
+done
+[ -n "$sends" ] || exit 0
+
 verify="$(git rev-parse --show-toplevel)/scripts/verify.sh"
 if [ ! -x "$verify" ]; then
   echo "pre-push: this branch has no scripts/verify.sh, so it cannot be checked." >&2
