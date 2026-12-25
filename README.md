@@ -30,6 +30,12 @@ scripts/build-mac.sh osx-x64   # Intel build (can be cross-built on Apple Silico
 pwsh scripts/build-win.ps1     # dist/win-x64/app/PlaygroundDotNet.exe + zip (can be cross-built from macOS or Linux)
 ```
 
+Before your first commit, install the hook that refuses secrets (it needs [gitleaks](https://github.com/gitleaks/gitleaks); CI scans the history too):
+
+```bash
+scripts/install-hooks.sh
+```
+
 Set `VERSION` (or pass `-Version` to `build-win.ps1`) to stamp the app with a version. The release workflow takes it from the `v*` tag; other builds report 1.0.0.
 
 On macOS, open the `.dmg` and drag the app onto Applications. The bundle is ad-hoc signed, not notarized: on first launch use right-click → Open, or run

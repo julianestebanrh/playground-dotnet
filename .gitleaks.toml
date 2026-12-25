@@ -1,0 +1,33 @@
+# Secret scanning rules, used by the pre-commit hook and by CI.
+title = "playground-dotnet"
+
+[extend]
+useDefault = true
+
+# The default rules miss a plain password inside a connection string. A value of four characters or more
+# counts; placeholders such as {password} or "…" do not, and neither do the short ones in tests.
+
+[[rules]]
+id = "connection-string-password"
+description = "Password inside a database connection string"
+regex = '''(?i);[ \t]*(?:password|pwd)[ \t]*=[ \t]*([^;"'\s{}<>$…]{4,})'''
+secretGroup = 1
+keywords = ["password", "pwd"]
+
+[[rules]]
+id = "connection-string-password-first"
+description = "Password at the start of a database connection string"
+regex = '''(?i)\b(?:password|pwd)[ \t]*=[ \t]*([^;"'\s{}<>$…]{4,})[ \t]*;[ \t]*(?:server|host|data source|user|username|user id|database|port)[ \t]*='''
+secretGroup = 1
+keywords = ["password", "pwd"]
+
+[[rules]]
+id = "database-url-password"
+description = "Password inside a database URL"
+regex = '''(?i)\b(?:postgres(?:ql)?|mysql|mariadb|sqlserver|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s:/@"']*:([^\s@"'/{}<>$…]{4,})@'''
+secretGroup = 1
+keywords = ["://"]
+
+[[allowlists]]
+description = "Vendored, minified editor: its variable names look like keys"
+paths = ['''^src/Playground\.App/wwwroot/lib/monaco/''']

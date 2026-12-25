@@ -8,3 +8,16 @@ publish/
 dist/
 .codegraph/
 .atl/
+
+# Secrets and local data: never commit them.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.db
+*.sqlite
+connections.json
+preferences.json
