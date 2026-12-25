@@ -119,6 +119,8 @@ node --test tests/ui/*.test.mjs        # UI logic tests (needs Node)
 scripts/smoke.sh [template]            # end to end: security gate, create, build, run, metrics, language service
 ```
 
+`ApiContractTests` pins every route under `/api` and how a failed request answers (status and `{"error": "..."}`): adding, renaming or removing a route means changing its list too.
+
 The SQL plan tests against PostgreSQL and MySQL are skipped unless `PG_TEST_POSTGRES` / `PG_TEST_MYSQL` hold a connection string to a throwaway database (the user must be able to create tables and functions). On a MySQL server with binary logging on, creating a function also takes the `SUPER` privilege, or `log_bin_trust_function_creators=1` set on the server.
 
 ## Known limits
