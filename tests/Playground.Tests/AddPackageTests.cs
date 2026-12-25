@@ -110,4 +110,26 @@ public sealed class AddPackageTests : IDisposable
         Assert.True(bytes.AsSpan().StartsWith(System.Text.Encoding.UTF8.Preamble));
         Assert.StartsWith("<?xml", System.Text.Encoding.UTF8.GetString(bytes.AsSpan(3)));
     }
+
+    [Theory] // NuGet reads a version as a minimum: when it does not exist, it installs the next one up
+    [InlineData("hello")]
+    [InlineData("single")]
+    public async Task A_version_NuGet_would_replace_with_another_is_refused(string template)
+    {
+        var (name, file) = await New(template);
+        var before = File.ReadAllText(file);
+        var ex = await Assert.ThrowsAsync<ApiException>(() => Add(name, "0.0.1-nope"));
+        Assert.Equal((422, $"'{Id}' has no version '0.0.1-nope'. Pick one of its published versions."), (ex.Status, ex.Message));
+        Assert.Equal(before, File.ReadAllText(file));
+    }
+
+    [Theory] // versions that name a set rather than one release still install
+    [InlineData("2.14.*")]
+    [InlineData("[2.14.1,3.0.0)")]
+    public async Task A_floating_version_or_a_range_is_still_accepted(string version)
+    {
+        var (name, file) = await New("hello");
+        await Add(name, version);
+        Assert.Contains(version, File.ReadAllText(file));
+    }
 }

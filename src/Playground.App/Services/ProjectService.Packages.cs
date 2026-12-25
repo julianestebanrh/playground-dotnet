@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using Playground.App.Core;
 
 namespace Playground.App.Services;
@@ -46,6 +47,9 @@ public sealed partial class ProjectService
                 var lines = output.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)).Take(4);
                 throw new ApiException(422, "Restore failed: " + string.Join(" ", lines.Select(l => l.Contains(": error ") ? l[(l.IndexOf(": error ") + 2)..] : l)));
             }
+            // NuGet reads a version as a minimum: when it does not exist, it installs the next one up and only warns.
+            if (Replaced(AssetsFile(dir, sdk.Major), id))
+                throw new ApiException(422, $"'{id}' has no version '{version}'. Pick one of its published versions.");
             added = true;
             return new AddedPackage(id, version, sw.ElapsedMilliseconds, Packages(name));
         }
@@ -58,5 +62,14 @@ public sealed partial class ProjectService
                 EnsureKit(dir);
             }
         }
+    }
+
+    /// <summary>Whether the restore installed another version of the package than the one asked for (NU1603).</summary>
+    static bool Replaced(string assetsFile, string id)
+    {
+        using var assets = JsonDocument.Parse(File.ReadAllBytes(assetsFile));
+        return assets.RootElement.TryGetProperty("logs", out var logs) && logs.EnumerateArray().Any(log =>
+            log.TryGetProperty("code", out var code) && code.GetString() == "NU1603"
+            && log.TryGetProperty("libraryId", out var library) && string.Equals(library.GetString(), id, StringComparison.OrdinalIgnoreCase));
     }
 }

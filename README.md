@@ -5,7 +5,7 @@ performance metrics: benchmarks, allocations, GC, JIT, and every SQL command you
 
 - **Real projects, not snippets.** Every project is a normal folder with an `app.csproj`. Open it in Rider, VS Code or the terminal any time.
 - **Any SDK.** Uses the SDKs already on your machine, or installs one (official `dotnet-install` script, no admin rights) into the app's own folder.
-- **NuGet built in.** Search nuget.org, pick a version, add it. The restore is validated immediately; a bad package never breaks the project.
+- **NuGet built in.** Search nuget.org, pick a version, add it. The restore is validated immediately, and a package or version that cannot be had is refused, so a bad one never breaks the project.
 - **Databases without setup.** SQLite works out of the box (`Pg.SqliteConnectionString`). PostgreSQL, MySQL and SQL Server can be started as Docker containers with one click, or you can connect to any server you already have.
 - **Real C# IntelliSense.** Completion, hover docs, signature help and live error squiggles come from Roslyn, running against your project's actual references (BCL, NuGet packages, the `Pg` kit).
 - **Format and quick fixes.** Shift+Alt+F formats the file; the light bulb (or ⌘/Ctrl + .) adds a missing `using`, implements an interface and applies Roslyn's other fixes.
