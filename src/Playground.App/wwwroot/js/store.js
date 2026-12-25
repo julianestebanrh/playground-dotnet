@@ -17,6 +17,7 @@ export const S = {
   sidebarW: prefs.get('pg.sidebarW', 300), bottomH: prefs.get('pg.bottomH', 320),
   bottom: 'output', bottomState: 'open',
   run: freshRun(), history: [], baseline: null,
+  runOnSave: prefs.get('pg.runOnSave', false),
   theme: prefs.get('pg.theme', matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
   dialog: null, palette: false, toasts: [],
   connections: [], docker: null, containers: [], dockerKinds: [],
@@ -291,6 +292,8 @@ export function markDirty(path) {
 }
 export async function saveFile(path) {
   clearTimeout(saveTimers[path]);
+  // The server is rewriting Program.cs: a buffer with nothing new in it would put the old text back.
+  if (S.singleFile && S.pkgBusy && path === ENTRY && !S.dirty[path]) return;
   const content = readBuffer(path);
   if (content == null) return;
   try {
@@ -303,6 +306,15 @@ export async function saveFile(path) {
     }
   } catch (e) { fail(e); }
 }
+export function setRunOnSave(on) { set({ runOnSave: on }); prefs.set('pg.runOnSave', on); }
+
+/** Cmd/Ctrl+S. With "run on save" it also runs; the autosave while typing never does. */
+export async function saveAndRun(path) {
+  await saveFile(path);
+  // A package change skips the save and leaves the project half restored: nothing to run yet.
+  if (S.runOnSave && !S.pkgBusy && !S.dirty[path]) await run();
+}
+
 export async function saveAll() { await Promise.all(Object.keys(S.dirty).map(saveFile)); }
 
 export async function newFile() {

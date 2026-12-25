@@ -140,3 +140,66 @@ test('a single-file package change saves what was typed, then takes the text the
   assert.equal(S.pkgBusy, null);
   S.singleFile = false;
 });
+
+test('Cmd+S runs the project only with "run on save" on, and only once the save worked', async () => {
+  let calls = [];
+  let saves = true;
+  globalThis.window = {};
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'PUT' && path.endsWith('/file')) {
+      if (!saves) return new Response(JSON.stringify({ error: 'disk full' }), { status: 500 });
+      calls.push('save');
+    }
+    if (path.endsWith('/run')) calls.push('run');
+    return new Response(path.endsWith('/run') ? '' : '[]');
+  };
+  const { S, saveAndRun, setRunOnSave, registerBufferReader } = await import(new URL('js/store.js', root));
+  registerBufferReader(() => 'typed');
+  Object.assign(S, { project: 'one', singleFile: false, dirty: {}, pkgBusy: null });
+  const press = async () => { calls = []; S.run.status = 'idle'; await saveAndRun('Program.cs'); return calls; };
+
+  assert.equal(S.runOnSave, false); // off until the person turns it on
+  assert.deepEqual(await press(), ['save']);
+
+  setRunOnSave(true);
+  assert.deepEqual(await press(), ['save', 'run']);
+
+  saves = false;
+  S.dirty = { 'Program.cs': true };
+  assert.deepEqual(await press(), []); // it would run the text from before
+  setRunOnSave(false);
+});
+
+test('Cmd+S during a package change does not put the old Program.cs back', async () => {
+  const puts = [];
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'PUT' && path.endsWith('/file')) puts.push(path);
+    return new Response('{}');
+  };
+  const { S, saveFile, registerBufferReader } = await import(new URL('js/store.js', root));
+  registerBufferReader(() => 'text from before the install');
+  Object.assign(S, { project: 'one', singleFile: true, dirty: {}, pkgBusy: 'Humanizer' });
+
+  await saveFile('Program.cs');
+
+  assert.deepEqual(puts, []);
+  Object.assign(S, { singleFile: false, pkgBusy: null });
+});
+
+test('Cmd+S does not run while a package change is still going', async () => {
+  const calls = [];
+  globalThis.fetch = async (path) => {
+    if (path.endsWith('/run')) calls.push('run');
+    return new Response(path.endsWith('/run') ? '' : '[]');
+  };
+  const { S, saveAndRun, setRunOnSave } = await import(new URL('js/store.js', root));
+  Object.assign(S, { project: 'one', singleFile: true, dirty: {}, pkgBusy: 'Humanizer' });
+  S.run.status = 'idle';
+  setRunOnSave(true);
+
+  await saveAndRun('Program.cs');
+
+  assert.deepEqual(calls, []);
+  setRunOnSave(false);
+  Object.assign(S, { singleFile: false, pkgBusy: null });
+});

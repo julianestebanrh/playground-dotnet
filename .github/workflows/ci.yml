@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main] # other branches run through their pull request
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -41,8 +41,8 @@ jobs:
         run: scripts/smoke.sh hello
 
   package:
-    # Packaging on feature branches would only burn minutes; run it where the result is used.
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    # Two of these jobs need macOS, the costly runner: package only for a release or by hand.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: test
     strategy:
       fail-fast: false
@@ -74,6 +74,7 @@ jobs:
           name: PlaygroundDotNet-${{ matrix.rid }}
           path: dist/${{ matrix.rid }}/PlaygroundDotNet-${{ matrix.rid }}.zip
           if-no-files-found: error
+          retention-days: 1 # the release keeps the files; artifacts fill the storage quota
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

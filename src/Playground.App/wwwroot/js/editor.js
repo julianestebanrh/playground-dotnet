@@ -1,7 +1,7 @@
 // Monaco bootstrap (local AMD build, works offline), themes, C# snippets and the file editor component.
 import { html, useRef, useEffect, extOf } from './ui.js';
 import { api, enc } from './api.js';
-import { S, set, notify, markDirty, saveFile, registerBufferReader, registerBufferReloader, run, openFile } from './store.js';
+import { S, set, notify, markDirty, saveAndRun, registerBufferReader, registerBufferReloader, run, openFile } from './store.js';
 
 let monacoPromise = null;
 
@@ -390,7 +390,7 @@ export function EditorView({ visible }) {
       if (disposed || !host.current) return;
       editor = m.editor.create(host.current, { ...OPTIONS, model: null, theme: S.theme === 'light' ? 'pg-light' : 'pg-dark' });
       editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.Enter, () => run());
-      editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyS, () => { const p = current; if (p) saveFile(p); });
+      editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyS, () => { const p = current; if (p) saveAndRun(p); });
       editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyK, () => set({ palette: true }));
       set({ editorReady: true });
     });
