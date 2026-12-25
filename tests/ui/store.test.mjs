@@ -108,3 +108,35 @@ test('an older SQL run never replaces the answer of a newer one', async () => {
   assert.deepEqual(tab().res, { ms: 2 });
   assert.equal(tab().busy, '');
 });
+
+test('a single-file package change saves what was typed, then takes the text the server wrote', async () => {
+  const calls = [];
+  let saves = true;
+  globalThis.fetch = async (path, init) => {
+    const method = init?.method || 'GET';
+    if (method === 'PUT' && path.endsWith('/file')) {
+      if (!saves) return new Response(JSON.stringify({ error: 'disk full' }), { status: 500 });
+      calls.push(`save ${JSON.parse(init.body).content}`);
+    }
+    if (method === 'POST' && path.endsWith('/packages')) {
+      calls.push(`add while busy with ${S.pkgBusy}`);
+      return new Response(JSON.stringify({ packages: [], version: '1.0.0', restoreMs: 10 }));
+    }
+    return new Response('{}');
+  };
+  const { S, addPackage, registerBufferReader, registerBufferReloader } = await import(new URL('js/store.js', root));
+  registerBufferReader(() => 'typed');
+  registerBufferReloader(async (path) => { calls.push(`reload ${path}`); });
+  Object.assign(S, { project: 'one', singleFile: true, dirty: { 'Program.cs': true }, pkgBusy: null });
+
+  await addPackage('Humanizer');
+  assert.deepEqual(calls, ['save typed', 'add while busy with Humanizer', 'reload Program.cs']);
+
+  calls.length = 0;
+  saves = false;
+  S.dirty = { 'Program.cs': true };
+  await addPackage('Dapper');
+  assert.deepEqual(calls, []); // the server would rewrite a file without the typed text
+  assert.equal(S.pkgBusy, null);
+  S.singleFile = false;
+});

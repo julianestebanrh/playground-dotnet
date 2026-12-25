@@ -44,11 +44,22 @@ public static class Templates
             new Dictionary<string, string> { ["Program.cs"] = EfServerProgram("SQL Server"), ["Models.cs"] = EfModels, ["ShopContext.cs"] = EfContext("options.UseSqlServer(Pg.Connection())") },
             [new("Microsoft.EntityFrameworkCore.SqlServer", true)], "sqlserver"),
 
+        new("single", "Single file", "One Program.cs with #:package directives, the way dotnet run Program.cs takes it. .NET 10 or later.", "file", ["console", ".net 10"],
+            new Dictionary<string, string> { ["Program.cs"] = SingleFile }, []),
+
         new("blank", "Blank", "An empty Program.cs.", "file", ["console"],
             new Dictionary<string, string> { ["Program.cs"] = "Console.WriteLine(\"Hello!\");\n" }, []),
     ];
 
     // ───────────────────────────────────────────────────────────────────────────────
+
+    const string SingleFile = """
+        // A .NET file-based app: this one file is the whole project. From a terminal: dotnet run Program.cs
+        // NuGet packages go at the top, as in #:package Humanizer@2.14.1 (the Packages panel writes them for you).
+        var numbers = Enumerable.Range(1, 10).ToArray();
+        numbers.Where(n => n % 2 == 0).Dump("Even numbers");
+
+        """;
 
     const string Hello = """
         // Welcome to Playground .NET ✨   Press ▶ Run  (Ctrl/⌘ + Enter)

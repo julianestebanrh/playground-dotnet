@@ -73,6 +73,7 @@ public static class Endpoints
             info = projects.Get(name),
             files = projects.Files(name),
             packages = projects.Packages(name),
+            singleFile = ProjectService.IsSingleFile(projects.Dir(name)),
             running = runner.IsRunning(name),
         });
 
@@ -148,8 +149,8 @@ public static class Endpoints
             var info = projects.Get(name);
             var dir = projects.Dir(name);
             await runner.StopWarmAsync(name);
-            var csprojPath = Path.Combine(dir, ProjectService.CsprojName);
-            var before = await File.ReadAllTextAsync(csprojPath, ct);
+            var source = ProjectService.BuildFile(dir); // where the package list lives
+            var before = await File.ReadAllTextAsync(source, ct);
 
             var version = r.Version;
             if (string.IsNullOrWhiteSpace(version))
@@ -165,10 +166,10 @@ public static class Endpoints
             var sdk = sdks.Resolve(info.Sdk);
             var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
             var sw = Stopwatch.StartNew();
-            var (code, output) = await Proc.Capture(sdk.Dotnet, ["restore", csprojPath, "--nologo", "-v", "q", "-p:NuGetAudit=false"], dir, env, TimeSpan.FromMinutes(3), ct);
+            var (code, output) = await Proc.Capture(sdk.Dotnet, ProjectService.RestoreArgs(dir), dir, env, TimeSpan.FromMinutes(3), ct);
             if (code != 0)
             {
-                await File.WriteAllTextAsync(csprojPath, before, ct);
+                await File.WriteAllTextAsync(source, before, ct);
                 projects.EnsureKit(dir);
                 var lines = output.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)).Take(4);
                 throw new ApiException(422, "Restore failed: " + string.Join(" ", lines.Select(l => l.Contains(": error ") ? l[(l.IndexOf(": error ") + 2)..] : l)));

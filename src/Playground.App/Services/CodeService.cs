@@ -168,17 +168,20 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
     async Task<RefSet?> EnsureRefsAsync(Ctx ctx, CancellationToken ct)
     {
         var dir = projects.Dir(ctx.Name);
-        var csproj = Path.Combine(dir, ProjectService.CsprojName);
-        if (!File.Exists(csproj)) return null;
+        if (!File.Exists(ProjectService.BuildFile(dir))) return null;
         var info = projects.Get(ctx.Name);
         var sdk = sdks.Resolve(info.Sdk);
-        var assets = Path.Combine(dir, "obj", "project.assets.json");
-        var inputs = $"{sdk.Version}|{File.GetLastWriteTimeUtc(csproj).Ticks}";
 
         Task<RefSet?> task;
         lock (ctx)
         {
             if (ctx.Removing) return null;
+            // A file-based app is defined by the managed props, brought up to date with the "#:" lines here.
+            // Under the lock, so that nothing is written into a project that is being deleted.
+            if (ProjectService.IsSingleFile(dir)) projects.EnsureKit(dir);
+            var definition = ProjectService.DefinitionFile(dir);
+            var assets = ProjectService.AssetsFile(dir, sdk.Major);
+            var inputs = $"{sdk.Version}|{File.GetLastWriteTimeUtc(definition).Ticks}";
             var key = CacheKey(inputs, assets); // read under the lock: a load that restores moves ctx.Key to it
             // The assets file a running restore writes is that load's own doing: no reason to start another one.
             if (ctx.Restoring && ctx.Loading is { IsCompleted: false } && ctx.Key.StartsWith(inputs + "|", StringComparison.Ordinal)) key = ctx.Key;
@@ -188,8 +191,8 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
             else
             {
                 ctx.Key = key;
-                ctx.Restoring = !File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(csproj);
-                ctx.Loading = task = LoadRefsAsync(ctx, key, inputs, ctx.Restoring, dir, csproj, assets, sdk, ctx.LoadStop.Token);
+                ctx.Restoring = !File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(definition);
+                ctx.Loading = task = LoadRefsAsync(ctx, key, inputs, ctx.Restoring, dir, assets, sdk, ctx.LoadStop.Token);
                 ctx.Loads = Task.WhenAll(ctx.Loads, task);
             }
         }
@@ -198,7 +201,7 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
 
     static string CacheKey(string inputs, string assets) => $"{inputs}|{(File.Exists(assets) ? File.GetLastWriteTimeUtc(assets).Ticks : 0)}";
 
-    async Task<RefSet?> LoadRefsAsync(Ctx ctx, string key, string inputs, bool restore, string dir, string csproj, string assets, SdkInfo sdk, CancellationToken stop)
+    async Task<RefSet?> LoadRefsAsync(Ctx ctx, string key, string inputs, bool restore, string dir, string assets, SdkInfo sdk, CancellationToken stop)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(LoadTimeout);
@@ -219,14 +222,19 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
             var cacheKey = key; // what the result is kept under
             if (restore)
             {
-                var (rc, _) = await Dotnet(["restore", csproj, "--nologo", "-v", "q", "-p:NuGetAudit=false"], TimeSpan.FromMinutes(5));
+                var (rc, _) = await Dotnet(ProjectService.RestoreArgs(dir), TimeSpan.FromMinutes(5));
                 if (rc != 0) { ctx.Error = "restore failed"; ctx.FailedAt = DateTime.UtcNow; return null; }
                 cacheKey = CacheKey(inputs, assets); // read now, so that a change made while msbuild runs is still noticed
             }
 
+            var single = ProjectService.IsSingleFile(dir);
+            // "dotnet msbuild" cannot read a file-based app; "dotnet build" can run the same targets on it.
+            string[] evaluate = single
+                ? ["build", .. ProjectService.BuildFileArgs(dir), "--no-restore"]
+                : ["msbuild", .. ProjectService.BuildFileArgs(dir), "-nologo"];
             var (code, output) = await Dotnet(
             [
-                "msbuild", csproj, "-nologo", "-t:ResolveAssemblyReferences;FindReferenceAssembliesForReferences",
+                .. evaluate, "-t:ResolveAssemblyReferences;FindReferenceAssembliesForReferences",
                 "-getItem:ReferencePathWithRefAssemblies", "-getItem:Using",
                 "-getProperty:LangVersion", "-getProperty:DefineConstants", "-getProperty:Nullable", "-getProperty:OutputType", "-getProperty:AllowUnsafeBlocks",
             ], TimeSpan.FromMinutes(2));
@@ -268,6 +276,7 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
             var kind = Prop("OutputType") is "Library" ? OutputKind.DynamicallyLinkedLibrary : OutputKind.ConsoleApplication;
 
             var parse = new CSharpParseOptions(lang, DocumentationMode.Parse, SourceCodeKind.Regular, constants);
+            if (single) parse = parse.WithFeatures([new("FileBasedProgram", "true")]); // else "#:" lines are errors
             var options = new CSharpCompilationOptions(kind, nullableContextOptions: nullable,
                 allowUnsafe: string.Equals(Prop("AllowUnsafeBlocks"), "true", StringComparison.OrdinalIgnoreCase));
 
@@ -360,6 +369,8 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
     static IEnumerable<string> CsFiles(string dir)
     {
         foreach (var f in Directory.EnumerateFiles(Path.Combine(dir, ".pg"), "*.cs", SearchOption.TopDirectoryOnly)) yield return ".pg/" + Path.GetFileName(f);
+        // A file-based app compiles its entry file only, whatever else was left in the folder.
+        if (ProjectService.IsSingleFile(dir)) { yield return FileApp.Entry; yield break; }
         foreach (var rel in Walk(dir, "")) yield return rel;
 
         static IEnumerable<string> Walk(string current, string rel)

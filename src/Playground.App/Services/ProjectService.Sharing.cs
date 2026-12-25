@@ -64,7 +64,7 @@ public sealed partial class ProjectService
         {
             using var zip = ZipFile.OpenRead(zipPath);
             if (zip.Entries.Count > MaxImportEntries) throw TooLarge();
-            if (zip.GetEntry(CsprojName) is null)
+            if (zip.GetEntry(CsprojName) is null && (zip.GetEntry(FileApp.Entry) is null || zip.GetEntry(MetaName) is null))
                 throw new ApiException(400, $"Not a playground export: {CsprojName} is missing at the top of the zip.");
 
             var name = Regex.Replace(Path.GetFileNameWithoutExtension(zipPath), @"[^A-Za-z0-9 _.\-]", "").Trim().Trim('.');
@@ -126,16 +126,19 @@ public sealed partial class ProjectService
         info.Connections = [];
         if (info.Config is not ("Release" or "Debug")) info.Config = "Release";
         info.Created = DateTime.UtcNow;
-        if (sdks.Find(info.Sdk) is null && sdks.Default() is { } sdk)
+        var single = IsSingleFile(dir);
+        var usable = sdks.Default();
+        if (single && !(usable?.Major >= FileApp.MinSdk)) usable = sdks.Installed().FirstOrDefault(s => s.Major >= FileApp.MinSdk);
+        var named = sdks.Find(info.Sdk);
+        if ((named is null || (single && named.Major < FileApp.MinSdk)) && usable is { } sdk)
         {
             info.Sdk = sdk.Version;
             info.Tfm = $"net{sdk.Major}.0";
-            SetCsprojProperty(dir, "TargetFramework", info.Tfm);
+            if (!single) SetCsprojProperty(dir, "TargetFramework", info.Tfm);
             WriteGlobalJson(dir, sdk);
         }
         Save(info);
-        SetCsprojProperty(dir, "AssemblyName", AssemblyIdentifier(name));
-        SetCsprojProperty(dir, "RootNamespace", AssemblyIdentifier(name));
+        SetAssemblyName(dir, name);
         EnsureKit(dir);
         return info;
     }

@@ -11,7 +11,7 @@ export function freshRun() {
 export const S = {
   ready: false, error: null,
   platform: 'mac', desktop: false, home: '', os: '', cores: 0, sdks: [], defaultSdk: null, templates: [], projects: [],
-  project: null, info: null, files: [], packages: [],
+  project: null, info: null, files: [], packages: [], singleFile: false,
   tabs: [], active: null, dirty: {},
   view: prefs.get('pg.view', 'files'), sidebarOpen: prefs.get('pg.sidebarOpen', true),
   sidebarW: prefs.get('pg.sidebarW', 300), bottomH: prefs.get('pg.bottomH', 320),
@@ -122,7 +122,7 @@ export async function openProject(name) {
     }
     const active = tabs.find((t) => t.id === saved?.active)?.id || tabs[0]?.id || null;
     prefs.set('pg.last', name);
-    set({ project: name, info: p.info, files: p.files, packages: p.packages, tabs, active, dirty: {}, run: freshRun(), history, baseline });
+    set({ project: name, info: p.info, files: p.files, packages: p.packages, singleFile: !!p.singleFile, tabs, active, dirty: {}, run: freshRun(), history, baseline });
     persistTabs();
     refreshConnections();
   } catch (e) { fail(e); }
@@ -135,7 +135,7 @@ function persistTabs() { if (S.project) prefs.set(`pg.tabs.${S.project}`, { tabs
 export async function reloadProject() {
   if (!S.project) return;
   const p = await api.get(`/api/projects/${enc(S.project)}`);
-  set({ info: p.info, files: p.files, packages: p.packages });
+  set({ info: p.info, files: p.files, packages: p.packages, singleFile: !!p.singleFile });
 }
 
 export async function createProject({ name, template, sdk }) {
@@ -157,7 +157,7 @@ export async function deleteProject(name) {
     await refreshProjects();
     if (S.project === name) {
       prefs.set('pg.last', null);
-      set({ project: null, info: null, files: [], packages: [], tabs: [], active: null, run: freshRun(), history: [] });
+      set({ project: null, info: null, files: [], packages: [], singleFile: false, tabs: [], active: null, run: freshRun(), history: [] });
       if (S.projects[0]) await openProject(S.projects[0].name);
     }
     toast(`Deleted “${name}”`);
@@ -275,6 +275,12 @@ export async function closeTab(id) {
 // Editor buffers live in Monaco models; the editor registers a reader so saves always use the latest text.
 let readBuffer = () => null;
 export const registerBufferReader = (fn) => { readBuffer = fn; };
+let reloadBuffer = async () => {};
+export const registerBufferReloader = (fn) => { reloadBuffer = fn; };
+
+// The whole of a single-file project. Its "#:" lines are its packages.
+const ENTRY = 'Program.cs';
+let savedDirectives = '';
 
 const saveTimers = {};
 export function markDirty(path) {
@@ -291,6 +297,10 @@ export async function saveFile(path) {
     await api.put(`/api/projects/${enc(S.project)}/file`, { path, content });
     delete S.dirty[path];
     notify();
+    if (S.singleFile && path === ENTRY && !S.pkgBusy) {
+      const directives = `${S.project}\n${content.match(/^[ \t]*#:.*$/gm)?.join('\n') || ''}`;
+      if (directives !== savedDirectives) { savedDirectives = directives; await reloadProject(); } // a package typed by hand
+    }
   } catch (e) { fail(e); }
 }
 export async function saveAll() { await Promise.all(Object.keys(S.dirty).map(saveFile)); }
@@ -327,19 +337,34 @@ export async function renameFile(path) {
 }
 
 // ───────────── packages ─────────────
-export async function addPackage(id, version) {
-  if (S.pkgBusy) return; // one at a time: each install rewrites and restores the same project file
+// In a single-file project the server rewrites Program.cs: what was typed is saved first, the editor is read-only
+// meanwhile (pkgBusy), and then takes the server's text, which after a failed install is the one from before.
+async function changePackages(busy, change) {
+  if (S.pkgBusy) return; // one at a time: each change rewrites and restores the same project file
+  const project = S.project, single = S.singleFile;
+  set({ pkgBusy: busy });
   try {
-    set({ pkgBusy: id });
-    const r = await api.post(`/api/projects/${enc(S.project)}/packages`, { id, version });
-    set({ packages: r.packages, pkgBusy: null });
+    if (single && S.dirty[ENTRY]) {
+      await saveFile(ENTRY);
+      if (S.dirty[ENTRY]) return; // not saved: rewriting the file now would lose it
+    }
+    try { await change(project); }
+    finally { if (single && S.project === project) await reloadBuffer(ENTRY); }
     reloadProject();
+  } catch (e) { fail(e); } finally { set({ pkgBusy: null }); }
+}
+export async function addPackage(id, version) {
+  await changePackages(id, async (project) => {
+    const r = await api.post(`/api/projects/${enc(project)}/packages`, { id, version });
+    set({ packages: r.packages });
     toast(`Added ${id} ${r.version} · restored in ${(r.restoreMs / 1000).toFixed(1)}s`, 'ok');
-  } catch (e) { set({ pkgBusy: null }); fail(e); }
+  });
 }
 export async function removePackage(id) {
-  if (S.pkgBusy) return;
-  try { set({ packages: await api.del(`/api/projects/${enc(S.project)}/packages/${enc(id)}`) }); reloadProject(); toast(`Removed ${id}`); } catch (e) { fail(e); }
+  await changePackages(id, async (project) => {
+    set({ packages: await api.del(`/api/projects/${enc(project)}/packages/${enc(id)}`) });
+    toast(`Removed ${id}`);
+  });
 }
 
 // ───────────── SDKs ─────────────

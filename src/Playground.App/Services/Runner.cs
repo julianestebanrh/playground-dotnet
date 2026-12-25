@@ -323,7 +323,8 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
         var (project, _, dir, config, sdk, env, dll) = plan;
         projects.EnsureKit(dir);
 
-        var csproj = Path.Combine(dir, ProjectService.CsprojName);
+        var single = ProjectService.IsSingleFile(dir);
+        var definition = ProjectService.DefinitionFile(dir);
         var outDir = Path.GetDirectoryName(dll)!;
         var hashFile = Path.Combine(dir, ".pg", "build.hash");
         var stamp = config + "|" + ComputeHash(dir, config, sdk.Version);
@@ -366,14 +367,14 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
         if (!cached)
         {
             // 1. restore, only when the project file is newer than the last restore
-            var assets = Path.Combine(dir, "obj", "project.assets.json");
-            if (!File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(csproj))
+            var assets = ProjectService.AssetsFile(dir, sdk.Major);
+            if (!File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(definition))
             {
                 run.Post(new { t = "phase", name = "restore", state = "start" });
                 var sw = Stopwatch.StartNew();
                 var rlines = new LineSplitter(Diagnose);
                 var code = await Proc.Stream(
-                    Proc.Info(sdk.Dotnet, ["restore", csproj, "--nologo", "-v", "q", "-p:NuGetAudit=false"], dir, env),
+                    Proc.Info(sdk.Dotnet, ProjectService.RestoreArgs(dir), dir, env),
                     (s, _) => rlines.Append(s), ct, TimeSpan.FromMinutes(5));
                 rlines.Flush();
                 restoreMs = sw.ElapsedMilliseconds;
@@ -389,8 +390,9 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
             var bcode = await Proc.Stream(
                 Proc.Info(sdk.Dotnet,
                 [
-                    "build", csproj, "-c", config, "--no-restore", "--no-incremental", "-o", outDir, "--nologo", "-v", "q",
-                    "-clp:NoSummary;ForceNoAlign", "-p:GenerateFullPaths=true", "-p:ProduceReferenceAssembly=false",
+                    "build", .. ProjectService.BuildFileArgs(dir), "-c", config, "--no-restore", "--no-incremental", "-o", outDir, "--nologo", "-v", "q",
+                    // SDK 10.0.100 takes "-clp" on a file-based app for a project file.
+                    .. single ? Array.Empty<string>() : ["-clp:NoSummary;ForceNoAlign"], "-p:GenerateFullPaths=true", "-p:ProduceReferenceAssembly=false",
                     "-p:UseSharedCompilation=true", "-p:TreatWarningsAsErrors=false", "-p:NuGetAudit=false",
                 ], dir, env),
                 (s, _) => blines.Append(s), ct, TimeSpan.FromMinutes(5));
