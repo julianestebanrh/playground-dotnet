@@ -29,6 +29,9 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     public const string CsprojName = "app.csproj";
     const string MetaName = "playground.json";
 
+    // Held while a project's source of packages is read and rewritten: the editor, the package list and an undo share it.
+    readonly Lock projectFiles = new();
+
     static readonly HashSet<string> TextExt = new(StringComparer.OrdinalIgnoreCase)
         { ".cs", ".csproj", ".json", ".md", ".txt", ".sql", ".xml", ".props", ".targets", ".razor", ".cshtml", ".html", ".css", ".js", ".yml", ".yaml", ".config", ".csx", ".http" };
 
@@ -308,7 +311,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         var f = FilePath(name, rel);
         if (!File.Exists(f)) RefuseSecondSource(Dir(name), f);
         Directory.CreateDirectory(Path.GetDirectoryName(f)!);
-        File.WriteAllText(f, content.Replace("\r\n", "\n"), new UTF8Encoding(false));
+        lock (projectFiles) File.WriteAllText(f, content.Replace("\r\n", "\n"), new UTF8Encoding(false));
         File.SetLastWriteTimeUtc(Path.Combine(Dir(name), MetaName), DateTime.UtcNow);
     }
 
@@ -430,8 +433,9 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     XDocument LoadCsproj(string dir) => XDocument.Load(Path.Combine(dir, CsprojName), LoadOptions.PreserveWhitespace);
 
-    static void SetCsprojProperty(string dir, string prop, string value)
+    void SetCsprojProperty(string dir, string prop, string value)
     {
+        using var held = projectFiles.EnterScope();
         var path = Path.Combine(dir, CsprojName);
         var doc = XDocument.Load(path, LoadOptions.PreserveWhitespace);
         var group = doc.Root!.Elements("PropertyGroup").First();
@@ -463,6 +467,27 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         doc.Save(writer);
     }
 
+    /// <summary>Leaves a reference without a version, single-file or csproj.</summary>
+    void RemoveVersion(string name, string id)
+    {
+        using var held = projectFiles.EnterScope();
+        var dir = Dir(name);
+        if (IsSingleFile(dir))
+        {
+            var lines = File.ReadAllText(Path.Combine(dir, FileApp.Entry)).Split('\n');
+            var tried = Array.FindIndex(lines, l => l.TrimStart().StartsWith($"#:package {id}@", StringComparison.OrdinalIgnoreCase));
+            if (tried < 0) return;
+            lines[tried] = lines[tried][..lines[tried].IndexOf('@')];
+            Write(name, FileApp.Entry, string.Join('\n', lines));
+            return;
+        }
+        var doc = LoadCsproj(dir);
+        foreach (var reference in doc.Descendants("PackageReference")
+                     .Where(e => string.Equals((string?)e.Attribute("Include"), id, StringComparison.OrdinalIgnoreCase)))
+            reference.SetAttributeValue("Version", null);
+        SaveCsproj(doc, dir);
+    }
+
     public List<PackageRef> Packages(string name) => PackagesIn(Dir(name));
 
     List<PackageRef> PackagesIn(string dir)
@@ -476,6 +501,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     public void SetPackage(string name, string id, string version)
     {
+        using var held = projectFiles.EnterScope();
         if (!NuGetService.IdRx().IsMatch(id)) throw new ApiException(400, "Invalid package id.");
         if (!Regex.IsMatch(version, @"^[0-9A-Za-z.\-+*\[\](), ]{1,64}$")) throw new ApiException(400, "Invalid version.");
         var dir = Dir(name);
@@ -504,6 +530,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     public void RemovePackage(string name, string id)
     {
+        using var held = projectFiles.EnterScope();
         var dir = Dir(name);
         if (IsSingleFile(dir))
         {

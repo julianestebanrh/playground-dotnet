@@ -59,27 +59,21 @@ public sealed class AddPackageTests : IDisposable
         var (name, file) = await New("hello");
         var before = File.ReadAllText(file);
         using var gone = new CancellationTokenSource(); // the request of a client that goes away
-        var add = Add(name, "999.0.0", gone.Token);
-        await UntilWritten(file, "999.0.0", add);
-        gone.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => add);
+        projects.Restoring = gone.Cancel;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Add(name, "999.0.0", gone.Token));
         Assert.Equal(before, File.ReadAllText(file));
     }
 
-    /// <summary>Waits until an add that is running has written its version, which is when its restore starts.</summary>
-    static async Task UntilWritten(string file, string version, Task add)
+    /// <summary>Runs the action once, while the next add is between writing its reference and restoring it.</summary>
+    void WhileRestoring(Action action)
     {
-        while (!Read(file).Contains(version))
+        var done = false;
+        projects.Restoring = () =>
         {
-            Assert.False(add.IsCompleted, "the add ended before its restore could be interrupted");
-            await Task.Delay(10);
-        }
-
-        static string Read(string file)
-        {
-            try { return File.ReadAllText(file); }
-            catch (IOException) { return ""; } // being written, on Windows
-        }
+            if (done) return;
+            done = true;
+            action();
+        };
     }
 
     [Theory]
@@ -88,11 +82,10 @@ public sealed class AddPackageTests : IDisposable
     public async Task A_refused_add_does_not_take_one_made_meanwhile_with_it(string refusedVersion)
     {
         var (name, file) = await New("hello");
-        var refused = Add(name, refusedVersion);
-        await UntilWritten(file, refusedVersion, refused);
-        var other = projects.AddPackageAsync(name, "Newtonsoft.Json", "13.0.3", CancellationToken.None);
-        await Assert.ThrowsAsync<ApiException>(() => refused);
-        await other;
+        Task<AddedPackage>? other = null;
+        WhileRestoring(() => other = projects.AddPackageAsync(name, "Newtonsoft.Json", "13.0.3", CancellationToken.None));
+        await Assert.ThrowsAsync<ApiException>(() => Add(name, refusedVersion));
+        await other!;
         Assert.Equal([new PackageRef("Newtonsoft.Json", "13.0.3")], projects.Packages(name));
     }
 
@@ -106,11 +99,9 @@ public sealed class AddPackageTests : IDisposable
         var (name, file) = await New(template);
         // Ids are not case sensitive, and the reference keeps the casing it was written with.
         if (had is not null) await projects.AddPackageAsync(name, Id.ToLowerInvariant(), had, CancellationToken.None);
-        var add = Add(name, "999.0.0");
-        await UntilWritten(file, "999.0.0", add);
         var edit = template == "single" ? "// typed while restoring" : "<!-- typed while restoring -->";
-        File.AppendAllText(file, edit + "\n");
-        await Assert.ThrowsAsync<ApiException>(() => add);
+        WhileRestoring(() => File.AppendAllText(file, edit + "\n"));
+        await Assert.ThrowsAsync<ApiException>(() => Add(name, "999.0.0"));
         Assert.Contains(edit, File.ReadAllText(file));
         Assert.Equal(had is null ? [] : [had], projects.Packages(name).Select(p => p.Version));
     }
@@ -171,6 +162,33 @@ public sealed class AddPackageTests : IDisposable
         var (name, file) = await New("hello");
         await Add(name, version);
         Assert.Contains(version, File.ReadAllText(file));
+    }
+
+    [Theory]
+    [InlineData("hello")]
+    [InlineData("single")]
+    public async Task Undoing_keeps_a_reference_that_had_no_version_without_one(string template)
+    {
+        var (name, file) = await New(template);
+        var single = template == "single";
+        var text = File.ReadAllText(file);
+        File.WriteAllText(file, single
+            ? $"#:package {Id}\n{text}"
+            : text.Replace("</Project>", $"  <ItemGroup>\n    <PackageReference Include=\"{Id}\" />\n  </ItemGroup>\n</Project>"));
+        WhileRestoring(() => File.AppendAllText(file, single ? "// typed while restoring\n" : "<!-- typed while restoring -->\n"));
+        await Assert.ThrowsAsync<ApiException>(() => Add(name, "999.0.0"));
+        Assert.Contains(new PackageRef(Id, ""), projects.Packages(name));
+        Assert.DoesNotContain("999.0.0", File.ReadAllText(file));
+    }
+
+    [Fact] // the undo cannot read a half-typed file: the caller must still learn why the package was refused
+    public async Task A_failed_undo_does_not_replace_the_reason_the_add_failed()
+    {
+        var (name, file) = await New("hello");
+        WhileRestoring(() => File.WriteAllText(file, "<Project"));
+        var ex = await Assert.ThrowsAsync<ApiException>(() => Add(name, "999.0.0"));
+        Assert.Equal(422, ex.Status);
+        Assert.StartsWith("Restore failed: ", ex.Message);
     }
 
     [Fact]

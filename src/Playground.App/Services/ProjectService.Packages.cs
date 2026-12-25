@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using System.Xml;
 using Playground.App.Core;
 
 namespace Playground.App.Services;
@@ -14,6 +15,9 @@ public sealed partial class ProjectService
 
     // Adds to one project wait their turn: a restore sees, and judges, only its own package.
     readonly ConcurrentDictionary<string, SemaphoreSlim> adding = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>For tests: runs when the new reference is written and its restore is about to start.</summary>
+    internal Action? Restoring;
 
     /// <summary>The major version a package of the .NET family should stay on for this project, or null for any.</summary>
     public static int? AlignedMajor(string packageId, ProjectInfo info) =>
@@ -48,6 +52,7 @@ public sealed partial class ProjectService
                 // Validate right away so a typo or an incompatible package never leaves the project broken.
                 var sdk = sdks.Resolve(info.Sdk);
                 var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
+                Restoring?.Invoke();
                 var sw = Stopwatch.StartNew();
                 var (code, output) = await Proc.Capture(sdk.Dotnet, RestoreArgs(dir), dir, env, TimeSpan.FromMinutes(3), ct);
                 if (code != 0)
@@ -68,19 +73,36 @@ public sealed partial class ProjectService
                 // Whatever stopped it, a client that went away included: undone without its token, which is cancelled by then.
                 if (!added)
                 {
-                    // The old file only when nobody touched it since; otherwise just this reference, to keep the other changes.
-                    if ((await File.ReadAllBytesAsync(source, CancellationToken.None)).AsSpan().SequenceEqual(written))
-                        await File.WriteAllBytesAsync(source, before, CancellationToken.None);
-                    else if (Packages(name).Any(p => p.Id.Equals(id, StringComparison.OrdinalIgnoreCase) && p.Version == version))
+                    try
                     {
-                        if (previous is null) RemovePackage(name, id);
-                        else if (previous.Length > 0) SetPackage(name, id, previous);
+                        Undo(name, source, written, before, new PackageRef(id, version), previous);
+                        EnsureKit(dir);
                     }
-                    EnsureKit(dir);
+                    // The project may be gone or half typed by now: that must not replace the reason the add failed.
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or XmlException or ApiException)
+                    {
+                        Console.Error.WriteLine($"Could not undo adding {id} {version} to {name}: {ex.Message}");
+                    }
                 }
             }
         }
         finally { gate.Release(); }
+    }
+
+    /// <summary>Puts the old file back when nobody touched it since; otherwise only takes back this reference.</summary>
+    /// <param name="previous">The version referenced before, empty for a reference without one, null for no reference.</param>
+    void Undo(string name, string source, byte[] written, byte[] before, PackageRef tried, string? previous)
+    {
+        lock (projectFiles) // no save or removal can land between the comparison and the write
+        {
+            if (File.ReadAllBytes(source).AsSpan().SequenceEqual(written)) File.WriteAllBytes(source, before);
+            else if (Packages(name).Any(p => p.Id.Equals(tried.Id, StringComparison.OrdinalIgnoreCase) && p.Version == tried.Version))
+            {
+                if (previous is null) RemovePackage(name, tried.Id);
+                else if (previous.Length > 0) SetPackage(name, tried.Id, previous);
+                else RemoveVersion(name, tried.Id);
+            }
+        }
     }
 
     /// <summary>Whether the restore installed another version of the package than the one asked for (NU1603).</summary>
