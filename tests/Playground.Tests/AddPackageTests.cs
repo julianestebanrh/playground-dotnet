@@ -104,14 +104,15 @@ public sealed class AddPackageTests : IDisposable
     public async Task Undoing_a_refused_add_keeps_what_was_edited_meanwhile(string template, string? had)
     {
         var (name, file) = await New(template);
-        if (had is not null) await Add(name, had);
+        // Ids are not case sensitive, and the reference keeps the casing it was written with.
+        if (had is not null) await projects.AddPackageAsync(name, Id.ToLowerInvariant(), had, CancellationToken.None);
         var add = Add(name, "999.0.0");
         await UntilWritten(file, "999.0.0", add);
         var edit = template == "single" ? "// typed while restoring" : "<!-- typed while restoring -->";
         File.AppendAllText(file, edit + "\n");
         await Assert.ThrowsAsync<ApiException>(() => add);
         Assert.Contains(edit, File.ReadAllText(file));
-        Assert.Equal(had is null ? [] : [new PackageRef(Id, had)], projects.Packages(name));
+        Assert.Equal(had is null ? [] : [had], projects.Packages(name).Select(p => p.Version));
     }
 
     [Theory]

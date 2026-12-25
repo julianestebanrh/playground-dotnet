@@ -71,7 +71,7 @@ public sealed partial class ProjectService
                     // The old file only when nobody touched it since; otherwise just this reference, to keep the other changes.
                     if ((await File.ReadAllBytesAsync(source, CancellationToken.None)).AsSpan().SequenceEqual(written))
                         await File.WriteAllBytesAsync(source, before, CancellationToken.None);
-                    else if (Packages(name).Contains(new PackageRef(id, version)))
+                    else if (Packages(name).Any(p => p.Id.Equals(id, StringComparison.OrdinalIgnoreCase) && p.Version == version))
                     {
                         if (previous is null) RemovePackage(name, id);
                         else if (previous.Length > 0) SetPackage(name, id, previous);
