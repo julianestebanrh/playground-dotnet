@@ -171,4 +171,15 @@ public sealed class AddPackageTests : IDisposable
         await Add(name, version);
         Assert.Contains(version, File.ReadAllText(file));
     }
+
+    [Fact]
+    public async Task A_UTF_16_project_file_stays_UTF_16()
+    {
+        var (name, file) = await New("hello");
+        File.WriteAllText(file, File.ReadAllText(file).ReplaceLineEndings("\r\n"), System.Text.Encoding.Unicode);
+        projects.SetPackage(name, Id, "2.14.1");
+        Assert.True(File.ReadAllBytes(file).AsSpan().StartsWith(System.Text.Encoding.Unicode.Preamble));
+        var text = File.ReadAllText(file);
+        Assert.Equal(text.ReplaceLineEndings("\r\n"), text);
+    }
 }

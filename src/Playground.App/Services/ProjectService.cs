@@ -441,16 +441,22 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         SaveCsproj(doc, dir);
     }
 
-    /// <summary>Writes the project file back in its own format: its line endings, and no BOM or XML declaration it did not have.</summary>
+    /// <summary>Writes the project file back in its own format: its encoding and line endings, and no BOM or XML declaration it did not have.</summary>
     static void SaveCsproj(XDocument doc, string dir)
     {
         var path = Path.Combine(dir, CsprojName);
-        var current = File.ReadAllBytes(path).AsSpan();
+        string current;
+        Encoding encoding;
+        using (var reader = new StreamReader(path, new UTF8Encoding(false))) // a BOM, if there is one, names the encoding
+        {
+            current = reader.ReadToEnd();
+            encoding = reader.CurrentEncoding;
+        }
         var settings = new XmlWriterSettings
         {
-            Encoding = new UTF8Encoding(current.StartsWith(Encoding.UTF8.Preamble)),
+            Encoding = encoding,
             OmitXmlDeclaration = doc.Declaration is null,
-            NewLineChars = current.IndexOf("\r\n"u8) >= 0 ? "\r\n" : "\n",
+            NewLineChars = current.Contains("\r\n") ? "\r\n" : "\n",
             Indent = true, // what XDocument.Save(path) did: only elements without whitespace of their own are indented
         };
         using var writer = XmlWriter.Create(path, settings);
