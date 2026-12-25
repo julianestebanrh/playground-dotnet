@@ -85,7 +85,7 @@ var cs = Pg.Connection("name");                                 // connection st
 - The runner builds with `dotnet build --no-restore` into `.pg/bin/<config>` and caches by content hash, so unchanged code re-runs in well under a second.
 - Your program prints metric lines on a private channel; the host parses them into the UI. Nothing is injected into your process besides the `.pg/*.cs` files in your own project.
 - IntelliSense runs in-process: `dotnet msbuild -getItem:ReferencePathWithRefAssemblies` (with the project's pinned SDK) gives the exact reference assemblies, language version and implicit usings, which feed a Roslyn workspace together with your files and the editor buffer. It is cached until `app.csproj`, the restore output or the SDK changes, never executes your code, and idle workspaces are dropped after 8 minutes. Endpoints: `POST /api/projects/{name}/code/{open|complete|resolve|hover|signature|format|fixes|diagnostics}`.
-- In `src/Playground.App`, `Api/Endpoints.cs` composes the routes and each area has its own `Api/Endpoints.<Area>.cs`. `CodeService` is split the same way: `Services/CodeService.cs` keeps the per-project workspaces and their lifetime, and each concern lives in `Services/CodeService.<Concern>.cs`.
+- In `src/Playground.App`, `Api/Endpoints.cs` composes the routes and each area has its own `Api/Endpoints.<Area>.cs`. `CodeService` is split the same way: `Services/CodeService.cs` keeps the per-project contexts and their lifetime, and each concern lives in `Services/CodeService.<Concern>.cs` (the Roslyn workspace is built in `CodeService.Workspace.cs`).
 - The UI is vanilla ES modules (Preact + htm vendored) and Monaco, both bundled: **no build step and no internet needed** to start the app.
 
 ## Security model
