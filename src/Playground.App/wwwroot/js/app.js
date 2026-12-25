@@ -1,14 +1,14 @@
 // Application shell: top bar, rail, sidebar, editor area, bottom panel, status bar.
 import { html, icon, cx, useState, useEffect, useRef, fileIcon, fmtMs } from './ui.js';
 import {
-  S, set, notify, useStore, run, stop, setView, setConfig, setSdk, openProject, activateTab, closeTab, setBottom, setBottomH, setSidebarW, toggleTheme, revealProject, saveFile,
+  S, set, notify, useStore, run, stop, setView, setConfig, setSdk, openProject, activateTab, closeTab, setBottom, setBottomH, setSidebarW, toggleTheme, revealProject, saveAndRun, setRunOnSave,
 } from './store.js';
 import { EditorView } from './editor.js';
 import { SqlConsole } from './sqlconsole.js';
 import { OutputPanel, MetricsPanel, QueriesPanel, TablesPanel, ProblemsPanel } from './panels.js';
 import { FilesView, ProjectsView, PackagesView, DatabasesView, SdksView } from './views.js';
 import { Dialogs, TemplateGrid } from './dialogs.js';
-import { Dropdown } from './widgets.js';
+import { Dropdown, Switch } from './widgets.js';
 import { createProject } from './store.js';
 
 const mod = () => (S.platform === 'mac' ? '⌘' : 'Ctrl');
@@ -42,6 +42,8 @@ function Topbar() {
       </div>`}
 
     <div class="grow"></div>
+    ${info && html`<label class="row t2" style="font-size:12px;cursor:pointer" title=${`Also run when you save with ${mod()}S`}>
+      <${Switch} on=${S.runOnSave} onChange=${setRunOnSave} /> Run on save</label>`}
     ${busy
       ? html`<button class="btn stop" onClick=${stop}>${icon('square', 14)} Stop</button>`
       : html`<button class="btn run" disabled=${!S.project} onClick=${() => run()} title=${`Run (${mod()}↵)`}>${icon('play', 14)} Run <span class="kbd">${mod()}↵</span></button>`}
@@ -170,7 +172,7 @@ export function App() {
       const m = e.metaKey || e.ctrlKey;
       if (m && e.key === 'Enter') { e.preventDefault(); run(); }
       else if (m && e.key.toLowerCase() === 'k') { e.preventDefault(); set({ palette: !S.palette }); }
-      else if (m && e.key.toLowerCase() === 's') { e.preventDefault(); const t = S.tabs.find((x) => x.id === S.active); if (t?.kind === 'file') saveFile(t.path); }
+      else if (m && e.key.toLowerCase() === 's') { e.preventDefault(); const t = S.tabs.find((x) => x.id === S.active); if (t?.kind === 'file') saveAndRun(t.path); }
       else if (m && e.key.toLowerCase() === 'b') { e.preventDefault(); setView(S.view); }
       else if (m && e.key.toLowerCase() === 'j') { e.preventDefault(); set({ bottomState: S.bottomState === 'closed' ? 'open' : 'closed' }); }
     };
