@@ -1,0 +1,55 @@
+using Playground.App.Core;
+using Playground.App.Services;
+using Xunit;
+
+namespace Playground.Tests;
+
+/// <summary>Adding a package restores for real, so that a version that cannot be had never stays in the project.</summary>
+[Collection("dotnet root")] // restores for real, so it must not see the fake runtime of the uninstall tests
+public sealed class AddPackageTests : IDisposable
+{
+    const string Id = "Humanizer.Core";
+
+    readonly SdkService sdks = new();
+    readonly ProjectService projects;
+    readonly List<string> created = [];
+
+    public AddPackageTests() => projects = new ProjectService(sdks, new NuGetService());
+
+    public void Dispose() { foreach (var name in created) projects.Delete(name); }
+
+    async Task<(string Name, string File)> New(string template)
+    {
+        var sdk = sdks.Installed().First(s => s.Major >= 10);
+        var name = (await projects.CreateAsync("pkg-" + Guid.NewGuid().ToString("N")[..6], template, sdk.Version, CancellationToken.None)).Name;
+        created.Add(name);
+        return (name, ProjectService.BuildFile(projects.Dir(name)));
+    }
+
+    Task<AddedPackage> Add(string name, string version, CancellationToken ct = default) => projects.AddPackageAsync(name, Id, version, ct);
+
+    [Theory]
+    [InlineData("hello")]
+    [InlineData("single")]
+    public async Task A_package_that_restores_is_added(string template)
+    {
+        var (name, file) = await New(template);
+        var added = await Add(name, "2.14.1");
+        Assert.Equal((Id, "2.14.1"), (added.Id, added.Version));
+        Assert.Contains(new PackageRef(Id, "2.14.1"), added.Packages);
+        Assert.Contains("2.14.1", File.ReadAllText(file));
+    }
+
+    [Theory]
+    [InlineData("hello")]
+    [InlineData("single")]
+    public async Task A_version_above_every_published_one_is_refused_and_the_project_is_left_as_it_was(string template)
+    {
+        var (name, file) = await New(template);
+        var before = File.ReadAllText(file);
+        var ex = await Assert.ThrowsAsync<ApiException>(() => Add(name, "999.0.0"));
+        Assert.Equal(422, ex.Status);
+        Assert.StartsWith("Restore failed: ", ex.Message);
+        Assert.Equal(before, File.ReadAllText(file));
+    }
+}

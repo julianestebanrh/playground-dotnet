@@ -21,7 +21,7 @@ public static partial class Endpoints
         MapApp(app, api, sdks, projects, prefs);
         MapProjects(api, projects, runner, code);
         MapFiles(api, projects);
-        MapPackages(api, sdks, nuget, projects, runner);
+        MapPackages(api, nuget, projects, runner);
         MapCode(api, runner, code);
         MapRuns(api, runner);
         MapSdks(api, sdks);

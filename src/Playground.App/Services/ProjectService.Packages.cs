@@ -1,0 +1,49 @@
+using System.Diagnostics;
+using Playground.App.Core;
+
+namespace Playground.App.Services;
+
+public sealed record AddedPackage(string Id, string Version, long RestoreMs, List<PackageRef> Packages);
+
+/// <summary>Adding a package from nuget.org: the restore is validated at once, and undone when it fails.</summary>
+public sealed partial class ProjectService
+{
+    static readonly string[] AlignedPrefixes = ["Microsoft.EntityFrameworkCore", "Microsoft.Extensions.", "Microsoft.AspNetCore.", "Npgsql.EntityFrameworkCore", "Microsoft.Data.Sqlite", "System."];
+
+    /// <summary>The major version a package of the .NET family should stay on for this project, or null for any.</summary>
+    public static int? AlignedMajor(string packageId, ProjectInfo info) =>
+        AlignedPrefixes.Any(p => packageId.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+        && int.TryParse(info.Tfm.AsSpan(3, info.Tfm.IndexOf('.') - 3), out var major) ? major : null;
+
+    /// <param name="version">Null or blank takes the newest stable one that fits the project.</param>
+    public async Task<AddedPackage> AddPackageAsync(string name, string id, string? version, CancellationToken ct)
+    {
+        var info = Get(name);
+        var dir = Dir(name);
+        var source = BuildFile(dir); // where the package list lives
+        var before = await File.ReadAllTextAsync(source, ct);
+
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            version = await nuget.LatestAsync(id, AlignedMajor(id, info), ct)
+                      ?? throw new ApiException(404, $"Could not find '{id}' on nuget.org (are you offline?).");
+        }
+
+        SetPackage(name, id, version);
+        EnsureKit(dir);
+
+        // Validate right away so a typo or an incompatible package never leaves the project broken.
+        var sdk = sdks.Resolve(info.Sdk);
+        var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
+        var sw = Stopwatch.StartNew();
+        var (code, output) = await Proc.Capture(sdk.Dotnet, RestoreArgs(dir), dir, env, TimeSpan.FromMinutes(3), ct);
+        if (code != 0)
+        {
+            await File.WriteAllTextAsync(source, before, ct);
+            EnsureKit(dir);
+            var lines = output.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)).Take(4);
+            throw new ApiException(422, "Restore failed: " + string.Join(" ", lines.Select(l => l.Contains(": error ") ? l[(l.IndexOf(": error ") + 2)..] : l)));
+        }
+        return new AddedPackage(id, version, sw.ElapsedMilliseconds, Packages(name));
+    }
+}
