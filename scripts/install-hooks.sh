@@ -5,19 +5,18 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 hooks="$(cd "$root" && cd "$(git rev-parse --git-common-dir)" && pwd)/hooks"
-names="pre-commit pre-push"
-
-for name in $names; do # all are checked before any is written
+mkdir -p "$hooks"
+status=0
+for name in pre-commit pre-push; do # a hook of your own keeps only itself from being installed
   target="$hooks/$name"
   if [ -e "$target" ] && ! grep -q "scripts/install-hooks.sh" "$target"; then
     echo "✘ $target already exists and was not installed by this script; merge them by hand." >&2
-    exit 1
+    status=1
+    continue
   fi
-done
-mkdir -p "$hooks"
-for name in $names; do
-  cp "$root/.githooks/$name" "$hooks/$name"
-  chmod +x "$hooks/$name"
-  echo "✔ $hooks/$name"
+  cp "$root/.githooks/$name" "$target"
+  chmod +x "$target"
+  echo "✔ $target"
 done
 command -v gitleaks >/dev/null 2>&1 || echo "Note: install gitleaks (brew install gitleaks), or commits will be refused."
+exit "$status"
