@@ -1,0 +1,13 @@
+#!/bin/sh
+# Refuses a push while the checks fail. Install it once per clone with scripts/install-hooks.sh.
+# It checks the files in the working folder, which may differ from the commits being pushed; CI checks those.
+# Git clients started from the desktop may not have Homebrew on PATH.
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+
+verify="$(git rev-parse --show-toplevel)/scripts/verify.sh"
+if [ ! -x "$verify" ]; then
+  echo "pre-push: this branch has no scripts/verify.sh, so it cannot be checked." >&2
+  exit 1
+fi
+
+exec "$verify"

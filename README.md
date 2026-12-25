@@ -30,7 +30,7 @@ scripts/build-mac.sh osx-x64   # Intel build (can be cross-built on Apple Silico
 pwsh scripts/build-win.ps1     # dist/win-x64/app/PlaygroundDotNet.exe + zip (can be cross-built from macOS or Linux)
 ```
 
-Before your first commit, install the hook that refuses secrets (it needs [gitleaks](https://github.com/gitleaks/gitleaks); CI scans the history too):
+Before your first commit, install the git hooks. One refuses secrets (it needs [gitleaks](https://github.com/gitleaks/gitleaks); CI scans the history too) and one refuses a push while `scripts/verify.sh` fails:
 
 ```bash
 scripts/install-hooks.sh
@@ -113,6 +113,7 @@ What it is **not**: a sandbox. Your code runs with your user's permissions and i
 ## Tests
 
 ```bash
+scripts/verify.sh                      # all of the below, plus a build where warnings are errors; CI and pre-push run it
 dotnet test tests/Playground.Tests     # unit + language-service tests (path guard, line splitting, Roslyn completion/hover/diagnostics)
 node --test tests/ui/*.test.mjs        # UI logic tests (needs Node)
 scripts/smoke.sh [template]            # end to end: security gate, create, build, run, metrics, language service
