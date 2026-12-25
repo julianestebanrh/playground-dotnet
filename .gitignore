@@ -21,3 +21,6 @@ dist/
 *.sqlite
 connections.json
 preferences.json
+
+# Working notes stay on this machine.
+odd/
