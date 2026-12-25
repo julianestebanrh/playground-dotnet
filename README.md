@@ -78,13 +78,14 @@ var cs = Pg.Connection("name");                                 // connection st
                           ├─ Runner           restore → build (incremental) → run, streamed as NDJSON
                           ├─ SdkService       discover / install SDKs
                           ├─ NuGetService     search, versions, add/remove
-                          ├─ CodeService      Roslyn completion / hover / signature help / diagnostics
+                          ├─ CodeService      Roslyn completion / hover / signature help / diagnostics / format / quick fixes
                           └─ DbService / DockerService
 ```
 
 - The runner builds with `dotnet build --no-restore` into `.pg/bin/<config>` and caches by content hash, so unchanged code re-runs in well under a second.
 - Your program prints metric lines on a private channel; the host parses them into the UI. Nothing is injected into your process besides the `.pg/*.cs` files in your own project.
-- IntelliSense runs in-process: `dotnet msbuild -getItem:ReferencePathWithRefAssemblies` (with the project's pinned SDK) gives the exact reference assemblies, language version and implicit usings, which feed a Roslyn workspace together with your files and the editor buffer. It is cached until `app.csproj`, the restore output or the SDK changes, never executes your code, and idle workspaces are dropped after 8 minutes. Endpoints: `POST /api/projects/{name}/code/{open|complete|resolve|hover|signature|diagnostics}`.
+- IntelliSense runs in-process: `dotnet msbuild -getItem:ReferencePathWithRefAssemblies` (with the project's pinned SDK) gives the exact reference assemblies, language version and implicit usings, which feed a Roslyn workspace together with your files and the editor buffer. It is cached until `app.csproj`, the restore output or the SDK changes, never executes your code, and idle workspaces are dropped after 8 minutes. Endpoints: `POST /api/projects/{name}/code/{open|complete|resolve|hover|signature|format|fixes|diagnostics}`.
+- In `src/Playground.App`, `Api/Endpoints.cs` composes the routes and each area has its own `Api/Endpoints.<Area>.cs`. `CodeService` is split the same way: `Services/CodeService.cs` keeps the per-project workspaces and their lifetime, and each concern lives in `Services/CodeService.<Concern>.cs`.
 - The UI is vanilla ES modules (Preact + htm vendored) and Monaco, both bundled: **no build step and no internet needed** to start the app.
 
 ## Security model
@@ -113,6 +114,7 @@ What it is **not**: a sandbox. Your code runs with your user's permissions and i
 
 ```bash
 dotnet test tests/Playground.Tests     # unit + language-service tests (path guard, line splitting, Roslyn completion/hover/diagnostics)
+node --test tests/ui/*.test.mjs        # UI logic tests (needs Node)
 scripts/smoke.sh [template]            # end to end: security gate, create, build, run, metrics, language service
 ```
 
