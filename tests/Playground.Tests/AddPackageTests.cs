@@ -59,7 +59,7 @@ public sealed class AddPackageTests : IDisposable
         var (name, file) = await New("hello");
         var before = File.ReadAllText(file);
         using var gone = new CancellationTokenSource(); // the request of a client that goes away
-        projects.Restoring = gone.Cancel;
+        projects.BeforeRestore = gone.Cancel;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Add(name, "999.0.0", gone.Token));
         Assert.Equal(before, File.ReadAllText(file));
     }
@@ -68,7 +68,7 @@ public sealed class AddPackageTests : IDisposable
     void WhileRestoring(Action action)
     {
         var done = false;
-        projects.Restoring = () =>
+        projects.BeforeRestore = () =>
         {
             if (done) return;
             done = true;
@@ -81,7 +81,7 @@ public sealed class AddPackageTests : IDisposable
     [InlineData("999.0.0")]
     public async Task A_refused_add_does_not_take_one_made_meanwhile_with_it(string refusedVersion)
     {
-        var (name, file) = await New("hello");
+        var (name, _) = await New("hello");
         Task<AddedPackage>? other = null;
         WhileRestoring(() => other = projects.AddPackageAsync(name, "Newtonsoft.Json", "13.0.3", CancellationToken.None));
         await Assert.ThrowsAsync<ApiException>(() => Add(name, refusedVersion));

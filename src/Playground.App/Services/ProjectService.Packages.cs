@@ -17,7 +17,7 @@ public sealed partial class ProjectService
     readonly ConcurrentDictionary<string, SemaphoreSlim> adding = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>For tests: runs when the new reference is written and its restore is about to start.</summary>
-    internal Action? Restoring;
+    internal Action? BeforeRestore;
 
     /// <summary>The major version a package of the .NET family should stay on for this project, or null for any.</summary>
     public static int? AlignedMajor(string packageId, ProjectInfo info) =>
@@ -52,7 +52,7 @@ public sealed partial class ProjectService
                 // Validate right away so a typo or an incompatible package never leaves the project broken.
                 var sdk = sdks.Resolve(info.Sdk);
                 var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
-                Restoring?.Invoke();
+                BeforeRestore?.Invoke();
                 var sw = Stopwatch.StartNew();
                 var (code, output) = await Proc.Capture(sdk.Dotnet, RestoreArgs(dir), dir, env, TimeSpan.FromMinutes(3), ct);
                 if (code != 0)
