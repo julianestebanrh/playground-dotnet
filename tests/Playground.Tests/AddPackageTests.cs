@@ -60,20 +60,58 @@ public sealed class AddPackageTests : IDisposable
         var before = File.ReadAllText(file);
         using var gone = new CancellationTokenSource(); // the request of a client that goes away
         var add = Add(name, "999.0.0", gone.Token);
-        while (!Read(file).Contains("999.0.0"))
-        {
-            Assert.False(add.IsCompleted, "the restore ended before it could be cancelled");
-            await Task.Delay(10);
-        }
+        await UntilWritten(file, "999.0.0", add);
         gone.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => add);
         Assert.Equal(before, File.ReadAllText(file));
+    }
+
+    /// <summary>Waits until an add that is running has written its version, which is when its restore starts.</summary>
+    static async Task UntilWritten(string file, string version, Task add)
+    {
+        while (!Read(file).Contains(version))
+        {
+            Assert.False(add.IsCompleted, "the add ended before its restore could be interrupted");
+            await Task.Delay(10);
+        }
 
         static string Read(string file)
         {
             try { return File.ReadAllText(file); }
             catch (IOException) { return ""; } // being written, on Windows
         }
+    }
+
+    [Theory]
+    [InlineData("0.0.1-nope")]
+    [InlineData("999.0.0")]
+    public async Task A_refused_add_does_not_take_one_made_meanwhile_with_it(string refusedVersion)
+    {
+        var (name, file) = await New("hello");
+        var refused = Add(name, refusedVersion);
+        await UntilWritten(file, refusedVersion, refused);
+        var other = projects.AddPackageAsync(name, "Newtonsoft.Json", "13.0.3", CancellationToken.None);
+        await Assert.ThrowsAsync<ApiException>(() => refused);
+        await other;
+        Assert.Equal([new PackageRef("Newtonsoft.Json", "13.0.3")], projects.Packages(name));
+    }
+
+    [Theory]
+    [InlineData("hello", null)]
+    [InlineData("hello", "2.14.1")]
+    [InlineData("single", null)]
+    [InlineData("single", "2.14.1")]
+    public async Task Undoing_a_refused_add_keeps_what_was_edited_meanwhile(string template, string? had)
+    {
+        var (name, file) = await New(template);
+        if (had is not null) await Add(name, had);
+        var add = Add(name, "999.0.0");
+        await UntilWritten(file, "999.0.0", add);
+        var edit = template == "single" ? "// typed while restoring" : "<!-- typed while restoring -->";
+        File.AppendAllText(file, edit + "\n");
+        await Assert.ThrowsAsync<ApiException>(() => add);
+        Assert.Contains(edit, File.ReadAllText(file));
+        Assert.Equal(had is null ? [] : [new PackageRef(Id, had)], projects.Packages(name));
     }
 
     [Theory]
@@ -126,6 +164,7 @@ public sealed class AddPackageTests : IDisposable
     [Theory] // versions that name a set rather than one release still install
     [InlineData("2.14.*")]
     [InlineData("[2.14.1,3.0.0)")]
+    [InlineData("[1.0,3.0)")] // nothing was ever published as 1.0.0: a lower bound need not exist
     public async Task A_floating_version_or_a_range_is_still_accepted(string version)
     {
         var (name, file) = await New("hello");

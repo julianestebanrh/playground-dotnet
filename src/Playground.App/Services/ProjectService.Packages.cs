@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using Playground.App.Core;
@@ -11,6 +12,9 @@ public sealed partial class ProjectService
 {
     static readonly string[] AlignedPrefixes = ["Microsoft.EntityFrameworkCore", "Microsoft.Extensions.", "Microsoft.AspNetCore.", "Npgsql.EntityFrameworkCore", "Microsoft.Data.Sqlite", "System."];
 
+    // Adds to one project wait their turn: a restore sees, and judges, only its own package.
+    readonly ConcurrentDictionary<string, SemaphoreSlim> adding = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>The major version a package of the .NET family should stay on for this project, or null for any.</summary>
     public static int? AlignedMajor(string packageId, ProjectInfo info) =>
         AlignedPrefixes.Any(p => packageId.StartsWith(p, StringComparison.OrdinalIgnoreCase))
@@ -21,47 +25,62 @@ public sealed partial class ProjectService
     {
         var info = Get(name);
         var dir = Dir(name);
-        var source = BuildFile(dir); // where the package list lives
-        var before = await File.ReadAllBytesAsync(source, ct); // bytes: a rollback must not lose a BOM
-
         if (string.IsNullOrWhiteSpace(version))
         {
             version = await nuget.LatestAsync(id, AlignedMajor(id, info), ct)
                       ?? throw new ApiException(404, $"Could not find '{id}' on nuget.org (are you offline?).");
         }
 
-        var added = false;
+        var gate = adding.GetOrAdd(name, _ => new SemaphoreSlim(1));
+        await gate.WaitAsync(ct);
         try
         {
+            var source = BuildFile(dir); // where the package list lives
+            var before = await File.ReadAllBytesAsync(source, ct); // bytes: a rollback must not lose a BOM
+            var previous = Packages(name).FirstOrDefault(p => p.Id.Equals(id, StringComparison.OrdinalIgnoreCase))?.Version;
             SetPackage(name, id, version);
-            EnsureKit(dir);
-
-            // Validate right away so a typo or an incompatible package never leaves the project broken.
-            var sdk = sdks.Resolve(info.Sdk);
-            var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
-            var sw = Stopwatch.StartNew();
-            var (code, output) = await Proc.Capture(sdk.Dotnet, RestoreArgs(dir), dir, env, TimeSpan.FromMinutes(3), ct);
-            if (code != 0)
+            var written = await File.ReadAllBytesAsync(source, CancellationToken.None);
+            var added = false;
+            try
             {
-                ct.ThrowIfCancellationRequested(); // the process was killed: that says nothing about the package
-                var lines = output.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)).Take(4);
-                throw new ApiException(422, "Restore failed: " + string.Join(" ", lines.Select(l => l.Contains(": error ") ? l[(l.IndexOf(": error ") + 2)..] : l)));
-            }
-            // NuGet reads a version as a minimum: when it does not exist, it installs the next one up and only warns.
-            if (Replaced(AssetsFile(dir, sdk.Major), id))
-                throw new ApiException(422, $"'{id}' has no version '{version}'. Pick one of its published versions.");
-            added = true;
-            return new AddedPackage(id, version, sw.ElapsedMilliseconds, Packages(name));
-        }
-        finally
-        {
-            // Whatever stopped it, a client that went away included: undone without its token, which is cancelled by then.
-            if (!added)
-            {
-                await File.WriteAllBytesAsync(source, before, CancellationToken.None);
                 EnsureKit(dir);
+
+                // Validate right away so a typo or an incompatible package never leaves the project broken.
+                var sdk = sdks.Resolve(info.Sdk);
+                var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
+                var sw = Stopwatch.StartNew();
+                var (code, output) = await Proc.Capture(sdk.Dotnet, RestoreArgs(dir), dir, env, TimeSpan.FromMinutes(3), ct);
+                if (code != 0)
+                {
+                    ct.ThrowIfCancellationRequested(); // the process was killed: that says nothing about the package
+                    var lines = output.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)).Take(4);
+                    throw new ApiException(422, "Restore failed: " + string.Join(" ", lines.Select(l => l.Contains(": error ") ? l[(l.IndexOf(": error ") + 2)..] : l)));
+                }
+                // NuGet reads a version as a minimum: when it does not exist, it installs the next one up and only warns.
+                // A range or a floating version asks for whichever release fits, so only a plain one can be replaced.
+                if (version.IndexOfAny(['[', '(', '*', ',']) < 0 && Replaced(AssetsFile(dir, sdk.Major), id))
+                    throw new ApiException(422, $"'{id}' has no version '{version}'. Pick one of its published versions.");
+                added = true;
+                return new AddedPackage(id, version, sw.ElapsedMilliseconds, Packages(name));
+            }
+            finally
+            {
+                // Whatever stopped it, a client that went away included: undone without its token, which is cancelled by then.
+                if (!added)
+                {
+                    // The old file only when nobody touched it since; otherwise just this reference, to keep the other changes.
+                    if ((await File.ReadAllBytesAsync(source, CancellationToken.None)).AsSpan().SequenceEqual(written))
+                        await File.WriteAllBytesAsync(source, before, CancellationToken.None);
+                    else if (Packages(name).Contains(new PackageRef(id, version)))
+                    {
+                        if (previous is null) RemovePackage(name, id);
+                        else if (previous.Length > 0) SetPackage(name, id, previous);
+                    }
+                    EnsureKit(dir);
+                }
             }
         }
+        finally { gate.Release(); }
     }
 
     /// <summary>Whether the restore installed another version of the package than the one asked for (NU1603).</summary>
