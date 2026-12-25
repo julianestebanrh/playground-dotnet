@@ -311,7 +311,8 @@ export function setRunOnSave(on) { set({ runOnSave: on }); prefs.set('pg.runOnSa
 /** Cmd/Ctrl+S. With "run on save" it also runs; the autosave while typing never does. */
 export async function saveAndRun(path) {
   await saveFile(path);
-  if (S.runOnSave && !S.dirty[path]) await run();
+  // A package change skips the save and leaves the project half restored: nothing to run yet.
+  if (S.runOnSave && !S.pkgBusy && !S.dirty[path]) await run();
 }
 
 export async function saveAll() { await Promise.all(Object.keys(S.dirty).map(saveFile)); }

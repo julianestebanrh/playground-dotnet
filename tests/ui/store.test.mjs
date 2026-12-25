@@ -185,3 +185,21 @@ test('Cmd+S during a package change does not put the old Program.cs back', async
   assert.deepEqual(puts, []);
   Object.assign(S, { singleFile: false, pkgBusy: null });
 });
+
+test('Cmd+S does not run while a package change is still going', async () => {
+  const calls = [];
+  globalThis.fetch = async (path) => {
+    if (path.endsWith('/run')) calls.push('run');
+    return new Response(path.endsWith('/run') ? '' : '[]');
+  };
+  const { S, saveAndRun, setRunOnSave } = await import(new URL('js/store.js', root));
+  Object.assign(S, { project: 'one', singleFile: true, dirty: {}, pkgBusy: 'Humanizer' });
+  S.run.status = 'idle';
+  setRunOnSave(true);
+
+  await saveAndRun('Program.cs');
+
+  assert.deepEqual(calls, []);
+  setRunOnSave(false);
+  Object.assign(S, { singleFile: false, pkgBusy: null });
+});
