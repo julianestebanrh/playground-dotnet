@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml;
 using System.Xml.Linq;
 using Playground.App.Core;
 
@@ -437,7 +438,23 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         var el = group.Element(prop);
         if (el is null) group.Add(new XElement(prop, value));
         else el.Value = value;
-        doc.Save(path);
+        SaveCsproj(doc, dir);
+    }
+
+    /// <summary>Writes the project file back in its own format: its line endings, and no BOM or XML declaration it did not have.</summary>
+    static void SaveCsproj(XDocument doc, string dir)
+    {
+        var path = Path.Combine(dir, CsprojName);
+        var current = File.ReadAllBytes(path).AsSpan();
+        var settings = new XmlWriterSettings
+        {
+            Encoding = new UTF8Encoding(current.StartsWith(Encoding.UTF8.Preamble)),
+            OmitXmlDeclaration = doc.Declaration is null,
+            NewLineChars = current.IndexOf("\r\n"u8) >= 0 ? "\r\n" : "\n",
+            Indent = true, // what XDocument.Save(path) did: only elements without whitespace of their own are indented
+        };
+        using var writer = XmlWriter.Create(path, settings);
+        doc.Save(writer);
     }
 
     public List<PackageRef> Packages(string name) => PackagesIn(Dir(name));
@@ -476,7 +493,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
             if (group.Parent is null) doc.Root!.Add(group);
             group.Add(new XText("  "), new XElement("PackageReference", new XAttribute("Include", id), new XAttribute("Version", version)), new XText("\n  "));
         }
-        doc.Save(Path.Combine(dir, CsprojName));
+        SaveCsproj(doc, dir);
     }
 
     public void RemovePackage(string name, string id)
@@ -495,7 +512,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
             .Where(e => string.Equals((string?)e.Attribute("Include"), id, StringComparison.OrdinalIgnoreCase)).ToList();
         if (found.Count == 0) throw new ApiException(404, "Package not referenced.");
         foreach (var e in found) e.Remove();
-        doc.Save(Path.Combine(dir, CsprojName));
+        SaveCsproj(doc, dir);
     }
 
     // ───────────────────────────── kit ─────────────────────────────

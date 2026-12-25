@@ -75,4 +75,39 @@ public sealed class AddPackageTests : IDisposable
             catch (IOException) { return ""; } // being written, on Windows
         }
     }
+
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public async Task Changing_packages_keeps_the_format_of_the_project_file(string newline)
+    {
+        var (name, file) = await New("hello");
+        File.WriteAllText(file, File.ReadAllText(file).ReplaceLineEndings(newline)); // no BOM, no XML declaration
+
+        void AssertSameFormat()
+        {
+            var text = System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file)); // keeps a BOM as a character
+            Assert.StartsWith("<Project", text);
+            Assert.EndsWith("</Project>" + newline, text);
+            Assert.Equal(text.ReplaceLineEndings(newline), text);
+        }
+
+        projects.SetPackage(name, Id, "2.14.1");
+        AssertSameFormat();
+        projects.RemovePackage(name, Id);
+        AssertSameFormat();
+        projects.UpdateSettings(name, new ProjectService.SettingsPatch(projects.Get(name).Sdk, "Debug", null, null));
+        AssertSameFormat();
+    }
+
+    [Fact]
+    public async Task A_project_file_keeps_the_BOM_and_the_declaration_it_had()
+    {
+        var (name, file) = await New("hello");
+        File.WriteAllText(file, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" + File.ReadAllText(file), new System.Text.UTF8Encoding(true));
+        projects.SetPackage(name, Id, "2.14.1");
+        var bytes = File.ReadAllBytes(file);
+        Assert.True(bytes.AsSpan().StartsWith(System.Text.Encoding.UTF8.Preamble));
+        Assert.StartsWith("<?xml", System.Text.Encoding.UTF8.GetString(bytes.AsSpan(3)));
+    }
 }
