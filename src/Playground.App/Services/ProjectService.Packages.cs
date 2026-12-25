@@ -21,7 +21,7 @@ public sealed partial class ProjectService
         var info = Get(name);
         var dir = Dir(name);
         var source = BuildFile(dir); // where the package list lives
-        var before = await File.ReadAllTextAsync(source, ct);
+        var before = await File.ReadAllBytesAsync(source, ct); // bytes: a rollback must not lose a BOM
 
         if (string.IsNullOrWhiteSpace(version))
         {
@@ -29,21 +29,34 @@ public sealed partial class ProjectService
                       ?? throw new ApiException(404, $"Could not find '{id}' on nuget.org (are you offline?).");
         }
 
-        SetPackage(name, id, version);
-        EnsureKit(dir);
-
-        // Validate right away so a typo or an incompatible package never leaves the project broken.
-        var sdk = sdks.Resolve(info.Sdk);
-        var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
-        var sw = Stopwatch.StartNew();
-        var (code, output) = await Proc.Capture(sdk.Dotnet, RestoreArgs(dir), dir, env, TimeSpan.FromMinutes(3), ct);
-        if (code != 0)
+        var added = false;
+        try
         {
-            await File.WriteAllTextAsync(source, before, ct);
+            SetPackage(name, id, version);
             EnsureKit(dir);
-            var lines = output.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)).Take(4);
-            throw new ApiException(422, "Restore failed: " + string.Join(" ", lines.Select(l => l.Contains(": error ") ? l[(l.IndexOf(": error ") + 2)..] : l)));
+
+            // Validate right away so a typo or an incompatible package never leaves the project broken.
+            var sdk = sdks.Resolve(info.Sdk);
+            var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
+            var sw = Stopwatch.StartNew();
+            var (code, output) = await Proc.Capture(sdk.Dotnet, RestoreArgs(dir), dir, env, TimeSpan.FromMinutes(3), ct);
+            if (code != 0)
+            {
+                ct.ThrowIfCancellationRequested(); // the process was killed: that says nothing about the package
+                var lines = output.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)).Take(4);
+                throw new ApiException(422, "Restore failed: " + string.Join(" ", lines.Select(l => l.Contains(": error ") ? l[(l.IndexOf(": error ") + 2)..] : l)));
+            }
+            added = true;
+            return new AddedPackage(id, version, sw.ElapsedMilliseconds, Packages(name));
         }
-        return new AddedPackage(id, version, sw.ElapsedMilliseconds, Packages(name));
+        finally
+        {
+            // Whatever stopped it, a client that went away included: undone without its token, which is cancelled by then.
+            if (!added)
+            {
+                await File.WriteAllBytesAsync(source, before, CancellationToken.None);
+                EnsureKit(dir);
+            }
+        }
     }
 }

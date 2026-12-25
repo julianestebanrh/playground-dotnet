@@ -52,4 +52,27 @@ public sealed class AddPackageTests : IDisposable
         Assert.StartsWith("Restore failed: ", ex.Message);
         Assert.Equal(before, File.ReadAllText(file));
     }
+
+    [Fact]
+    public async Task Giving_up_while_the_restore_runs_leaves_the_project_as_it_was()
+    {
+        var (name, file) = await New("hello");
+        var before = File.ReadAllText(file);
+        using var gone = new CancellationTokenSource(); // the request of a client that goes away
+        var add = Add(name, "999.0.0", gone.Token);
+        while (!Read(file).Contains("999.0.0"))
+        {
+            Assert.False(add.IsCompleted, "the restore ended before it could be cancelled");
+            await Task.Delay(10);
+        }
+        gone.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => add);
+        Assert.Equal(before, File.ReadAllText(file));
+
+        static string Read(string file)
+        {
+            try { return File.ReadAllText(file); }
+            catch (IOException) { return ""; } // being written, on Windows
+        }
+    }
 }
