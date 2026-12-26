@@ -468,3 +468,19 @@ test('closing a tab or changing packages again never saves a buffer that could n
   assert.deepEqual(server.calls, ['change']);
   assert.deepEqual(S.stale, ['app.csproj']);
 });
+
+test('a package change is not sent when the typed text cannot be saved, and the file is writable again', async () => {
+  const { S, removePackage, isLocked, server } = await normalProject({ 'app.csproj': 'typed' });
+  const answer = globalThis.fetch;
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'PUT') return new Response(JSON.stringify({ error: 'disk full' }), { status: 500 });
+    return answer(path, init);
+  };
+  S.dirty = { 'app.csproj': true };
+
+  await removePackage('Humanizer');
+
+  assert.deepEqual(server.calls, []);
+  assert.ok(!isLocked('app.csproj'));
+  assert.equal(S.pkgBusy, null);
+});
