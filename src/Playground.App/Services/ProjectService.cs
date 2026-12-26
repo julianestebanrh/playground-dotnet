@@ -266,6 +266,14 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         return info;
     }
 
+    /// <summary>Adds a database to the ones the project runs with.</summary>
+    public void LinkDatabase(string name, string connectionId)
+    {
+        using var held = changes.EnterScope(); // the list is read and written back: no save may land in between
+        var info = Get(name);
+        UpdateSettings(name, new SettingsPatch(null, null, [.. info.Connections, connectionId], null));
+    }
+
     static void WriteGlobalJson(string dir, SdkInfo sdk)
     {
         var json = $$"""

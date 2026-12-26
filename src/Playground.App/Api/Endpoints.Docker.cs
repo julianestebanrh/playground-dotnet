@@ -20,11 +20,7 @@ public static partial class Endpoints
                 try
                 {
                     var conn = await docker.CreateAsync(r.Kind, r.Name ?? "", r.AcceptEula, s => channel.Writer.TryWrite(new { t = "log", s }), ctx.RequestAborted);
-                    if (conn is not null && r.Project is not null)
-                    {
-                        var info = projects.Get(r.Project);
-                        projects.UpdateSettings(r.Project, new ProjectService.SettingsPatch(null, null, [.. info.Connections, conn.Id], null));
-                    }
+                    if (conn is not null && r.Project is not null) projects.LinkDatabase(r.Project, conn.Id);
                     channel.Writer.TryWrite(new { t = "done", ok = conn is not null, connection = conn });
                 }
                 catch (Exception ex)

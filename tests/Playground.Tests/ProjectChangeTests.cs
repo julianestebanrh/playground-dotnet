@@ -177,6 +177,22 @@ public sealed class ProjectChangeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_database_linked_while_the_databases_are_being_saved_is_added_to_them()
+    {
+        projects.BeforeSave = HoldTheFirst();
+        var save = Send("PUT", $"{name}/settings", new { connections = new[] { "chosen" } });
+        await Reached();
+
+        var link = Task.Run(() => projects.LinkDatabase(name, "created")); // a container that has just started
+        await Task.WhenAny(link, Task.Delay(LongEnoughToAnswer));
+        carryOn.Set();
+
+        Assert.Equal(200, (int)(await save).StatusCode);
+        await link.WaitAsync(Patience);
+        Assert.Equal(["chosen", "created"], projects.Get(name).Connections);
+    }
+
+    [Fact]
     public async Task A_project_duplicated_or_exported_while_its_settings_are_saved_gets_them_whole()
     {
         var copy = name + "-copy";
