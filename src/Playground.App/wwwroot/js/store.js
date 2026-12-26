@@ -12,7 +12,7 @@ export const S = {
   ready: false, error: null,
   platform: 'mac', desktop: false, home: '', os: '', cores: 0, sdks: [], defaultSdk: null, templates: [], projects: [],
   project: null, info: null, files: [], packages: [], singleFile: false,
-  stale: [], // open buffers the server rewrote and that could not be read again
+  locked: [], stale: [], // open buffers the server is rewriting, and those it rewrote that could not be read again
   tabs: [], active: null, dirty: {},
   view: prefs.get('pg.view', 'files'), sidebarOpen: prefs.get('pg.sidebarOpen', true),
   sidebarW: prefs.get('pg.sidebarW', 300), bottomH: prefs.get('pg.bottomH', 320),
@@ -218,7 +218,7 @@ export async function updateSettings(patch) {
 }
 export const setConfig = (config) => updateSettings({ config });
 export async function setSdk(version) {
-  await updateSettings({ sdk: version });
+  await rewriting(S.singleFile ? ['global.json'] : [PROJECT_FILE, 'global.json'], () => updateSettings({ sdk: version }));
   toast(`Project now targets ${S.info?.tfm} (SDK ${version}). Packages are restored on the next run.`, 'ok');
 }
 
@@ -282,6 +282,7 @@ export const registerBufferReloader = (fn) => { reloadBuffer = fn; };
 
 // The whole of a single-file project. Its "#:" lines are its packages.
 const ENTRY = 'Program.cs';
+const PROJECT_FILE = 'app.csproj';
 let savedDirectives = '';
 
 // A stale buffer still holds the text from before a change the server made: saving it would undo the change.
@@ -308,8 +309,8 @@ export function markDirty(path) {
 export async function saveFile(path) {
   clearTimeout(saveTimers[path]);
   if (isStale(path)) return reread(path);
-  // The server is rewriting Program.cs: a buffer with nothing new in it would put the old text back.
-  if (S.singleFile && S.pkgBusy && path === ENTRY && !S.dirty[path]) return;
+  // The server is rewriting it: a buffer with nothing new in it would put the old text back.
+  if (S.locked.includes(path) && !S.dirty[path]) return;
   const content = readBuffer(path);
   if (content == null) return;
   try {
@@ -328,7 +329,7 @@ export function setRunOnSave(on) { set({ runOnSave: on }); prefs.set('pg.runOnSa
 export async function saveAndRun(path) {
   await saveFile(path);
   // A package change skips the save and leaves the project half restored: nothing to run yet.
-  if (S.runOnSave && !S.pkgBusy && !isStale(path) && !S.dirty[path]) await run();
+  if (S.runOnSave && !S.pkgBusy && !S.locked.includes(path) && !isStale(path) && !S.dirty[path]) await run();
 }
 
 export async function saveAll() { await Promise.all(Object.keys(S.dirty).map(saveFile)); }
@@ -364,22 +365,29 @@ export async function renameFile(path) {
   } catch (e) { fail(e); }
 }
 
-// ───────────── packages ─────────────
-// In a single-file project the server rewrites Program.cs: what was typed is saved first, the editor is read-only
-// meanwhile (pkgBusy), and then takes the server's text, which after a failed install is the one from before.
-// While that text cannot be read it stays read-only (stale).
-async function changePackages(busy, change) {
-  if (S.pkgBusy) return; // one at a time: each change rewrites and restores the same project file
-  const project = S.project, single = S.singleFile;
-  set({ pkgBusy: busy });
+// ───────────── files the server rewrites ─────────────
+// What was typed in them is saved first, their buffers are read-only meanwhile (locked), and then take the server's
+// text, which after a failed change is the one from before. While that cannot be read they stay read-only (stale).
+async function rewriting(paths, change) {
+  const project = S.project;
+  set({ locked: [...S.locked, ...paths] });
   try {
-    if (single && S.dirty[ENTRY]) {
-      await saveFile(ENTRY);
-      if (S.dirty[ENTRY]) return; // not saved: rewriting the file now would lose it
+    for (const path of paths) {
+      if (S.dirty[path]) await saveFile(path);
+      if (S.dirty[path]) return; // not saved: rewriting the file now would lose it
     }
     try { await change(project); }
-    finally { if (single && S.project === project) await reread(ENTRY); }
-    reloadProject();
+    finally { if (S.project === project) for (const path of paths) await reread(path); }
+    return true;
+  } finally { set({ locked: S.locked.filter((p) => !paths.includes(p)) }); }
+}
+
+// ───────────── packages ─────────────
+async function changePackages(busy, change) {
+  if (S.pkgBusy) return; // one at a time: each change rewrites and restores the same project file
+  set({ pkgBusy: busy });
+  try {
+    if (await rewriting([S.singleFile ? ENTRY : PROJECT_FILE], change)) reloadProject();
   } catch (e) { fail(e); } finally { set({ pkgBusy: null }); }
 }
 export async function addPackage(id, version) {

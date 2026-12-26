@@ -172,18 +172,25 @@ test('Cmd+S runs the project only with "run on save" on, and only once the save 
 
 test('Cmd+S during a package change does not put the old Program.cs back', async () => {
   const puts = [];
+  let finish;
   globalThis.fetch = async (path, init) => {
     if (init?.method === 'PUT' && path.endsWith('/file')) puts.push(path);
-    return new Response('{}');
+    if (init?.method === 'DELETE') await new Promise((r) => { finish = r; });
+    return new Response('[]');
   };
-  const { S, saveFile, registerBufferReader } = await import(new URL('js/store.js', root));
-  registerBufferReader(() => 'text from before the install');
-  Object.assign(S, { project: 'one', singleFile: true, dirty: {}, pkgBusy: 'Humanizer' });
+  const { S, removePackage, saveFile, registerBufferReader, registerBufferReloader } = await import(new URL('js/store.js', root));
+  registerBufferReader(() => 'text from before the change');
+  registerBufferReloader(async () => {});
+  Object.assign(S, { project: 'one', singleFile: true, dirty: {}, pkgBusy: null });
 
+  const removal = removePackage('Humanizer');
+  await new Promise((r) => setTimeout(r, 10));
   await saveFile('Program.cs');
 
   assert.deepEqual(puts, []);
-  Object.assign(S, { singleFile: false, pkgBusy: null });
+  finish();
+  await removal;
+  S.singleFile = false;
 });
 
 test('Cmd+S does not run while a package change is still going', async () => {
@@ -245,5 +252,72 @@ test('a Program.cs that could not be reread after a package change is read again
   await removePackage('Dapper');
   await openProject('two'); // the buffers go with the project
   assert.ok(!isStale('Program.cs'));
+  S.singleFile = false;
+});
+
+/** A normal project with the given buffers open, whose server answers log what happens to them. */
+async function normalProject(buffers) {
+  const calls = [];
+  let finish = () => {};
+  const server = { calls, hold: false, finish: () => finish() };
+  globalThis.fetch = async (path, init) => {
+    const method = init?.method || 'GET';
+    if (method === 'PUT' && path.endsWith('/file')) calls.push(`save ${JSON.parse(init.body).path}`);
+    if (method === 'DELETE' || (method === 'PUT' && path.endsWith('/settings'))) {
+      calls.push('change');
+      if (server.hold) await new Promise((r) => { finish = r; });
+    }
+    return new Response('[]');
+  };
+  const store = await import(new URL('js/store.js', root));
+  store.registerBufferReader((path) => buffers[path] ?? null);
+  store.registerBufferReloader(async (path) => { calls.push(`reload ${path}`); });
+  Object.assign(store.S, { project: 'classic', singleFile: false, dirty: {}, stale: [], pkgBusy: null, info: {} });
+  return { ...store, server };
+}
+
+test('a package change in a normal project keeps app.csproj and the editor the same', async () => {
+  const { S, removePackage, saveFile, server } = await normalProject({ 'app.csproj': 'typed' });
+  S.dirty = { 'app.csproj': true };
+  server.hold = true;
+
+  const removal = removePackage('Humanizer');
+  await new Promise((r) => setTimeout(r, 10));
+  await saveFile('app.csproj'); // nothing new in it: it would put the package back
+  server.finish();
+  await removal;
+
+  assert.deepEqual(server.calls, ['save app.csproj', 'change', 'reload app.csproj']);
+});
+
+test('an SDK switch keeps app.csproj, global.json and the editor the same', async () => {
+  const { S, setSdk, saveFile, server } = await normalProject({ 'app.csproj': 'typed', 'global.json': '{}' });
+  S.dirty = { 'global.json': true };
+  server.hold = true;
+
+  const change = setSdk('11.0.100');
+  await new Promise((r) => setTimeout(r, 10));
+  await saveFile('app.csproj'); // they would put the old SDK back
+  await saveFile('global.json');
+  server.finish();
+  await change;
+
+  assert.deepEqual(server.calls, ['save global.json', 'change', 'reload app.csproj', 'reload global.json']);
+  await saveFile('app.csproj'); // unlocked again
+  assert.equal(server.calls.at(-1), 'save app.csproj');
+});
+
+test('an SDK switch in a single-file project leaves Program.cs writable', async () => {
+  const { S, setSdk, saveFile, server } = await normalProject({ 'Program.cs': 'typed' });
+  S.singleFile = true;
+  server.hold = true;
+
+  const change = setSdk('11.0.100');
+  await new Promise((r) => setTimeout(r, 10));
+  await saveFile('Program.cs');
+  server.finish();
+  await change;
+
+  assert.deepEqual(server.calls, ['change', 'save Program.cs', 'reload global.json']);
   S.singleFile = false;
 });

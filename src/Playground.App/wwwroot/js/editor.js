@@ -336,7 +336,7 @@ async function ensureModel(path) {
   const existing = m.editor.getModel(uri);
   if (existing) existing.dispose();
   const model = m.editor.createModel(content, languageOf(path), uri);
-  model.onDidChangeContent(() => { markDirty(path); scheduleDiagnostics(path); });
+  model.onDidChangeContent(() => { if (model !== reloading) markDirty(path); scheduleDiagnostics(path); });
   entry = { model, view: null };
   models.set(path, entry);
   applyDiagnostics();
@@ -344,6 +344,7 @@ async function ensureModel(path) {
   return entry;
 }
 
+let reloading = null; // the model taking the server's text: there is nothing in it to save back
 registerBufferReader((path) => models.get(path)?.model.getValue() ?? null);
 registerBufferReloader(async (path) => {
   const model = models.get(path)?.model;
@@ -351,7 +352,9 @@ registerBufferReloader(async (path) => {
   const { content } = await api.get(`/api/projects/${enc(S.project)}/file?path=${enc(path)}`);
   if (model.getValue() === content) return;
   model.pushStackElement(); // its own undo step, apart from what was typed before
+  reloading = model;
   model.pushEditOperations([], [{ range: model.getFullModelRange(), text: content }], () => null);
+  reloading = null;
   model.pushStackElement();
 });
 
@@ -416,7 +419,7 @@ export function EditorView({ visible }) {
 
   useEffect(() => { if (visible && editor) editor.layout(); }, [visible]);
 
-  const readOnly = (S.singleFile && !!S.pkgBusy) || isStale(path); // the server is rewriting it, or did and it is not read yet
+  const readOnly = S.locked.includes(path) || isStale(path); // the server is rewriting it, or did and it is not read yet
   useEffect(() => { editor?.updateOptions({ readOnly }); }, [readOnly, S.editorReady]);
 
   return html`<div class="editor-host" ref=${host} style=${{ display: visible ? 'block' : 'none' }}></div>`;
