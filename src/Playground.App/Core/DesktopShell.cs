@@ -9,6 +9,18 @@ public sealed class DesktopShell
 
     public PhotinoWindow? Window { get; set; }
 
+    /// <summary>
+    /// Blocks in the window's message loop until it closes: the user closes it, or the host is asked to stop (SIGTERM,
+    /// Ctrl+C) and <paramref name="close"/> does. <paramref name="waitForClose"/> calls its argument once the window exists.
+    /// </summary>
+    internal static void RunWindow(IHostApplicationLifetime lifetime, Action<Action> waitForClose, Action close)
+    {
+        var stopping = default(CancellationTokenRegistration);
+        // Closed from another thread: close() waits for the UI thread, which may be waiting for the shutdown to finish.
+        waitForClose(() => stopping = lifetime.ApplicationStopping.Register(() => Task.Run(close)));
+        stopping.Unregister(); // does not wait, unlike Dispose
+    }
+
     /// <summary>Asks where to save a zip; null when cancelled.</summary>
     public string? SaveZip(string suggestedName)
     {

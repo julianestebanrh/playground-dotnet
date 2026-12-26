@@ -66,7 +66,12 @@ internal static class Program
             app.Services.GetRequiredService<DesktopShell>().Window = window;
             window.Load(launchUrl);
 
-            window.WaitForClose(); // blocks the main thread until the window is closed
+            // Blocks the main thread until the window is closed.
+            DesktopShell.RunWindow(app.Lifetime, ready =>
+            {
+                window.RegisterWindowCreatedHandler((_, _) => ready());
+                window.WaitForClose();
+            }, () => window.Invoke(window.Close));
         }
         catch (Exception ex)
         {
