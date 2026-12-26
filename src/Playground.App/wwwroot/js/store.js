@@ -319,7 +319,8 @@ export async function saveFile(path) {
   if (content == null) return;
   try {
     await api.put(`/api/projects/${enc(S.project)}/file`, { path, content });
-    delete S.dirty[path];
+    const now = readBuffer(path);
+    if (now == null || now === content) delete S.dirty[path]; // typed meanwhile: still to be saved
     notify();
     if (S.singleFile && path === ENTRY && !S.pkgBusy) {
       const directives = `${S.project}\n${content.match(/^[ \t]*#:.*$/gm)?.join('\n') || ''}`;

@@ -376,3 +376,27 @@ test('app.csproj stays read-only until every change to it is over', async () => 
   await removal;
   assert.deepEqual(S.locked, []);
 });
+
+test('text typed while a save is in flight is still saved before a change', async () => {
+  let buffer = 'typed', finishSave;
+  const sent = [];
+  const { S, saveFile, removePackage, registerBufferReader } = await normalProject({});
+  registerBufferReader(() => buffer);
+  const answer = globalThis.fetch;
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'PUT' && path.endsWith('/file')) {
+      sent.push(JSON.parse(init.body).content);
+      if (sent.length === 1) await new Promise((r) => { finishSave = r; });
+    }
+    return answer(path, init);
+  };
+  S.dirty = { 'app.csproj': true };
+
+  const saving = saveFile('app.csproj');
+  buffer = 'typed, and more';
+  finishSave();
+  await saving;
+  await removePackage('Humanizer');
+
+  assert.deepEqual(sent, ['typed', 'typed, and more']);
+});
