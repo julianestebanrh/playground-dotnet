@@ -73,6 +73,36 @@ public sealed class RunnerWarmTests : IAsyncLifetime
         Assert.True(File.Exists(Hash));
     }
 
+    // The app can be killed by the OS as soon as StopAll returns (closing the window on macOS), so nothing may be left.
+    [Fact]
+    public async Task Stopping_everything_returns_once_the_running_program_has_ended()
+    {
+        File.WriteAllText(Path.Combine(projects.Dir(name), "Program.cs"),
+            "System.Console.WriteLine(\"pid \" + System.Environment.ProcessId);\nSystem.Threading.Thread.Sleep(-1);\n");
+        var session = runner.Start(name, new RunOptions(null, 60, false));
+        var pid = 0;
+        while (pid == 0)
+        {
+            var ev = JsonSerializer.SerializeToElement(await session.Events.Reader.ReadAsync());
+            if (Text(ev, "t") == "out" && Text(ev, "s")!.StartsWith("pid ")) pid = int.Parse(Text(ev, "s")![4..].Trim());
+        }
+
+        runner.StopAll();
+
+        Assert.True(session.Work!.IsCompleted);
+        Assert.Throws<ArgumentException>(() => Process.GetProcessById(pid));
+    }
+
+    [Fact]
+    public void Stopping_everything_returns_once_a_background_build_has_ended()
+    {
+        var warm = runner.WarmAsync(name);
+
+        runner.StopAll();
+
+        Assert.True(warm.IsCompleted);
+    }
+
     [Fact]
     public async Task Two_deletes_at_once_delete_the_project_once()
     {

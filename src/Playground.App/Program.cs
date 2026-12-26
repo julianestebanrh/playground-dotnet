@@ -66,6 +66,14 @@ internal static class Program
             app.Services.GetRequiredService<DesktopShell>().Window = window;
             window.Load(launchUrl);
 
+            // Closing the window, by hand or on SIGTERM, ends the process on macOS without returning from WaitForClose,
+            // so the running programs are stopped here.
+            window.RegisterWindowClosingHandler((_, _) =>
+            {
+                app.Services.GetRequiredService<Runner>().StopAll();
+                return false; // let it close
+            });
+
             // Blocks the main thread until the window is closed.
             DesktopShell.RunWindow(app.Lifetime, ready =>
             {

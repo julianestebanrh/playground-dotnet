@@ -71,10 +71,26 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
         return session;
     }
 
+    /// <summary>
+    /// Stops every run and warm build and returns once they have ended: the OS can end the app right after this,
+    /// and a process still being killed, or still starting, would outlive it.
+    /// </summary>
     public void StopAll()
     {
-        foreach (var s in _active.Values) s.Cts.Cancel();
-        lock (_warming) foreach (var w in _warming.Values) w.Cts.Cancel();
+        var work = new List<Task>();
+        foreach (var s in _active.Values)
+        {
+            s.Cts.Cancel();
+            if (s.Work is { } run) work.Add(run);
+        }
+        lock (_warming)
+            foreach (var w in _warming.Values)
+            {
+                w.Cts.Cancel();
+                work.Add(w.Work);
+            }
+        try { Task.WaitAll([.. work], TimeSpan.FromSeconds(5)); }
+        catch (AggregateException) { } // a build that failed has ended too
     }
 
     readonly ConcurrentDictionary<string, SemaphoreSlim> _changes = new(StringComparer.OrdinalIgnoreCase);
