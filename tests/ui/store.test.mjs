@@ -438,3 +438,19 @@ test('a change in one project leaves the files of another writable', async () =>
   await removal;
   assert.deepEqual(server.calls, ['change', 'save app.csproj', 'reload app.csproj']);
 });
+
+test('a package typed just before a change that fails still shows up in the panel', async () => {
+  const dapper = [{ id: 'Dapper', version: '2.1.35' }];
+  const { S, removePackage } = await normalProject({ 'app.csproj': 'typed' });
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'PUT') return new Response(null, { status: 204 });
+    if (init?.method === 'DELETE') return new Response(JSON.stringify({ error: 'Package not referenced.' }), { status: 404 });
+    return new Response(JSON.stringify({ info: {}, files: [], packages: dapper }));
+  };
+  Object.assign(S, { packages: [], dirty: { 'app.csproj': true } });
+
+  await removePackage('Humanizer');
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.deepEqual(S.packages, dapper);
+});

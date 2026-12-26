@@ -393,11 +393,11 @@ async function rewriting(paths, change) {
     }
     try { await change(project); }
     finally { if (S.project === project) for (const path of paths) await reread(path); }
-    return true;
   } finally {
     const locked = [...S.locked];
     for (const key of keys) locked.splice(locked.indexOf(key), 1); // once each: another change may hold it too
     set({ locked });
+    reloadProject().catch(() => {}); // the save before the change did not: the buffers were locked already
   }
 }
 
@@ -406,7 +406,7 @@ async function changePackages(busy, change) {
   if (S.pkgBusy) return; // one at a time: each change rewrites and restores the same project file
   set({ pkgBusy: busy });
   try {
-    if (await rewriting([S.singleFile ? ENTRY : PROJECT_FILE], change)) reloadProject();
+    await rewriting([S.singleFile ? ENTRY : PROJECT_FILE], change);
   } catch (e) { fail(e); } finally { set({ pkgBusy: null }); }
 }
 export async function addPackage(id, version) {
