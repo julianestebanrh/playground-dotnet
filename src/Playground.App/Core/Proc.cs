@@ -79,7 +79,9 @@ public static class Proc
         var outTask = Pump(p.StandardOutput, false);
         var errTask = Pump(p.StandardError, true);
         // A process that left the tree survives the kill and can hold the output open for good: it is not waited for.
-        await Task.WhenAny(Task.WhenAll(outTask, errTask), givenUp.Task).ConfigureAwait(false);
+        var read = Task.WhenAll(outTask, errTask);
+        // Awaited when it is the one that ended, so that a failure while taking the output reaches the caller.
+        if (await Task.WhenAny(read, givenUp.Task).ConfigureAwait(false) == read) await read.ConfigureAwait(false);
         lock (forwarding) closed = true; // nothing reaches the caller once this returns
         await p.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
 
