@@ -66,15 +66,21 @@ public static class Proc
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (timeout is { } t) cts.CancelAfter(t);
         var timedOut = false;
+        var givenUp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var forwarding = new object();
+        var closed = false;
         using var reg = cts.Token.Register(() =>
         {
             timedOut = !ct.IsCancellationRequested;
             KillTree(p);
+            _ = Task.Delay(OutputGrace).ContinueWith(_ => givenUp.TrySetResult(), TaskScheduler.Default);
         });
 
         var outTask = Pump(p.StandardOutput, false);
         var errTask = Pump(p.StandardError, true);
-        await Task.WhenAll(outTask, errTask).ConfigureAwait(false);
+        // A process that left the tree survives the kill and can hold the output open for good: it is not waited for.
+        await Task.WhenAny(Task.WhenAll(outTask, errTask), givenUp.Task).ConfigureAwait(false);
+        lock (forwarding) closed = true; // nothing reaches the caller once this returns
         await p.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
 
         if (timedOut) onText($"\n⏱ Stopped: exceeded the {timeout!.Value.TotalSeconds:0}s time limit.\n", true);
@@ -95,26 +101,36 @@ public static class Proc
                     int nl;
                     while ((nl = s.IndexOf('\n', start)) >= 0)
                     {
-                        onText(s.Substring(start, nl - start + 1), isError);
+                        Forward(s.Substring(start, nl - start + 1), isError);
                         start = nl + 1;
                     }
                     var rest = s[start..];
                     pending.Clear();
                     if (rest.Length == 0) continue;
                     var mark = rest.IndexOf('\u001e');
-                    if (mark < 0) onText(rest, isError);
+                    if (mark < 0) Forward(rest, isError);
                     else
                     {
-                        if (mark > 0) onText(rest[..mark], isError);
+                        if (mark > 0) Forward(rest[..mark], isError);
                         pending.Append(rest, mark, rest.Length - mark);
                     }
                 }
-                if (pending.Length > 0) onText(pending.ToString(), isError);
+                if (pending.Length > 0) Forward(pending.ToString(), isError);
             }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
+            catch (IOException) { } // the pipe was closed under a read that had been given up
+        }
+
+        void Forward(string text, bool isError)
+        {
+            lock (forwarding)
+                if (!closed) onText(text, isError);
         }
     }
+
+    /// <summary>How long output is still read after the process was killed.</summary>
+    static readonly TimeSpan OutputGrace = TimeSpan.FromSeconds(2);
 
     /// <summary>Runs to completion and returns (exit code, combined output). For short probes such as `docker ps`.</summary>
     public static async Task<(int Code, string Output)> Capture(string exe, IEnumerable<string> args, string? cwd = null,
