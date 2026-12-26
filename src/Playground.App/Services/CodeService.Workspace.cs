@@ -17,6 +17,9 @@ public sealed partial class CodeService
 
     const string GlobalUsingsPath = "/__playground/GlobalUsings.g.cs";
 
+    /// <summary>For tests: runs when a request has its turn and is about to read the project folder.</summary>
+    internal Action? BeforeSnapshot;
+
     /// <summary>Builds the current snapshot of the project (disk files + the editor buffer for <paramref name="path"/>). Caller holds the gate.</summary>
     Document? Sync(Ctx ctx, RefSet refs, string path, string text)
     {
@@ -114,6 +117,8 @@ public sealed partial class CodeService
         await ctx.Gate.WaitAsync(ct);
         try
         {
+            if (ctx.Removing) { ctx.Gate.Release(); return null; } // asked for before the removal, its turn came after
+            BeforeSnapshot?.Invoke();
             var doc = Sync(ctx, refs, path, text);
             if (doc is null) { ctx.Gate.Release(); return null; }
             var sourceText = await doc.GetTextAsync(ct);

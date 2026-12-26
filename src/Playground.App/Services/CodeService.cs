@@ -109,8 +109,8 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
     }
 
     /// <summary>
-    /// Stops the project's loads, runs <paramref name="remove"/> once their processes are gone, and drops what was
-    /// kept about it. No load starts in between, so none is left working in a folder that is no longer there.
+    /// Stops the project's loads, runs <paramref name="remove"/> once their processes are gone and no request is reading
+    /// the folder, and drops what was kept about it. No load or request starts on it in between.
     /// </summary>
     public async Task RemoveAsync(string project, Action remove)
     {
@@ -119,7 +119,9 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
         try
         {
             await StopLoads(ctx);
-            remove();
+            await ctx.Gate.WaitAsync(); // a request that has its turn is reading the folder
+            try { remove(); }
+            finally { ctx.Gate.Release(); }
         }
         finally { contexts.TryRemove(project, out _); } // also when it failed: the next request starts over
     }

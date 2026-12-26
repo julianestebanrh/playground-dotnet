@@ -19,15 +19,14 @@ public sealed partial class CodeService
 
     async Task<RefSet?> EnsureRefsAsync(Ctx ctx, CancellationToken ct)
     {
-        var dir = projects.Dir(ctx.Name);
-        if (!File.Exists(ProjectService.BuildFile(dir))) return null;
-        var info = projects.Get(ctx.Name);
-        var sdk = sdks.Resolve(info.Sdk);
-
         Task<RefSet?> task;
-        lock (ctx)
+        lock (ctx) // the folder is read under it: a removal waits here before it touches anything
         {
             if (ctx.Removing) return null;
+            var dir = projects.Dir(ctx.Name);
+            if (!File.Exists(ProjectService.BuildFile(dir))) return null;
+            var info = projects.Get(ctx.Name);
+            var sdk = sdks.Resolve(info.Sdk);
             // A file-based app is defined by the managed props, brought up to date with the "#:" lines here.
             // Under the lock, so that nothing is written into a project that is being deleted.
             if (ProjectService.IsSingleFile(dir)) projects.EnsureKit(dir);

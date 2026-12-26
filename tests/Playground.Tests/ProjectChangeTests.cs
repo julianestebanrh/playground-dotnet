@@ -70,6 +70,29 @@ public sealed class ProjectChangeTests : IAsyncLifetime
     async Task Reached() => Assert.True(await Task.Run(() => reached.Wait(Patience)), "the request never got there");
 
     [Fact]
+    public async Task A_rename_waits_for_the_completion_that_is_reading_the_project_folder()
+    {
+        var code = app.Services.GetRequiredService<CodeService>();
+        await code.Open(name).WaitAsync(Patience); // the references are loaded: completions answer from here on
+        code.BeforeSnapshot = HoldTheFirst();
+        var reading = Send("POST", $"{name}/code/complete", new { path = "Program.cs", text = "System.", offset = 7 });
+        await Reached();
+        var queued = code.CompleteAsync(name, "Program.cs", "System.", 7, null, CancellationToken.None);
+        var renamed = name + "-moved";
+        names.Add(renamed);
+
+        var rename = Send("POST", $"{name}/rename", new { to = renamed });
+        await Task.Delay(LongEnoughToAnswer);
+        var early = rename.IsCompleted;
+        carryOn.Set();
+
+        Assert.False(early, "the folder moved under a request that was reading it");
+        Assert.Equal(200, (int)(await reading).StatusCode);
+        Assert.False((await queued.WaitAsync(Patience)).Ready); // its turn came too late to be worth answering
+        Assert.Equal(200, (int)(await rename).StatusCode);
+    }
+
+    [Fact]
     public async Task Two_settings_saved_at_once_are_both_kept()
     {
         projects.BeforeSave = HoldTheFirst();
