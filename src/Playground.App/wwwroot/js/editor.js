@@ -353,8 +353,8 @@ registerBufferReloader(async (path) => {
   if (model.getValue() === content) return;
   model.pushStackElement(); // its own undo step, apart from what was typed before
   reloading = model;
-  model.pushEditOperations([], [{ range: model.getFullModelRange(), text: content }], () => null);
-  reloading = null;
+  try { model.pushEditOperations([], [{ range: model.getFullModelRange(), text: content }], () => null); }
+  finally { reloading = null; } // left set, nothing typed in this model would ever be saved
   model.pushStackElement();
 });
 
