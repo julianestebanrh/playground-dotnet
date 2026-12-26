@@ -341,8 +341,7 @@ test('a package typed into app.csproj shows up in the panel, and half typed XML 
   globalThis.fetch = async (path, init) => {
     if (init?.method === 'PUT') return new Response(null, { status: 204 });
     if (path !== '/api/projects/classic') return new Response('[]');
-    if (broken) return new Response(JSON.stringify({ error: 'Unexpected end of file' }), { status: 500 });
-    return new Response(JSON.stringify({ info: {}, files: [], packages: dapper }));
+    return new Response(JSON.stringify(broken ? { info: {}, files: [], packages: [], problem: 'app.csproj cannot be read' } : { info: {}, files: [], packages: dapper }));
   };
   const save = async () => { await saveFile('app.csproj'); await new Promise((r) => setTimeout(r, 10)); };
   Object.assign(S, { packages: [], toasts: [] });
@@ -352,8 +351,13 @@ test('a package typed into app.csproj shows up in the panel, and half typed XML 
 
   broken = true;
   await save();
-  assert.deepEqual(S.packages, dapper);
+  assert.equal(S.problem, 'app.csproj cannot be read'); // the Packages panel shows it
   assert.deepEqual(S.toasts, []);
+
+  broken = false;
+  await save();
+  assert.equal(S.problem, null);
+  assert.deepEqual(S.packages, dapper);
 });
 
 test('app.csproj stays read-only until every change to it is over', async () => {
@@ -483,4 +487,23 @@ test('a package change is not sent when the typed text cannot be saved, and the 
   assert.deepEqual(server.calls, []);
   assert.ok(!isLocked('app.csproj'));
   assert.equal(S.pkgBusy, null);
+});
+
+test('opening a project with a problem says it, and another project starts without it', async () => {
+  globalThis.fetch = async (path) => {
+    if (path.endsWith('/baseline')) return new Response('{}');
+    if (path === '/api/projects/broken') return new Response(JSON.stringify({ info: {}, files: [], packages: [], problem: 'app.csproj cannot be read' }));
+    if (path === '/api/projects/fine') return new Response(JSON.stringify({ info: {}, files: [], packages: [], problem: null }));
+    return new Response('[]');
+  };
+  const { S, openProject } = await import(new URL('js/store.js', root));
+  S.toasts = [];
+
+  await openProject('broken');
+  assert.equal(S.project, 'broken');
+  assert.equal(S.problem, 'app.csproj cannot be read');
+  assert.deepEqual(S.toasts.map((t) => t.message), ['app.csproj cannot be read']);
+
+  await openProject('fine');
+  assert.equal(S.problem, null);
 });

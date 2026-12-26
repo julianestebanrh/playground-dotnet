@@ -12,6 +12,7 @@ export const S = {
   ready: false, error: null,
   platform: 'mac', desktop: false, home: '', os: '', cores: 0, sdks: [], defaultSdk: null, templates: [], projects: [],
   project: null, info: null, files: [], packages: [], singleFile: false,
+  problem: null, // why the project file cannot be read
   locked: [], stale: [], // open buffers the server is rewriting, and those it rewrote that could not be read again
   tabs: [], active: null, dirty: {},
   view: prefs.get('pg.view', 'files'), sidebarOpen: prefs.get('pg.sidebarOpen', true),
@@ -124,9 +125,10 @@ export async function openProject(name) {
     }
     const active = tabs.find((t) => t.id === saved?.active)?.id || tabs[0]?.id || null;
     prefs.set('pg.last', name);
-    set({ project: name, info: p.info, files: p.files, packages: p.packages, singleFile: !!p.singleFile, stale: name === S.project ? S.stale : [], tabs, active, dirty: {}, run: freshRun(), history, baseline });
+    set({ project: name, info: p.info, files: p.files, packages: p.packages, problem: p.problem || null, singleFile: !!p.singleFile, stale: name === S.project ? S.stale : [], tabs, active, dirty: {}, run: freshRun(), history, baseline });
     persistTabs();
     refreshConnections();
+    if (p.problem) toast(p.problem, 'err');
   } catch (e) { fail(e); }
 }
 
@@ -139,7 +141,7 @@ export async function reloadProject() {
   if (!project) return;
   const p = await api.get(`/api/projects/${enc(project)}`);
   if (S.project !== project) return; // answered after moving on
-  set({ info: p.info, files: p.files, packages: p.packages, singleFile: !!p.singleFile });
+  set({ info: p.info, files: p.files, packages: p.packages, problem: p.problem || null, singleFile: !!p.singleFile });
 }
 
 export async function createProject({ name, template, sdk }) {
@@ -161,7 +163,7 @@ export async function deleteProject(name) {
     await refreshProjects();
     if (S.project === name) {
       prefs.set('pg.last', null);
-      set({ project: null, info: null, files: [], packages: [], singleFile: false, tabs: [], active: null, run: freshRun(), history: [] });
+      set({ project: null, info: null, files: [], packages: [], problem: null, singleFile: false, tabs: [], active: null, run: freshRun(), history: [] });
       if (S.projects[0]) await openProject(S.projects[0].name);
     }
     toast(`Deleted “${name}”`);

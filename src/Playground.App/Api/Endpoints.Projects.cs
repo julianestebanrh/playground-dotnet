@@ -1,3 +1,4 @@
+using System.Xml;
 using Playground.App.Core;
 using Playground.App.Services;
 
@@ -13,13 +14,23 @@ public static partial class Endpoints
         api.MapPost("/projects", async (CreateProject r, CancellationToken ct) =>
             await projects.CreateAsync(r.Name, r.Template ?? "hello", r.Sdk, ct));
 
-        api.MapGet("/projects/{name}", (string name) => new
+        api.MapGet("/projects/{name}", (string name) =>
         {
-            info = projects.Get(name),
-            files = projects.Files(name),
-            packages = projects.Packages(name),
-            singleFile = ProjectService.IsSingleFile(projects.Dir(name)),
-            running = runner.IsRunning(name),
+            var info = projects.Get(name);
+            List<PackageRef> packages = [];
+            string? problem = null;
+            // A project file broken by hand still opens, so that it can be repaired here.
+            try { packages = projects.Packages(name); }
+            catch (XmlException ex) { problem = $"{ProjectService.CsprojName} cannot be read: {ex.Message}"; }
+            return new
+            {
+                info,
+                files = projects.Files(name),
+                packages,
+                problem,
+                singleFile = ProjectService.IsSingleFile(projects.Dir(name)),
+                running = runner.IsRunning(name),
+            };
         });
 
         api.MapDelete("/projects/{name}", async (string name) =>

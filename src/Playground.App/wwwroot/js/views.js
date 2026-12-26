@@ -134,7 +134,8 @@ export function PackagesView() {
         <div class="grow"><b>Installing ${S.pkgBusy}…</b><div>Downloading and restoring. The first time can take a minute.</div>
           <div class="progress indeterminate" style="margin-top:8px"><i></i></div></div></div>`}
       <div class="section-label">Installed · ${S.packages.length}</div>
-      ${S.packages.length === 0 && html`<div class="muted" style="padding:2px 8px 8px">No packages yet. Search below to add one.</div>`}
+      ${S.problem && html`<div class="banner warn" role="alert" style="margin:4px 0">${icon('info')}<div>${S.problem}</div></div>`}
+      ${S.packages.length === 0 && !S.problem && html`<div class="muted" style="padding:2px 8px 8px">No packages yet. Search below to add one.</div>`}
       ${S.packages.map((p) => html`<div key=${p.id}>
         <div class="item">${icon('package', 15)}<span class="grow ellipsis" title=${p.id}>${p.id}</span><${VersionMenu} id=${p.id} current=${p.version} />
           <span class="acts" style="margin-left:0"><${IconBtn} icn="x" title="Remove" disabled=${!!S.pkgBusy} onClick=${() => removePackage(p.id)} /></span></div>

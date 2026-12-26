@@ -161,6 +161,28 @@ public sealed class ApiContractTests : IAsyncLifetime
         finally { db.Remove(id); }
     }
 
+    [Fact]
+    public async Task A_project_whose_project_file_does_not_parse_still_opens_and_says_why()
+    {
+        var projects = app.Services.GetRequiredService<ProjectService>();
+        var sdk = app.Services.GetRequiredService<SdkService>().Installed().First(s => s.Major >= 10);
+        var name = (await projects.CreateAsync("api-" + Guid.NewGuid().ToString("N")[..6], "hello", sdk.Version, CancellationToken.None)).Name;
+        try
+        {
+            projects.Write(name, ProjectService.CsprojName, "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGr");
+
+            using var response = await Send("GET", $"/api/projects/{name}", null);
+
+            Assert.Equal(200, (int)response.StatusCode);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var root = json.RootElement;
+            Assert.StartsWith("app.csproj cannot be read: ", root.GetProperty("problem").GetString());
+            Assert.Empty(root.GetProperty("packages").EnumerateArray());
+            Assert.Contains(root.GetProperty("files").EnumerateArray(), f => f.GetProperty("path").GetString() == ProjectService.CsprojName);
+        }
+        finally { projects.Delete(name); }
+    }
+
     Task<HttpResponseMessage> Send(string method, string path, string? body) =>
         http.SendAsync(new HttpRequestMessage(new HttpMethod(method), path)
         {
