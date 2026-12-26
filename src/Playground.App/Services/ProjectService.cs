@@ -32,8 +32,9 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     // Held while a project's source of packages is read and rewritten: the editor, the package list and an undo share it.
     readonly Lock projectFiles = new();
 
-    // Held while a project's settings are changed, and while its folder is moved or removed: two changes at once would
-    // undo each other, and one that finds the folder half gone takes it for another kind of project and writes into it.
+    // Held while a project's settings are changed, and while its folder is moved, removed or copied: two changes at once
+    // would undo each other, one that finds the folder half gone takes it for another kind of project and writes into it,
+    // and a copy could take playground.json half written.
     readonly Lock changes = new();
 
     // Held only while playground.json is read or written, so that no request sees it half written.
@@ -176,6 +177,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     public ProjectInfo Duplicate(string name)
     {
+        using var held = changes.EnterScope();
         var src = Dir(name);
         var baseName = Regex.Replace(name, @"-copy(-\d+)?$", "") + "-copy";
         var unique = baseName;

@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -173,6 +174,37 @@ public sealed class ProjectChangeTests : IAsyncLifetime
         Assert.Equal(200, (int)(await second).StatusCode);
         var info = projects.Get(name);
         Assert.Equal(("Debug", "one two"), (info.Config, info.Args));
+    }
+
+    [Fact]
+    public async Task A_project_duplicated_or_exported_while_its_settings_are_saved_gets_them_whole()
+    {
+        var copy = name + "-copy";
+        names.Add(copy);
+        var done = false;
+        var saving = Task.Run(() =>
+        {
+            for (var i = 0; !Volatile.Read(ref done); i++) projects.UpdateSettings(name, new(null, null, null, $"run {i}"));
+        });
+        var zip = Path.Combine(Path.GetTempPath(), name + ".zip");
+        try
+        {
+            for (var i = 0; i < 200; i++)
+            {
+                Assert.Equal(copy, projects.Duplicate(name).Name);
+                projects.Delete(copy);
+                projects.Export(name, zip);
+                using var archive = ZipFile.OpenRead(zip);
+                using var meta = archive.GetEntry("playground.json")!.Open();
+                using var parsed = JsonDocument.Parse(meta);
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref done, true);
+            File.Delete(zip);
+        }
+        await saving.WaitAsync(Patience);
     }
 
     [Fact]

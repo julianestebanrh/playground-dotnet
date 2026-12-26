@@ -19,6 +19,7 @@ public sealed partial class ProjectService
     /// <summary>Writes the project's sources. Build output, run history and local databases stay behind.</summary>
     public void Export(string name, string target)
     {
+        using var held = changes.EnterScope();
         var files = Shareable(Dir(name), "").ToList();
         if (files.Count > MaxImportEntries || files.Sum(f => new FileInfo(f.Path).Length) > MaxImportBytes)
             throw new ApiException(400, "That project is too large to export: it could not be imported back.");
