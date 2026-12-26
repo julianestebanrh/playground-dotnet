@@ -214,12 +214,13 @@ export async function cleanProject() {
 // ───────────── settings ─────────────
 export async function updateSettings(patch) {
   if (!S.project) return;
-  try { set({ info: await api.put(`/api/projects/${enc(S.project)}/settings`, patch) }); refreshProjects(); } catch (e) { fail(e); }
+  try { set({ info: await api.put(`/api/projects/${enc(S.project)}/settings`, patch) }); refreshProjects(); return true; } catch (e) { fail(e); }
 }
 export const setConfig = (config) => updateSettings({ config });
 export async function setSdk(version) {
-  await rewriting(S.singleFile ? ['global.json'] : [PROJECT_FILE, 'global.json'], () => updateSettings({ sdk: version }));
-  toast(`Project now targets ${S.info?.tfm} (SDK ${version}). Packages are restored on the next run.`, 'ok');
+  let switched = false;
+  await rewriting(S.singleFile ? ['global.json'] : [PROJECT_FILE, 'global.json'], async () => { switched = await updateSettings({ sdk: version }); });
+  if (switched) toast(`Project now targets ${S.info?.tfm} (SDK ${version}). Packages are restored on the next run.`, 'ok');
 }
 
 // ───────────── tabs & files ─────────────

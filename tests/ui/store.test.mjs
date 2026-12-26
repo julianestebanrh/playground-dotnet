@@ -321,3 +321,13 @@ test('an SDK switch in a single-file project leaves Program.cs writable', async 
   assert.deepEqual(server.calls, ['change', 'save Program.cs', 'reload global.json']);
   S.singleFile = false;
 });
+
+test('a refused SDK switch does not say the project now targets it', async () => {
+  const { S, setSdk } = await normalProject({});
+  globalThis.fetch = async () => new Response(JSON.stringify({ error: 'needs .NET 10' }), { status: 400 });
+  S.toasts = [];
+
+  await setSdk('9.0.100');
+
+  assert.deepEqual(S.toasts.map((t) => t.message), ['needs .NET 10']);
+});
