@@ -331,3 +331,25 @@ test('a refused SDK switch does not say the project now targets it', async () =>
 
   assert.deepEqual(S.toasts.map((t) => t.message), ['needs .NET 10']);
 });
+
+test('a package typed into app.csproj shows up in the panel, and half typed XML says nothing', async () => {
+  const dapper = [{ id: 'Dapper', version: '2.1.35' }];
+  let broken = false;
+  const { S, saveFile } = await normalProject({ 'app.csproj': 'typed' });
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'PUT') return new Response(null, { status: 204 });
+    if (path !== '/api/projects/classic') return new Response('[]');
+    if (broken) return new Response(JSON.stringify({ error: 'Unexpected end of file' }), { status: 500 });
+    return new Response(JSON.stringify({ info: {}, files: [], packages: dapper }));
+  };
+  const save = async () => { await saveFile('app.csproj'); await new Promise((r) => setTimeout(r, 10)); };
+  Object.assign(S, { packages: [], toasts: [] });
+
+  await save();
+  assert.deepEqual(S.packages, dapper);
+
+  broken = true;
+  await save();
+  assert.deepEqual(S.packages, dapper);
+  assert.deepEqual(S.toasts, []);
+});

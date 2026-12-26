@@ -135,8 +135,10 @@ export async function openProject(name) {
 function persistTabs() { if (S.project) prefs.set(`pg.tabs.${S.project}`, { tabs: S.tabs.map(({ sql, nonce, res, busy, run, ...tab }) => tab), active: S.active }); }
 
 export async function reloadProject() {
-  if (!S.project) return;
-  const p = await api.get(`/api/projects/${enc(S.project)}`);
+  const project = S.project;
+  if (!project) return;
+  const p = await api.get(`/api/projects/${enc(project)}`);
+  if (S.project !== project) return; // answered after moving on
   set({ info: p.info, files: p.files, packages: p.packages, singleFile: !!p.singleFile });
 }
 
@@ -322,6 +324,8 @@ export async function saveFile(path) {
       const directives = `${S.project}\n${content.match(/^[ \t]*#:.*$/gm)?.join('\n') || ''}`;
       if (directives !== savedDirectives) { savedDirectives = directives; await reloadProject(); } // a package typed by hand
     }
+    // The same in app.csproj. Half typed, it does not parse, and that is not worth a message.
+    if (!S.singleFile && path === PROJECT_FILE && !S.pkgBusy) reloadProject().catch(() => {});
   } catch (e) { fail(e); }
 }
 export function setRunOnSave(on) { set({ runOnSave: on }); prefs.set('pg.runOnSave', on); }
