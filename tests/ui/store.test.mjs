@@ -421,3 +421,20 @@ test('an SDK switch goes to the project it was asked for, even if another opens 
 
   assert.deepEqual(switched, ['/api/projects/classic/settings']);
 });
+
+test('a change in one project leaves the files of another writable', async () => {
+  const { S, removePackage, saveFile, isLocked, server } = await normalProject({ 'app.csproj': 'typed' });
+  server.hold = true;
+
+  const removal = removePackage('Humanizer');
+  await new Promise((r) => setTimeout(r, 10));
+  S.project = 'other';
+  assert.ok(!isLocked('app.csproj'));
+  await saveFile('app.csproj');
+  S.project = 'classic';
+  assert.ok(isLocked('app.csproj'));
+
+  server.finish();
+  await removal;
+  assert.deepEqual(server.calls, ['change', 'save app.csproj', 'reload app.csproj']);
+});

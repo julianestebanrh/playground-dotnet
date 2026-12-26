@@ -293,6 +293,9 @@ const ENTRY = 'Program.cs';
 const PROJECT_FILE = 'app.csproj';
 let savedDirectives = '';
 
+// Keyed by project too: a change goes on after the project is left.
+const lockKey = (project, path) => `${project}/${path}`;
+export const isLocked = (path) => S.locked.includes(lockKey(S.project, path));
 // A stale buffer still holds the text from before a change the server made: saving it would undo the change.
 export const isStale = (path) => S.stale.includes(path);
 async function reread(path) {
@@ -319,7 +322,7 @@ export async function saveFile(path) {
   clearTimeout(saveTimers[path]);
   if (isStale(path)) return reread(path);
   // The server is rewriting it: a buffer with nothing new in it would put the old text back.
-  if (S.locked.includes(path) && !S.dirty[path]) return;
+  if (isLocked(path) && !S.dirty[path]) return;
   const content = readBuffer(path);
   if (content == null) return;
   try {
@@ -332,7 +335,7 @@ export async function saveFile(path) {
       if (directives !== savedDirectives) { savedDirectives = directives; await reloadProject(); } // a package typed by hand
     }
     // The same in app.csproj. Half typed, it does not parse, and that is not worth a message.
-    if (!S.singleFile && path === PROJECT_FILE && !S.locked.includes(path)) reloadProject().catch(() => {});
+    if (!S.singleFile && path === PROJECT_FILE && !isLocked(path)) reloadProject().catch(() => {});
   } catch (e) { fail(e); }
 }
 export function setRunOnSave(on) { set({ runOnSave: on }); prefs.set('pg.runOnSave', on); }
@@ -341,7 +344,7 @@ export function setRunOnSave(on) { set({ runOnSave: on }); prefs.set('pg.runOnSa
 export async function saveAndRun(path) {
   await saveFile(path);
   // A package change skips the save and leaves the project half restored: nothing to run yet.
-  if (S.runOnSave && !S.pkgBusy && !S.locked.includes(path) && !isStale(path) && !S.dirty[path]) await run();
+  if (S.runOnSave && !S.pkgBusy && !isLocked(path) && !isStale(path) && !S.dirty[path]) await run();
 }
 
 export async function saveAll() { await Promise.all(Object.keys(S.dirty).map(saveFile)); }
@@ -381,8 +384,8 @@ export async function renameFile(path) {
 // What was typed in them is saved first, their buffers are read-only meanwhile (locked), and then take the server's
 // text, which after a failed change is the one from before. While that cannot be read they stay read-only (stale).
 async function rewriting(paths, change) {
-  const project = S.project;
-  set({ locked: [...S.locked, ...paths] });
+  const project = S.project, keys = paths.map((path) => lockKey(project, path));
+  set({ locked: [...S.locked, ...keys] });
   try {
     for (const path of paths) {
       if (S.dirty[path]) await saveFile(path);
@@ -393,7 +396,7 @@ async function rewriting(paths, change) {
     return true;
   } finally {
     const locked = [...S.locked];
-    for (const path of paths) locked.splice(locked.indexOf(path), 1); // once each: another change may hold it too
+    for (const key of keys) locked.splice(locked.indexOf(key), 1); // once each: another change may hold it too
     set({ locked });
   }
 }
