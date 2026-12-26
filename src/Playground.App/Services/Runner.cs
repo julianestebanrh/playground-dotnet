@@ -80,7 +80,10 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
     readonly ConcurrentDictionary<string, SemaphoreSlim> _changes = new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> _changing = new(StringComparer.OrdinalIgnoreCase); // guarded by _warming
 
-    /// <summary>Runs a change that moves or removes the project's folder: one at a time, with no warm-up beside it.</summary>
+    /// <summary>
+    /// Runs a change that moves, removes or rebuilds what is in the project's folder: one at a time, with no warm-up
+    /// beside it. So a delete or a rename waits for a clean or a package change, and those wait for each other.
+    /// </summary>
     public async Task ChangeAsync(string project, Func<Task> change)
     {
         var turn = _changes.GetOrAdd(project, _ => new SemaphoreSlim(1, 1));

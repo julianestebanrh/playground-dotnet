@@ -63,14 +63,16 @@ public static partial class Endpoints
         api.MapPost("/projects/{name}/duplicate", (string name) => projects.Duplicate(name));
         api.MapPost("/projects/{name}/clean", async (string name) =>
         {
-            await runner.StopWarmAsync(name);
-            projects.Clean(name);
+            await runner.ChangeAsync(name, () => { projects.Clean(name); return Task.CompletedTask; });
             return Results.NoContent();
         });
         api.MapPut("/projects/{name}/settings", async (string name, ProjectService.SettingsPatch p) =>
         {
-            if (p.Sdk is not null) await runner.StopWarmAsync(name); // switching SDK deletes the build output
-            return projects.UpdateSettings(name, p);
+            // The rest of the settings do not wait: Run reads them from disk, even while a package is being installed.
+            if (p.Sdk is null) return projects.UpdateSettings(name, p);
+            ProjectInfo? updated = null; // switching SDK deletes the build output
+            await runner.ChangeAsync(name, () => { updated = projects.UpdateSettings(name, p); return Task.CompletedTask; });
+            return updated;
         });
     }
 }

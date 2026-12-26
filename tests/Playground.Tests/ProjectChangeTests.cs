@@ -92,6 +92,50 @@ public sealed class ProjectChangeTests : IAsyncLifetime
         Assert.Equal(200, (int)(await rename).StatusCode);
     }
 
+    [Theory]
+    [InlineData("POST", "clean")]
+    [InlineData("PUT", "settings")]
+    [InlineData("DELETE", "packages/Humanizer.Core")]
+    public async Task A_delete_waits_for_a_change_that_is_waiting_for_the_background_build(string method, string route)
+    {
+        projects.SetPackage(name, "Humanizer.Core", "2.14.1");
+        var build = new TaskCompletionSource();
+        _ = app.Services.GetRequiredService<Runner>().WarmAsync(name, _ => build.Task); // ends only when told to, stopped or not
+        var change = Send(method, $"{name}/{route}", route == "settings" ? new { sdk } : null);
+        await Task.Delay(LongEnoughToAnswer);
+
+        var delete = Send("DELETE", name);
+        await Task.Delay(LongEnoughToAnswer);
+        var early = delete.IsCompleted;
+        build.SetResult();
+
+        Assert.False(early, "the delete did not wait for the change");
+        Assert.True((await change).IsSuccessStatusCode, await (await change).Content.ReadAsStringAsync());
+        Assert.Equal(204, (int)(await delete).StatusCode);
+        Assert.False(Exists(name));
+    }
+
+    [Fact]
+    public async Task While_a_package_is_installed_settings_are_saved_at_once_and_a_delete_waits()
+    {
+        projects.BeforeRestore = HoldTheFirst();
+        var add = Send("POST", $"{name}/packages", new { id = "Humanizer.Core", version = "2.14.1" });
+        await Reached();
+
+        // Run builds with the configuration on disk: choosing one must not queue behind a restore.
+        using var settings = await Send("PUT", $"{name}/settings", new { config = "Debug" }).WaitAsync(Patience);
+        var delete = Send("DELETE", name);
+        await Task.Delay(LongEnoughToAnswer);
+        var early = delete.IsCompleted;
+        carryOn.Set();
+
+        Assert.Equal(200, (int)settings.StatusCode);
+        Assert.False(early, "the delete did not wait for the restore");
+        Assert.Equal(200, (int)(await add).StatusCode);
+        Assert.Equal(204, (int)(await delete).StatusCode);
+        Assert.False(Exists(name));
+    }
+
     [Fact]
     public async Task Two_settings_saved_at_once_are_both_kept()
     {

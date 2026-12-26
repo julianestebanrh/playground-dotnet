@@ -26,16 +26,22 @@ public static partial class Endpoints
 
         api.MapPost("/projects/{name}/packages", async (string name, AddPackage r, CancellationToken ct) =>
         {
-            await runner.StopWarmAsync(name);
-            return await projects.AddPackageAsync(name, r.Id, r.Version, ct);
+            AddedPackage? added = null;
+            await runner.ChangeAsync(name, async () => added = await projects.AddPackageAsync(name, r.Id, r.Version, ct));
+            return added;
         });
 
         api.MapDelete("/projects/{name}/packages/{id}", async (string name, string id) =>
         {
-            await runner.StopWarmAsync(name);
-            projects.RemovePackage(name, id);
-            projects.EnsureKit(projects.Dir(name));
-            return projects.Packages(name);
+            List<PackageRef> left = [];
+            await runner.ChangeAsync(name, () =>
+            {
+                projects.RemovePackage(name, id);
+                projects.EnsureKit(projects.Dir(name));
+                left = projects.Packages(name);
+                return Task.CompletedTask;
+            });
+            return left;
         });
 
         api.MapGet("/nuget/search", async (string? q, bool? pre, CancellationToken ct) =>
