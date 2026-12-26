@@ -454,3 +454,17 @@ test('a package typed just before a change that fails still shows up in the pane
 
   assert.deepEqual(S.packages, dapper);
 });
+
+test('closing a tab or changing packages again never saves a buffer that could not be reread', async () => {
+  const { S, removePackage, closeTab, registerBufferReloader, server } = await normalProject({ 'app.csproj': 'old' });
+  registerBufferReloader(async () => { throw new Error('in use'); });
+  await removePackage('Humanizer');
+  server.calls.length = 0;
+  S.tabs = [{ kind: 'file', id: 'file:app.csproj', path: 'app.csproj' }];
+
+  await removePackage('Dapper');
+  await closeTab('file:app.csproj');
+
+  assert.deepEqual(server.calls, ['change']);
+  assert.deepEqual(S.stale, ['app.csproj']);
+});
