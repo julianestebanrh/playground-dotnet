@@ -1,7 +1,7 @@
 // Monaco bootstrap (local AMD build, works offline), themes, C# snippets and the file editor component.
 import { html, useRef, useEffect, extOf } from './ui.js';
 import { api, enc } from './api.js';
-import { S, set, notify, markDirty, saveAndRun, registerBufferReader, registerBufferReloader, run, openFile } from './store.js';
+import { S, set, notify, markDirty, saveAndRun, isStale, registerBufferReader, registerBufferReloader, run, openFile } from './store.js';
 
 let monacoPromise = null;
 
@@ -416,7 +416,7 @@ export function EditorView({ visible }) {
 
   useEffect(() => { if (visible && editor) editor.layout(); }, [visible]);
 
-  const readOnly = S.singleFile && !!S.pkgBusy; // the server is rewriting Program.cs
+  const readOnly = (S.singleFile && !!S.pkgBusy) || isStale(path); // the server is rewriting it, or did and it is not read yet
   useEffect(() => { editor?.updateOptions({ readOnly }); }, [readOnly, S.editorReady]);
 
   return html`<div class="editor-host" ref=${host} style=${{ display: visible ? 'block' : 'none' }}></div>`;

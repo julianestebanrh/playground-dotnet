@@ -203,3 +203,47 @@ test('Cmd+S does not run while a package change is still going', async () => {
   setRunOnSave(false);
   Object.assign(S, { singleFile: false, pkgBusy: null });
 });
+
+test('a Program.cs that could not be reread after a package change is read again instead of saved', async () => {
+  const puts = [];
+  let runs = 0, readable = false, buffer = 'text from before the change';
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'PUT' && path.endsWith('/file')) puts.push(JSON.parse(init.body).content);
+    if (path.endsWith('/run')) runs++;
+    if (path === '/api/projects/two') return new Response(JSON.stringify({ info: {}, files: [], packages: [] }));
+    if (path.endsWith('/baseline')) return new Response('{}');
+    return new Response(path.endsWith('/run') ? '' : '[]');
+  };
+  const { S, removePackage, saveFile, saveAndRun, setRunOnSave, openProject, isStale, registerBufferReader, registerBufferReloader } = await import(new URL('js/store.js', root));
+  registerBufferReader(() => buffer);
+  registerBufferReloader(async () => {
+    if (!readable) throw new Error('the file is in use');
+    buffer = 'text the server wrote';
+  });
+  Object.assign(S, { project: 'one', singleFile: true, dirty: {}, pkgBusy: null, toasts: [] });
+
+  await removePackage('Humanizer');
+  assert.ok(isStale('Program.cs'));
+  assert.ok(S.toasts.some((t) => t.message.includes('the file is in use')));
+
+  setRunOnSave(true);
+  S.run.status = 'idle';
+  await saveAndRun('Program.cs');
+  setRunOnSave(false);
+  assert.deepEqual(puts, []); // it would put the package back
+  assert.equal(runs, 0); // what would run is not what the editor shows
+
+  readable = true;
+  await saveFile('Program.cs');
+  assert.equal(buffer, 'text the server wrote');
+  assert.ok(!isStale('Program.cs'));
+  assert.deepEqual(puts, []);
+  await saveFile('Program.cs');
+  assert.deepEqual(puts, ['text the server wrote']);
+
+  readable = false;
+  await removePackage('Dapper');
+  await openProject('two'); // the buffers go with the project
+  assert.ok(!isStale('Program.cs'));
+  S.singleFile = false;
+});
