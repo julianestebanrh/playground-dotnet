@@ -400,3 +400,24 @@ test('text typed while a save is in flight is still saved before a change', asyn
 
   assert.deepEqual(sent, ['typed', 'typed, and more']);
 });
+
+test('an SDK switch goes to the project it was asked for, even if another opens meanwhile', async () => {
+  const switched = [];
+  let finishSave;
+  const { S, setSdk } = await normalProject({ 'global.json': '{}' });
+  const answer = globalThis.fetch;
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'PUT' && path.endsWith('/file')) await new Promise((r) => { finishSave = r; });
+    if (path.endsWith('/settings')) switched.push(path);
+    return answer(path, init);
+  };
+  S.dirty = { 'global.json': true };
+
+  const change = setSdk('11.0.100');
+  await new Promise((r) => setTimeout(r, 10));
+  Object.assign(S, { project: 'other', dirty: {} });
+  finishSave();
+  await change;
+
+  assert.deepEqual(switched, ['/api/projects/classic/settings']);
+});
