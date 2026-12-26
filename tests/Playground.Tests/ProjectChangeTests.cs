@@ -70,6 +70,21 @@ public sealed class ProjectChangeTests : IAsyncLifetime
 
     async Task Reached() => Assert.True(await Task.Run(() => reached.Wait(Patience)), "the request never got there");
 
+    [Theory]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>")] // not XML
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\" />")] // nowhere to write the name
+    public async Task A_project_whose_project_file_cannot_be_read_can_still_be_renamed(string broken)
+    {
+        File.WriteAllText(Path.Combine(projects.Dir(name), ProjectService.CsprojName), broken);
+        var renamed = name + "-moved";
+        names.Add(renamed);
+
+        var response = await Send("POST", $"{name}/rename", new { to = renamed });
+
+        Assert.Equal(200, (int)response.StatusCode);
+        Assert.Equal(broken, File.ReadAllText(Path.Combine(projects.Dir(renamed), ProjectService.CsprojName))); // left for the person to fix
+    }
+
     [Fact]
     public async Task A_refused_rename_keeps_the_language_workspace()
     {

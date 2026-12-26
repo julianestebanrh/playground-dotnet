@@ -199,8 +199,13 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     void SetAssemblyName(string dir, string name)
     {
         if (IsSingleFile(dir)) { EnsureKit(dir); return; }
-        SetCsprojProperty(dir, "AssemblyName", AssemblyIdentifier(name));
-        SetCsprojProperty(dir, "RootNamespace", AssemblyIdentifier(name));
+        try
+        {
+            SetCsprojProperty(dir, "AssemblyName", AssemblyIdentifier(name));
+            SetCsprojProperty(dir, "RootNamespace", AssemblyIdentifier(name));
+        }
+        // The folder has already moved or been copied: a project file nobody can read stays as it is, for its owner to fix.
+        catch (Exception ex) when (ex is System.Xml.XmlException or InvalidOperationException) { }
     }
 
     static void CopyDir(string src, string dst)
