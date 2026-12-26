@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -32,10 +33,12 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     // Held while a project's source of packages is read and rewritten: the editor, the package list and an undo share it.
     readonly Lock projectFiles = new();
 
-    // Held while a project's settings are changed, and while its folder is moved, removed or copied: two changes at once
-    // would undo each other, one that finds the folder half gone takes it for another kind of project and writes into it,
-    // and a copy could take playground.json half written.
-    readonly Lock changes = new();
+    // One per project, held while its settings are changed and while its folder is moved, removed or copied: two changes
+    // at once would undo each other, one that finds the folder half gone takes it for another kind of project and writes
+    // into it, and a copy could take playground.json half written.
+    readonly ConcurrentDictionary<string, Lock> changes = new(StringComparer.OrdinalIgnoreCase);
+
+    Lock Changes(string name) => changes.GetOrAdd(name, _ => new Lock());
 
     // Held only while playground.json is read or written, so that no request sees it half written.
     readonly Lock metadata = new();
@@ -152,14 +155,14 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     public void Delete(string name)
     {
-        using var held = changes.EnterScope();
+        using var held = Changes(name).EnterScope();
         var dir = Dir(name);
         Directory.Delete(dir, true);
     }
 
     public ProjectInfo Rename(string name, string to)
     {
-        using var held = changes.EnterScope();
+        using var held = Changes(name).EnterScope();
         var dir = Dir(name);
         to = to.Trim();
         if (!ValidName(to)) throw new ApiException(400, "Invalid project name.");
@@ -177,7 +180,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     public ProjectInfo Duplicate(string name)
     {
-        using var held = changes.EnterScope();
+        using var held = Changes(name).EnterScope();
         var src = Dir(name);
         var baseName = Regex.Replace(name, @"-copy(-\d+)?$", "") + "-copy";
         var unique = baseName;
@@ -239,7 +242,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     public ProjectInfo UpdateSettings(string name, SettingsPatch patch)
     {
-        using var held = changes.EnterScope();
+        using var held = Changes(name).EnterScope();
         var info = Get(name);
         var dir = Dir(name);
         if (patch.Config is { } cfg)
@@ -269,7 +272,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     /// <summary>Adds a database to the ones the project runs with.</summary>
     public void LinkDatabase(string name, string connectionId)
     {
-        using var held = changes.EnterScope(); // the list is read and written back: no save may land in between
+        using var held = Changes(name).EnterScope(); // the list is read and written back: no save may land in between
         var info = Get(name);
         UpdateSettings(name, new SettingsPatch(null, null, [.. info.Connections, connectionId], null));
     }

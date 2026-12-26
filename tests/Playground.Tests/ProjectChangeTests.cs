@@ -193,6 +193,24 @@ public sealed class ProjectChangeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_change_held_up_in_one_project_does_not_hold_up_another()
+    {
+        var other = (await projects.CreateAsync("chg-" + Guid.NewGuid().ToString("N")[..6], "hello", sdk, CancellationToken.None)).Name;
+        names.Add(other);
+        projects.BeforeSave = HoldTheFirst(); // stands for a long copy or export
+        var held = Send("PUT", $"{name}/settings", new { args = "one" });
+        await Reached();
+
+        var free = Send("PUT", $"{other}/settings", new { args = "two" });
+        var answered = await Task.WhenAny(free, Task.Delay(TimeSpan.FromSeconds(10))) == free;
+        carryOn.Set();
+
+        Assert.True(answered, "a change in another project waited");
+        Assert.Equal(200, (int)(await free).StatusCode);
+        Assert.Equal(200, (int)(await held).StatusCode);
+    }
+
+    [Fact]
     public async Task A_project_duplicated_or_exported_while_its_settings_are_saved_gets_them_whole()
     {
         var copy = name + "-copy";
