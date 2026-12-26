@@ -136,6 +136,28 @@ public sealed class ProjectChangeTests : IAsyncLifetime
         Assert.False(Exists(name));
     }
 
+    [Theory]
+    [InlineData("DELETE")]
+    [InlineData("POST")]
+    public async Task A_delete_or_rename_waits_for_the_settings_being_saved(string method)
+    {
+        projects.BeforeSave = HoldTheFirst();
+        var save = Send("PUT", $"{name}/settings", new { args = "one two" });
+        await Reached();
+        var renamed = name + "-moved";
+        names.Add(renamed);
+
+        var change = method == "DELETE" ? Send("DELETE", name) : Send("POST", $"{name}/rename", new { to = renamed });
+        await Task.Delay(LongEnoughToAnswer);
+        var early = change.IsCompleted;
+        carryOn.Set();
+
+        Assert.False(early, "the folder went while its settings were being saved");
+        Assert.Equal(200, (int)(await save).StatusCode);
+        Assert.True((await change).IsSuccessStatusCode);
+        Assert.False(Exists(name));
+    }
+
     [Fact]
     public async Task Two_settings_saved_at_once_are_both_kept()
     {

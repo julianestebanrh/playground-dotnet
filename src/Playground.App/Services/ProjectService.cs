@@ -32,7 +32,8 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     // Held while a project's source of packages is read and rewritten: the editor, the package list and an undo share it.
     readonly Lock projectFiles = new();
 
-    // Held while a project's settings are changed, so that two changes at once do not undo each other.
+    // Held while a project's settings are changed, and while its folder is moved or removed: two changes at once would
+    // undo each other, and one that finds the folder half gone takes it for another kind of project and writes into it.
     readonly Lock changes = new();
 
     // Held only while playground.json is read or written, so that no request sees it half written.
@@ -150,12 +151,14 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     public void Delete(string name)
     {
+        using var held = changes.EnterScope();
         var dir = Dir(name);
         Directory.Delete(dir, true);
     }
 
     public ProjectInfo Rename(string name, string to)
     {
+        using var held = changes.EnterScope();
         var dir = Dir(name);
         to = to.Trim();
         if (!ValidName(to)) throw new ApiException(400, "Invalid project name.");
