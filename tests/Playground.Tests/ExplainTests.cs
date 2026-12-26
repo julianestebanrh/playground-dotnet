@@ -112,6 +112,19 @@ public sealed class ExplainTests : IAsyncLifetime
         Assert.StartsWith("Only a single", error.Message);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("oracle")]
+    public async Task A_captured_query_without_a_provider_that_has_plans_is_refused(string? provider)
+    {
+        var target = provider is null ? null : new QueryTarget(provider, null, null, null, null);
+
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Explain(Request("select 1") with { Target = target }));
+
+        Assert.Equal(400, refused.Status);
+        Assert.Equal("Plans are available for SQLite, PostgreSQL and MySQL.", refused.Message);
+    }
+
     [Fact]
     public async Task Sql_Server_has_no_plans()
     {

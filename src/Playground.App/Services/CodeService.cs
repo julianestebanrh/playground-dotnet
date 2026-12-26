@@ -102,7 +102,8 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
         {
             (stop, stopped) = (ctx.LoadStop, ctx.Loads);
             (ctx.LoadStop, ctx.Loads) = (new(), Task.CompletedTask);
-            ctx.Key = ""; // a stopped load says nothing about the project: the next request loads again
+            // A stopped load says nothing about the project: the next request loads again. With none running, what was loaded stands.
+            if (!stopped.IsCompleted) ctx.Key = "";
         }
         stop.Cancel();
         return stopped;
@@ -111,20 +112,34 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
     /// <summary>
     /// Stops the project's loads, runs <paramref name="remove"/> once their processes are gone and no request is reading
     /// the folder, and drops what was kept about it. No load or request starts on it in between.
+    /// When <paramref name="remove"/> fails, the project is still there and so is its workspace.
     /// </summary>
     public async Task RemoveAsync(string project, Action remove)
     {
         var ctx = Context(project);
         lock (ctx) ctx.Removing = true;
+        var removed = false;
         try
         {
             await StopLoads(ctx);
             await ctx.Gate.WaitAsync(); // a request that has its turn is reading the folder
-            try { remove(); }
+            try
+            {
+                remove();
+                removed = true;
+            }
             finally { ctx.Gate.Release(); }
         }
-        finally { contexts.TryRemove(project, out _); } // also when it failed: the next request starts over
+        finally
+        {
+            // Once removed it stays marked, so that a request queued for its turn does not read what is gone.
+            if (removed) contexts.TryRemove(project, out _);
+            else lock (ctx) ctx.Removing = false;
+        }
     }
+
+    /// <summary>The live Roslyn workspace of the project, or null.</summary>
+    internal object? Workspace(string project) => contexts.TryGetValue(project, out var ctx) ? ctx.Ws : null;
 
     Ctx Context(string project)
     {

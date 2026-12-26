@@ -71,6 +71,32 @@ public sealed class ProjectChangeTests : IAsyncLifetime
     async Task Reached() => Assert.True(await Task.Run(() => reached.Wait(Patience)), "the request never got there");
 
     [Fact]
+    public async Task A_refused_rename_keeps_the_language_workspace()
+    {
+        var other = (await projects.CreateAsync(name + "-other", "hello", null, CancellationToken.None)).Name;
+        names.Add(other);
+        var code = app.Services.GetRequiredService<CodeService>();
+
+        async Task<object?> Workspace()
+        {
+            const string text = "System.Cons";
+            for (var i = 0; i < 60; i++)
+            {
+                if ((await code.CompleteAsync(name, "Program.cs", text, text.Length, null, CancellationToken.None)).Ready) return code.Workspace(name);
+                await Task.Delay(500);
+            }
+            throw new TimeoutException("The language service never became ready.");
+        }
+
+        var before = await Workspace();
+        var refused = await Send("POST", $"{name}/rename", new { to = other });
+
+        Assert.Equal(409, (int)refused.StatusCode);
+        Assert.NotNull(before);
+        Assert.Same(before, await Workspace()); // neither dropped nor rebuilt
+    }
+
+    [Fact]
     public async Task A_rename_waits_for_the_completion_that_is_reading_the_project_folder()
     {
         var code = app.Services.GetRequiredService<CodeService>();
