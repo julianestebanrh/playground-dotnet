@@ -32,6 +32,12 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     // Held while a project's source of packages is read and rewritten: the editor, the package list and an undo share it.
     readonly Lock projectFiles = new();
 
+    // Held while a project's settings are changed, so that two changes at once do not undo each other.
+    readonly Lock changes = new();
+
+    // Held only while playground.json is read or written, so that no request sees it half written.
+    readonly Lock metadata = new();
+
     static readonly HashSet<string> TextExt = new(StringComparer.OrdinalIgnoreCase)
         { ".cs", ".csproj", ".json", ".md", ".txt", ".sql", ".xml", ".props", ".targets", ".razor", ".cshtml", ".html", ".css", ".js", ".yml", ".yaml", ".config", ".csx", ".http" };
 
@@ -45,6 +51,9 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     private static partial Regex ReservedRx();
 
     static bool ValidName(string name) => NameRx().IsMatch(name) && !name.EndsWith('.') && !name.EndsWith(' ') && !ReservedRx().IsMatch(name);
+
+    /// <summary>For tests: runs when changed settings are about to be saved.</summary>
+    internal Action? BeforeSave;
 
     // ───────────────────────────── lookup ─────────────────────────────
 
@@ -60,7 +69,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     {
         var meta = Path.Combine(Dir(name), MetaName);
         if (!File.Exists(meta)) throw new ApiException(404, $"'{name}' is not a Playground project.");
-        var info = JsonSerializer.Deserialize<ProjectInfo>(File.ReadAllText(meta), Net.Json) ?? new ProjectInfo();
+        var info = JsonSerializer.Deserialize<ProjectInfo>(ReadMeta(meta), Net.Json) ?? new ProjectInfo();
         info.Name = name;
         return info;
     }
@@ -68,7 +77,13 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
     void Save(ProjectInfo info)
     {
         var meta = Path.Combine(Dir(info.Name), MetaName);
-        File.WriteAllText(meta, JsonSerializer.Serialize(info, new JsonSerializerOptions(Net.Json) { WriteIndented = true }));
+        var json = JsonSerializer.Serialize(info, new JsonSerializerOptions(Net.Json) { WriteIndented = true });
+        lock (metadata) File.WriteAllText(meta, json);
+    }
+
+    string ReadMeta(string path)
+    {
+        lock (metadata) return File.ReadAllText(path);
     }
 
     public List<ProjectSummary> List()
@@ -80,7 +95,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
             if (!File.Exists(meta)) continue;
             try
             {
-                var info = JsonSerializer.Deserialize<ProjectInfo>(File.ReadAllText(meta), Net.Json);
+                var info = JsonSerializer.Deserialize<ProjectInfo>(ReadMeta(meta), Net.Json);
                 if (info is null) continue;
                 list.Add(new ProjectSummary(Path.GetFileName(dir), info.Template, info.Tfm, info.Sdk, File.GetLastWriteTimeUtc(meta)));
             }
@@ -219,6 +234,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     public ProjectInfo UpdateSettings(string name, SettingsPatch patch)
     {
+        using var held = changes.EnterScope();
         var info = Get(name);
         var dir = Dir(name);
         if (patch.Config is { } cfg)
@@ -239,6 +255,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
             WriteGlobalJson(dir, sdk);
             CleanBuild(dir);
         }
+        BeforeSave?.Invoke();
         Save(info);
         if (single) EnsureKit(dir); // the target framework is in the managed props, written from the metadata
         return info;

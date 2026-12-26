@@ -1,0 +1,109 @@
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
+using Playground.App.Core;
+using Playground.App.Services;
+using Xunit;
+
+namespace Playground.Tests;
+
+/// <summary>Requests that reach one project at the same time must not pull its folder from under each other.</summary>
+[Collection("dotnet root")] // restores for real, so it must not see the fake runtime of the uninstall tests
+public sealed class ProjectChangeTests : IAsyncLifetime
+{
+    static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
+    static readonly TimeSpan LongEnoughToAnswer = TimeSpan.FromMilliseconds(500);
+
+    readonly WebApplication app = Playground.App.Program.Build([], 0);
+    readonly List<string> names = [];
+    readonly ManualResetEventSlim reached = new();
+    readonly ManualResetEventSlim carryOn = new();
+    HttpClient http = null!;
+    ProjectService projects = null!;
+    string name = "";
+    string sdk = "";
+
+    public async Task InitializeAsync()
+    {
+        await app.StartAsync();
+        http = new HttpClient(new SocketsHttpHandler { UseCookies = false }) { BaseAddress = new Uri(app.Urls.First()) };
+        http.DefaultRequestHeaders.Add("Cookie", $"{Security.CookieName}={Security.Token}");
+        projects = app.Services.GetRequiredService<ProjectService>();
+        sdk = app.Services.GetRequiredService<SdkService>().Installed().First(s => s.Major >= 10).Version;
+        name = (await projects.CreateAsync("chg-" + Guid.NewGuid().ToString("N")[..6], "hello", sdk, CancellationToken.None)).Name;
+        names.Add(name);
+    }
+
+    public async Task DisposeAsync()
+    {
+        carryOn.Set();
+        foreach (var n in names.Where(Exists))
+        {
+            await app.Services.GetRequiredService<Runner>().StopWarmAsync(n);
+            projects.Delete(n);
+        }
+        http.Dispose();
+        await app.DisposeAsync();
+    }
+
+    static bool Exists(string project) => Directory.Exists(Path.Combine(Paths.Projects, project));
+
+    Task<HttpResponseMessage> Send(string method, string path, object? body = null) =>
+        http.SendAsync(new HttpRequestMessage(new HttpMethod(method), $"/api/projects/{path}")
+        {
+            Content = body is null ? null : new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
+        });
+
+    /// <summary>Holds the first caller of a test hook until the test says to carry on.</summary>
+    Action HoldTheFirst()
+    {
+        var callers = 0;
+        return () =>
+        {
+            if (Interlocked.Increment(ref callers) != 1) return;
+            reached.Set();
+            carryOn.Wait(Patience);
+        };
+    }
+
+    async Task Reached() => Assert.True(await Task.Run(() => reached.Wait(Patience)), "the request never got there");
+
+    [Fact]
+    public async Task Two_settings_saved_at_once_are_both_kept()
+    {
+        projects.BeforeSave = HoldTheFirst();
+        var first = Send("PUT", $"{name}/settings", new { config = "Debug" });
+        await Reached();
+
+        var second = Send("PUT", $"{name}/settings", new { args = "one two" });
+        await Task.WhenAny(second, Task.Delay(LongEnoughToAnswer));
+        carryOn.Set();
+
+        Assert.Equal(200, (int)(await first).StatusCode);
+        Assert.Equal(200, (int)(await second).StatusCode);
+        var info = projects.Get(name);
+        Assert.Equal(("Debug", "one two"), (info.Config, info.Args));
+    }
+
+    [Fact]
+    public async Task A_project_can_be_read_while_its_settings_are_saved()
+    {
+        var done = false;
+        var saving = Task.Run(() =>
+        {
+            for (var i = 0; i < 2000; i++) projects.UpdateSettings(name, new(null, null, null, $"run {i}"));
+            Volatile.Write(ref done, true);
+        });
+        var reading = Enumerable.Range(0, 3).Select(_ => Task.Run(() =>
+        {
+            while (!Volatile.Read(ref done))
+            {
+                Assert.Equal("hello", projects.Get(name).Template);
+                Assert.Contains(projects.List(), p => p.Name == name);
+            }
+        })).ToList();
+
+        await Task.WhenAll([saving, .. reading]).WaitAsync(Patience);
+    }
+}
