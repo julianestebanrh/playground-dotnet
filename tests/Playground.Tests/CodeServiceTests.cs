@@ -151,6 +151,22 @@ public class CodeServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_removal_that_fails_half_way_does_not_keep_what_was_loaded()
+    {
+        if (!HasSdk) return;
+        await Complete("//builds the workspace\n");
+
+        await Assert.ThrowsAsync<IOException>(() => code.RemoveAsync(name, () =>
+        {
+            Directory.Delete(Path.Combine(projects.Dir(name), ".pg"), true); // gone before the delete gave up
+            throw new IOException("in use");
+        }));
+
+        var r = await Complete("var xs = new List<int>();\nxs.Cou");
+        Assert.Contains(r.Items, i => i.Label == "Count");
+    }
+
+    [Fact]
     public async Task Evicted_workspaces_are_rebuilt_on_the_next_request()
     {
         if (!HasSdk) return;

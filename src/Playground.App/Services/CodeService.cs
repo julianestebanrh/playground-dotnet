@@ -4,6 +4,8 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Completion;
 using Microsoft.CodeAnalysis.CSharp;
 
+using Playground.App.Core;
+
 namespace Playground.App.Services;
 
 /// <summary>
@@ -112,29 +114,32 @@ public sealed partial class CodeService(ProjectService projects, SdkService sdks
     /// <summary>
     /// Stops the project's loads, runs <paramref name="remove"/> once their processes are gone and no request is reading
     /// the folder, and drops what was kept about it. No load or request starts on it in between.
-    /// When <paramref name="remove"/> fails, the project is still there and so is its workspace.
+    /// When <paramref name="remove"/> refuses (an <see cref="ApiException"/>, folder still there), the workspace stays.
     /// </summary>
     public async Task RemoveAsync(string project, Action remove)
     {
         var ctx = Context(project);
         lock (ctx) ctx.Removing = true;
-        var removed = false;
+        var dir = projects.Dir(project);
+        var refused = false;
         try
         {
             await StopLoads(ctx);
             await ctx.Gate.WaitAsync(); // a request that has its turn is reading the folder
-            try
+            try { remove(); }
+            catch (ApiException) when (Directory.Exists(dir))
             {
-                remove();
-                removed = true;
+                refused = true;
+                throw;
             }
             finally { ctx.Gate.Release(); }
         }
         finally
         {
-            // Once removed it stays marked, so that a request queued for its turn does not read what is gone.
-            if (removed) contexts.TryRemove(project, out _);
-            else lock (ctx) ctx.Removing = false;
+            // Gone, or given up half way: nothing kept about it can be trusted, and it stays marked so that a request
+            // queued for its turn does not read it. A refusal touched nothing, so what was loaded stands.
+            if (refused) lock (ctx) ctx.Removing = false;
+            else contexts.TryRemove(project, out _);
         }
     }
 
