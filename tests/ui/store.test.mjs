@@ -241,8 +241,10 @@ test('a Program.cs that could not be reread after a package change is read again
   assert.equal(runs, 0); // what would run is not what the editor shows
 
   readable = true;
+  S.dirty = { 'Program.cs': true };
   await saveFile('Program.cs');
   assert.equal(buffer, 'text the server wrote');
+  assert.deepEqual(S.dirty, {}); // nothing left to save: it is what the server has
   assert.ok(!isStale('Program.cs'));
   assert.deepEqual(puts, []);
   await saveFile('Program.cs');
@@ -352,4 +354,25 @@ test('a package typed into app.csproj shows up in the panel, and half typed XML 
   await save();
   assert.deepEqual(S.packages, dapper);
   assert.deepEqual(S.toasts, []);
+});
+
+test('app.csproj stays read-only until every change to it is over', async () => {
+  const { S, removePackage, setSdk, saveFile, server } = await normalProject({ 'app.csproj': 'typed' });
+  let finishRemoval;
+  const answer = globalThis.fetch;
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'DELETE') await new Promise((r) => { finishRemoval = r; });
+    return answer(path, init);
+  };
+
+  const removal = removePackage('Humanizer');
+  await new Promise((r) => setTimeout(r, 10));
+  await setSdk('11.0.100'); // ends first
+  server.calls.length = 0;
+  await saveFile('app.csproj');
+
+  assert.deepEqual(server.calls, []);
+  finishRemoval();
+  await removal;
+  assert.deepEqual(S.locked, []);
 });

@@ -294,6 +294,7 @@ async function reread(path) {
   const project = S.project;
   try {
     await reloadBuffer(path);
+    delete S.dirty[path];
     set({ stale: S.stale.filter((p) => p !== path) });
   } catch (e) {
     if (S.project !== project) return; // its buffers went with it
@@ -325,7 +326,7 @@ export async function saveFile(path) {
       if (directives !== savedDirectives) { savedDirectives = directives; await reloadProject(); } // a package typed by hand
     }
     // The same in app.csproj. Half typed, it does not parse, and that is not worth a message.
-    if (!S.singleFile && path === PROJECT_FILE && !S.pkgBusy) reloadProject().catch(() => {});
+    if (!S.singleFile && path === PROJECT_FILE && !S.locked.includes(path)) reloadProject().catch(() => {});
   } catch (e) { fail(e); }
 }
 export function setRunOnSave(on) { set({ runOnSave: on }); prefs.set('pg.runOnSave', on); }
@@ -384,7 +385,11 @@ async function rewriting(paths, change) {
     try { await change(project); }
     finally { if (S.project === project) for (const path of paths) await reread(path); }
     return true;
-  } finally { set({ locked: S.locked.filter((p) => !paths.includes(p)) }); }
+  } finally {
+    const locked = [...S.locked];
+    for (const path of paths) locked.splice(locked.indexOf(path), 1); // once each: another change may hold it too
+    set({ locked });
+  }
 }
 
 // ───────────── packages ─────────────
