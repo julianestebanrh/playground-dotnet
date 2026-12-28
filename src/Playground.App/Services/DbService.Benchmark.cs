@@ -65,6 +65,7 @@ public sealed partial class DbService
         {
             var statement = piece.Trim();
             if (statement.Length == 0) continue;
+            // Only a WITH can lead a write (INTO apart), so a SELECT may say "update" or "delete", as a column or a string.
             var reads = ReadKeyword().IsMatch(statement) && !Into().IsMatch(statement)
                 && (statement.StartsWith("select", StringComparison.OrdinalIgnoreCase) || !WriteKeyword().IsMatch(statement));
             if (!reads) throw new ApiException(400, OnlyReads);
@@ -186,7 +187,9 @@ public sealed partial class DbService
         using var stop = conn is SqliteConnection sqlite ? ct.Register(() => SQLitePCL.raw.sqlite3_interrupt(sqlite.Handle)) : default;
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
-        cmd.CommandTimeout = 55; // under the benchmark's own limit, so that the database words which statement gave up
+        // Under the benchmark's own limit, so that a driver that knows why it gave up says so: a SQLite file that stays
+        // locked, a MySQL command timeout. It does not end a running SQLite statement; the interrupt above does.
+        cmd.CommandTimeout = 55;
         var rows = 0;
         var watch = Stopwatch.StartNew();
         await using (var reader = await cmd.ExecuteReaderAsync(ct))

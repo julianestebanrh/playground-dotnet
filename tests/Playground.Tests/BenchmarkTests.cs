@@ -164,6 +164,7 @@ public sealed class BenchmarkTests : IDisposable
 
     [Theory]
     [InlineData("select replace(name, 'a', 'z') from item")]
+    [InlineData("select name from item where name not in ('insert', 'update', 'delete')")]
     [InlineData("with x as (select replace(name, 'a', 'z') as n from item) select n from x")]
     public async Task A_query_that_only_reads_is_accepted(string sql) => Assert.Equal(3, Assert.Single((await Bench(sql)).Queries).Rows);
 
@@ -246,14 +247,21 @@ public sealed class BenchmarkTests : IDisposable
         Assert.Equal(3L, Count());
     }
 
-    [Theory]
-    [InlineData("select * from item where name = 'a;b'")]
-    [InlineData("select * from item where name = 'into'")]
-    public async Task A_query_with_a_semicolon_inside_it_is_refused_and_says_so(string sql)
+    [Fact]
+    public async Task A_query_with_a_semicolon_inside_it_is_refused_and_says_so()
     {
-        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench(sql));
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench("select * from item where name = 'a;b'"));
 
         Assert.Contains("';'", refused.Message);
+        Assert.Equal(3L, Count());
+    }
+
+    [Fact]
+    public async Task A_query_with_INTO_inside_a_string_is_refused_and_says_so()
+    {
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench("select * from item where name = 'into'"));
+
+        Assert.Contains("INTO is refused, even inside a string", refused.Message);
         Assert.Equal(3L, Count());
     }
 
