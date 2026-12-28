@@ -107,10 +107,12 @@ public sealed class BenchmarkTests : IDisposable
         finally { db.Remove(saved.Id); }
     }
 
-    // A connect that ran out of time names the server, which says more.
-    [Fact]
-    public void A_connect_out_of_time_keeps_the_name_of_the_server() =>
-        Assert.Equal("Failed to connect to db:5432", DbService.Reason(new NpgsqlException("Failed to connect to db:5432", new TimeoutException())));
+    // Other waits that run out of time already say what was waited for.
+    [Theory]
+    [InlineData("Failed to connect to db:5432")]
+    [InlineData("The connection pool has been exhausted, either raise 'Max Pool Size' (currently 1) or 'Timeout' (currently 2 seconds) in your connection string.")]
+    public void A_wait_other_than_for_an_answer_keeps_its_own_words(string words) =>
+        Assert.Equal(words, DbService.Reason(new NpgsqlException(words, new TimeoutException())));
 
     [Fact]
     public async Task Explain_warns_about_a_whole_table_read_until_an_index_serves_the_filter()

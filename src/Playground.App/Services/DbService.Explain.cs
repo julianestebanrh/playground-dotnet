@@ -62,12 +62,14 @@ public sealed partial class DbService
     const string TooSlow = "The database did not answer in time.";
 
     /// <summary>
-    /// What the driver says went wrong. Npgsql words a read that ran out of time as a broken stream, so that one is
-    /// said here; a connect that did names the server, which is kept.
+    /// What the driver says went wrong. Npgsql words an answer that ran out of time as a broken stream, so that one is
+    /// said here. Its other timeouts (connecting, waiting for the pool) say what was waited for, and are kept.
     /// </summary>
-    internal static string Reason(Exception ex) =>
-        ex is NpgsqlException { InnerException: TimeoutException } && !ex.Message.StartsWith("Failed to connect", StringComparison.Ordinal)
-            ? TooSlow : ex.Message;
+    internal static string Reason(Exception ex) => ex is NpgsqlException
+    {
+        InnerException: TimeoutException,
+        Message: "Exception while reading from stream" or "Exception while writing to stream",
+    } ? TooSlow : ex.Message;
 
     /// <summary>Runs work on a database within a limit, with any failure worded for the person.</summary>
     static async Task<T> Within<T>(string provider, string cs, TimeSpan limit, string what,
