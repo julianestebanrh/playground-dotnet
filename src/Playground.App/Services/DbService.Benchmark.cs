@@ -230,9 +230,7 @@ public sealed partial class DbService
     async Task<(int Rows, double Ms)> Timed(DbConnection conn, string sql, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        // SQLite does not watch the token while it works, so it asks every so often whether to go on. An interrupt sent
-        // to it would be lost while the statement waits for a lock, and the statement would run on once it had it.
-        if (conn is SqliteConnection sqlite) SQLitePCL.raw.sqlite3_progress_handler(sqlite.Handle, 10_000, _ => ct.IsCancellationRequested ? 1 : 0, null);
+        StopWhenCancelled(conn, ct);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
         cmd.CommandTimeout = (int)Math.Ceiling(BenchmarkStatementTimeout.TotalSeconds);

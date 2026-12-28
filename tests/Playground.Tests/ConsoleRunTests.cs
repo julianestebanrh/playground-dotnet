@@ -62,6 +62,62 @@ public sealed class ConsoleRunTests : IDisposable
         Assert.Equal(affected, only.Affected);
     }
 
+    const string Endless = "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n";
+    const string EndlessRows = "with recursive n(i) as (select 1 union all select i + 1 from n) select i from n";
+
+    // SQLite never gives the thread back while it works, so the wait needs a thread of its own.
+    Task<QueryResult> InTime(string sql, CancellationToken ct = default) =>
+        Task.Run(() => db.QueryAsync(id, sql, 500, ct)).WaitAsync(TimeSpan.FromSeconds(10));
+
+    [Fact]
+    public async Task A_query_past_the_limit_is_stopped_and_says_so()
+    {
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+
+        var result = await InTime($"select 7 as x; {Endless}; delete from t");
+
+        Assert.Equal("The database did not answer in time.", result.Error);
+        // What had been read is kept, and nothing after the stopped statement runs.
+        Assert.Equal(7L, Assert.Single(result.Sets).Rows[0][0]);
+        Assert.Equal(3, await Rows());
+    }
+
+    // Only the first rows are shown, but the statement is read to its end before the next one runs.
+    [Fact]
+    public async Task A_query_that_never_ends_its_rows_is_stopped_too()
+    {
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+
+        var result = await InTime($"{EndlessRows}; delete from t");
+
+        Assert.Equal("The database did not answer in time.", result.Error);
+        var shown = Assert.Single(result.Sets);
+        Assert.Equal((500, true), (shown.Rows.Count, shown.Truncated));
+        Assert.Equal(3, await Rows());
+    }
+
+    [Fact]
+    public async Task A_write_past_the_limit_is_rolled_back_and_the_ones_before_it_stay()
+    {
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+
+        var result = await InTime($"delete from t where id = 1; update t set id = ({Endless}) where id = 2");
+
+        Assert.Equal("The database did not answer in time.", result.Error);
+        Assert.Equal([2L, 3L], (await Run("select id from t order by id")).Sets[0].Rows.Select(r => r[0]));
+    }
+
+    [Fact]
+    public async Task A_query_the_person_gives_up_on_is_stopped()
+    {
+        using var givenUp = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+
+        var result = await InTime($"{Endless}; delete from t", givenUp.Token);
+
+        Assert.NotNull(result.Error);
+        Assert.Equal(3, await Rows());
+    }
+
     // The program recreates data.db on every run: Windows refuses to delete a file the app still holds open.
     [Fact]
     public async Task The_console_lets_go_of_the_database_file()

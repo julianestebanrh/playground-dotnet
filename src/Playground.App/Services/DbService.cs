@@ -183,17 +183,21 @@ public sealed partial class DbService(ProjectService projects)
 
     // ───────────────────────────── SQL console ─────────────────────────────
 
+    /// <summary>For connecting and running a whole script.</summary>
+    public TimeSpan ConsoleLimit { get; set; } = TimeSpan.FromSeconds(60);
+
     public async Task<QueryResult> QueryAsync(string id, string sql, int maxRows, CancellationToken ct)
     {
         var (provider, cs) = Resolve(id);
         var sw = Stopwatch.StartNew();
         var sets = new List<ResultSet>();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            timeout.CancelAfter(ConsoleLimit);
             await using var conn = Create(provider, cs);
             await conn.OpenAsync(timeout.Token);
+            StopWhenCancelled(conn, timeout.Token);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = sql;
             cmd.CommandTimeout = 55;
@@ -227,8 +231,24 @@ public sealed partial class DbService(ProjectService projects)
         }
         catch (Exception ex)
         {
-            return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, Reason(ex));
+            // Past the limit, what the driver says is only how it was stopped.
+            var outOfTime = timeout.IsCancellationRequested && !ct.IsCancellationRequested;
+            return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, outOfTime ? TooSlow : Reason(ex));
         }
+    }
+
+    /// <summary>
+    /// SQLite does not watch the token while it works, so it asks every so often whether to go on. An interrupt sent
+    /// to it would be lost while the statement waits for a lock, and the statement would run on once it had it.
+    /// Disposing a reader runs what is left of its script, so no further statement may be prepared either.
+    /// </summary>
+    static void StopWhenCancelled(DbConnection conn, CancellationToken ct)
+    {
+        if (conn is not SqliteConnection sqlite) return;
+        SQLitePCL.raw.sqlite3_progress_handler(sqlite.Handle, 10_000, _ => ct.IsCancellationRequested ? 1 : 0, null);
+        SQLitePCL.raw.sqlite3_set_authorizer(sqlite.Handle,
+            (object _, int _, SQLitePCL.utf8z _, SQLitePCL.utf8z _, SQLitePCL.utf8z _, SQLitePCL.utf8z _) =>
+                ct.IsCancellationRequested ? SQLitePCL.raw.SQLITE_DENY : SQLitePCL.raw.SQLITE_OK, null);
     }
 
     static string TypeName(DbDataReader r, int i)
