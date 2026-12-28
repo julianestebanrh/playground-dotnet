@@ -111,6 +111,29 @@ public sealed class BenchmarkTests : IDisposable
         Assert.Null(write.Error);
     }
 
+    // An interrupt sent while a statement waits for a lock finds nothing running, and is lost.
+    [Fact]
+    public async Task A_query_kept_waiting_by_a_lock_past_the_limit_is_stopped_all_the_same()
+    {
+        db.BenchmarkLimit = TimeSpan.FromSeconds(4);
+        const string busy = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 5000000) select count(*) from item, n";
+        var benchmark = Bench($"{busy}; {Runaway}");
+        await Task.Delay(300);
+        using (var other = new SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            other.Open();
+            // Taken as soon as the first query stops reading, so that the second one has to wait for it.
+            while (SQLitePCL.raw.sqlite3_exec(other.Handle, "begin exclusive") != SQLitePCL.raw.SQLITE_OK && !benchmark.IsCompleted) { }
+            Assert.Null((await benchmark).Queries[1].Rows);
+        }
+        await Task.Delay(1000); // long enough for the abandoned statement to start reading, were it not stopped
+
+        // On a thread of its own: SQLite waits for the lock without ever giving this one back.
+        var write = await Task.Run(() => db.QueryAsync(id, "insert into item(price, name) values (4, 'd')", 1, CancellationToken.None))
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(write.Error);
+    }
+
     [Fact]
     public async Task Timed_runs_cut_short_by_the_limit_still_count()
     {

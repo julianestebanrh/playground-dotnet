@@ -41,7 +41,7 @@ public sealed partial class DbService
 
     /// <summary>
     /// What the driver gives one statement. Under the benchmark's own limit, so that a driver that knows why it gave up
-    /// says so: a SQLite file that stays locked, a MySQL command timeout. It does not end a running SQLite statement.
+    /// says so: a SQLite file that stays locked, a MySQL command timeout. It does not end a running SQLite statement; Timed does.
     /// </summary>
     public TimeSpan BenchmarkStatementTimeout { get; set; } = TimeSpan.FromSeconds(55);
 
@@ -230,8 +230,9 @@ public sealed partial class DbService
     async Task<(int Rows, double Ms)> Timed(DbConnection conn, string sql, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        // SQLite does not watch the token while it works: it has to be told to stop.
-        using var stop = conn is SqliteConnection sqlite ? ct.Register(() => SQLitePCL.raw.sqlite3_interrupt(sqlite.Handle)) : default;
+        // SQLite does not watch the token while it works, so it asks every so often whether to go on. An interrupt sent
+        // to it would be lost while the statement waits for a lock, and the statement would run on once it had it.
+        if (conn is SqliteConnection sqlite) SQLitePCL.raw.sqlite3_progress_handler(sqlite.Handle, 10_000, _ => ct.IsCancellationRequested ? 1 : 0, null);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
         cmd.CommandTimeout = (int)Math.Ceiling(BenchmarkStatementTimeout.TotalSeconds);
@@ -244,7 +245,7 @@ public sealed partial class DbService
             var values = new object[reader.FieldCount];
             while (await reader.ReadAsync(ct)) { reader.GetValues(values); rows++; }
         }
-        // The interrupt above can surface before the limit's own wait does: it is the limit all the same.
+        // The stop above can surface before the limit's own wait does: it is the limit all the same.
         catch (SqliteException) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
         return (rows, watch.Elapsed.TotalMilliseconds);
     }
