@@ -25,7 +25,7 @@ function Benchmark({ result }) {
       <tbody>${queries.map((q, i) => html`<tr key=${i}>
         <td>${i + 1}</td><td title=${q.sql} style="white-space:normal;min-width:170px;max-width:240px;word-break:break-word">${q.sql.replace(/\s+/g, ' ')}</td>
         <td><b>${fmtMs(q.medianMs)}</b></td>
-        <td>${q.runs === 0 ? html`<span class="pill">${q.rows == null ? 'did not finish' : 'first run only'}</span>`
+        <td>${q.runs === 0 ? html`<span class="pill">${q.rows == null ? 'not measured' : 'first run only'}</span>`
           : q.verdict && html`<span class=${cx('pill', q.verdict === 'fastest' && 'ok')}>${q.verdict}</span>`}</td>
         <td>${q.rows == null ? '–' : fmtInt(q.rows)}</td><td>${q.runs ? fmtMs(q.minMs) : '–'}</td><td>${q.runs ? fmtMs(q.p95Ms) : '–'}</td><td>${q.runs}</td></tr>`)}</tbody>
     </table></div>

@@ -8,7 +8,7 @@ using Playground.App.Core;
 
 namespace Playground.App.Services;
 
-/// <summary>With no runs, the figures are those of the first run; with none of those either, the query never finished.</summary>
+/// <summary>With no runs, the figures are those of the first run; with none of those either, it was not measured.</summary>
 public sealed record BenchmarkQuery(string Sql, int? Rows, int Runs, double? MinMs, double? MedianMs, double? P95Ms, List<string> Warnings, string Plan);
 public sealed record BenchmarkResult(List<BenchmarkQuery> Queries, double Ms, bool TimedOut);
 
