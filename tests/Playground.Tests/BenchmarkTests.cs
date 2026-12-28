@@ -1,4 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
 using Microsoft.Data.Sqlite;
+using Npgsql;
 using Playground.App.Core;
 using Playground.App.Services;
 using Xunit;
@@ -81,6 +84,33 @@ public sealed class BenchmarkTests : IDisposable
         var write = await db.QueryAsync(id, "insert into item(price, name) values (4, 'd')", 1, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Null(write.Error);
     }
+
+    // Npgsql words a read that ran out of time "Exception while reading from stream", which says nothing to a person.
+    [Fact]
+    public async Task A_PostgreSql_server_that_stops_answering_is_said_to_be_too_slow()
+    {
+        using var mute = new TcpListener(IPAddress.Loopback, 0); // takes the connection and never says a word
+        mute.Start();
+        var port = ((IPEndPoint)mute.LocalEndpoint).Port;
+        var cs = $"Host=127.0.0.1;Port={port};Username=u;Database=d;Timeout=2;SSL Mode=Disable;GSS Encryption Mode=Disable";
+        var saved = db.Add("mute", "postgres", cs);
+        const string TooSlow = "The database did not answer in time.";
+        try
+        {
+            var benchmark = await Assert.ThrowsAsync<ApiException>(() => db.BenchmarkAsync(saved.Id, "select 1", CancellationToken.None));
+            var explain = await Assert.ThrowsAsync<ApiException>(() => db.ExplainConsoleAsync(saved.Id, "select 1", CancellationToken.None));
+            var run = await db.QueryAsync(saved.Id, "select 1", 1, CancellationToken.None);
+            var test = await db.TestRawAsync("postgres", cs, CancellationToken.None);
+
+            Assert.Equal((TooSlow, TooSlow, TooSlow, TooSlow), (benchmark.Message, explain.Message, run.Error, test.Error));
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    // A connect that ran out of time names the server, which says more.
+    [Fact]
+    public void A_connect_out_of_time_keeps_the_name_of_the_server() =>
+        Assert.Equal("Failed to connect to db:5432", DbService.Reason(new NpgsqlException("Failed to connect to db:5432", new TimeoutException())));
 
     [Fact]
     public async Task Explain_warns_about_a_whole_table_read_until_an_index_serves_the_filter()

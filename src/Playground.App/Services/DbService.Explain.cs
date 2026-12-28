@@ -59,6 +59,16 @@ public sealed partial class DbService
     Task<ResultSet> PlanWithin(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct) =>
         Within(provider, cs, PlanTimeout, "Explain", (bounded, token) => Plan(provider, bounded, sql, args, token), ct);
 
+    const string TooSlow = "The database did not answer in time.";
+
+    /// <summary>
+    /// What the driver says went wrong. Npgsql words a read that ran out of time as a broken stream, so that one is
+    /// said here; a connect that did names the server, which is kept.
+    /// </summary>
+    internal static string Reason(Exception ex) =>
+        ex is NpgsqlException { InnerException: TimeoutException } && !ex.Message.StartsWith("Failed to connect", StringComparison.Ordinal)
+            ? TooSlow : ex.Message;
+
     /// <summary>Runs work on a database within a limit, with any failure worded for the person.</summary>
     static async Task<T> Within<T>(string provider, string cs, TimeSpan limit, string what,
         Func<string, CancellationToken, Task<T>> work, CancellationToken ct)
@@ -74,14 +84,14 @@ public sealed partial class DbService
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            throw new ApiException(400, "The database did not answer in time.");
+            throw new ApiException(400, TooSlow);
         }
         catch (Exception ex) when (ex is not (ApiException or OperationCanceledException))
         {
             // Whatever the driver throws (a value it cannot send, say) is the reason there is no result. What the
             // database did not report may be a bug here, so it is also written down, with where it happened.
             if (ex is not DbException) Console.Error.WriteLine($"{what} failed: {ex}");
-            throw new ApiException(400, ex.Message.Split('\n')[0]);
+            throw new ApiException(400, Reason(ex).Split('\n')[0]);
         }
     }
 

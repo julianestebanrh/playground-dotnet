@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -157,6 +158,23 @@ public sealed class ApiContractTests : IAsyncLifetime
             var (status, error) = await Failure(response);
             Assert.Equal(502, status);
             Assert.Contains("unable to open database file", error); // the driver's own words, cut to one line
+        }
+        finally { db.Remove(id); }
+    }
+
+    [Fact]
+    public async Task A_database_that_stops_answering_answers_502_and_says_so()
+    {
+        using var mute = new TcpListener(IPAddress.Loopback, 0); // takes the connection and never says a word
+        mute.Start();
+        var port = ((IPEndPoint)mute.LocalEndpoint).Port;
+        var db = app.Services.GetRequiredService<DbService>();
+        var id = db.Add("api-" + Guid.NewGuid().ToString("N")[..6], "postgres",
+            $"Host=127.0.0.1;Port={port};Username=u;Database=d;Timeout=2;SSL Mode=Disable;GSS Encryption Mode=Disable").Id;
+        try
+        {
+            using var response = await Send("GET", $"/api/db/schema?id={id}", null);
+            Assert.Equal((502, "The database did not answer in time."), await Failure(response));
         }
         finally { db.Remove(id); }
     }

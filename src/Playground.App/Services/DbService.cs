@@ -161,7 +161,7 @@ public sealed partial class DbService(ProjectService projects)
         }
         catch (Exception ex)
         {
-            return new TestResult(false, sw.Elapsed.TotalMilliseconds, null, ex.Message.Split('\n')[0]);
+            return new TestResult(false, sw.Elapsed.TotalMilliseconds, null, Reason(ex).Split('\n')[0]);
         }
     }
 
@@ -227,7 +227,7 @@ public sealed partial class DbService(ProjectService projects)
         }
         catch (Exception ex)
         {
-            return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, ex.Message);
+            return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, Reason(ex));
         }
     }
 

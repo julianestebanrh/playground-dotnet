@@ -22,7 +22,7 @@ public static partial class Endpoints
         {
             try { return Results.Ok(await db.SchemaAsync(id, ct)); }
             catch (ApiException) { throw; }
-            catch (Exception ex) { return Results.Json(new { error = ex.Message.Split('\n')[0] }, statusCode: 502); }
+            catch (Exception ex) { return Results.Json(new { error = DbService.Reason(ex).Split('\n')[0] }, statusCode: 502); }
         });
     }
 }
