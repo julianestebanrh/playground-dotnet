@@ -3,12 +3,14 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
+using MySqlConnector;
 using Playground.App.Core;
 
 namespace Playground.App.Services;
 
-public sealed record BenchmarkQuery(string Sql, int Rows, int Runs, double MinMs, double MedianMs, double P95Ms, List<string> Warnings, string Plan);
-public sealed record BenchmarkResult(List<BenchmarkQuery> Queries, double Ms);
+/// <summary>With no runs, the figures are those of the first run; with none of those either, the query never finished.</summary>
+public sealed record BenchmarkQuery(string Sql, int? Rows, int Runs, double? MinMs, double? MedianMs, double? P95Ms, List<string> Warnings, string Plan);
+public sealed record BenchmarkResult(List<BenchmarkQuery> Queries, double Ms, bool TimedOut);
 
 /// <summary>Times the SELECTs of the SQL console. A benchmark repeats them many times, so nothing but reading is allowed.</summary>
 public sealed partial class DbService
@@ -37,6 +39,12 @@ public sealed partial class DbService
     /// <summary>For connecting, plans, warm-up and timed runs together.</summary>
     public TimeSpan BenchmarkLimit { get; set; } = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// What the driver gives one statement. Under the benchmark's own limit, so that a driver that knows why it gave up
+    /// says so: a SQLite file that stays locked, a MySQL command timeout. It does not end a running SQLite statement.
+    /// </summary>
+    public TimeSpan BenchmarkStatementTimeout { get; set; } = TimeSpan.FromSeconds(55);
+
     public async Task<BenchmarkResult> BenchmarkAsync(string id, string? sql, CancellationToken ct)
     {
         var (provider, cs) = Resolve(id);
@@ -44,9 +52,20 @@ public sealed partial class DbService
         var queries = Selects(provider, sql);
         // Read-only whatever the connection string says, which also means a missing file is not created.
         if (provider == "sqlite") cs = new SqliteConnectionStringBuilder(cs) { Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ConnectionString;
+        var measured = new Measured(queries);
+        var timedOut = false;
         var sw = Stopwatch.StartNew();
-        var measured = await Within(provider, cs, BenchmarkLimit, "Benchmark", (bounded, token) => Measure(provider, bounded, queries, token), ct);
-        return new BenchmarkResult(measured, sw.Elapsed.TotalMilliseconds);
+        try
+        {
+            await Within(provider, cs, BenchmarkLimit, "Benchmark", async (bounded, token) =>
+            {
+                await Measure(provider, bounded, measured, token);
+                return true;
+            }, ct);
+        }
+        // Out of time, by the benchmark's limit or the driver's: what was measured is still worth showing.
+        catch (ApiException e) when (e.Message == TooSlow && measured.Any) { timedOut = true; }
+        return new BenchmarkResult(measured.Report(provider), sw.Elapsed.TotalMilliseconds, timedOut);
     }
 
     /// <summary>
@@ -142,11 +161,11 @@ public sealed partial class DbService
         return false;
     }
 
-    async Task<List<BenchmarkQuery>> Measure(string provider, string cs, List<string> queries, CancellationToken ct)
+    async Task Measure(string provider, string cs, Measured measured, CancellationToken ct)
     {
+        var queries = measured.Queries;
         // Plans first: a query the database rejects is refused before anything is timed.
-        var plans = new List<ResultSet>();
-        foreach (var query in queries) plans.Add(await Plan(provider, cs, query, [], ct));
+        for (var i = 0; i < queries.Count; i++) measured.Planned(i, await Plan(provider, cs, queries[i], [], ct));
 
         await using var conn = Create(provider, cs);
         await conn.OpenAsync(ct);
@@ -156,23 +175,19 @@ public sealed partial class DbService
         {
             // A first run of each only fills the database's caches. The timed ones take turns, starting with a
             // different query each round, so that none has the better moment to itself.
-            var rows = new int[queries.Count];
-            for (var i = 0; i < queries.Count; i++) rows[i] = (await Timed(conn, queries[i], ct)).Rows;
-            var times = queries.Select(_ => new List<double>()).ToArray();
+            for (var i = 0; i < queries.Count; i++) measured.FirstRun(i, await Timed(conn, queries[i], ct));
             var watch = Stopwatch.StartNew();
             for (var round = 0; round < MaxRuns && (round == 0 || watch.Elapsed < BenchmarkTime); round++)
                 for (var n = 0; n < queries.Count; n++)
                 {
                     var i = (round + n) % queries.Count;
-                    times[i].Add((await Timed(conn, queries[i], ct)).Ms);
+                    measured.TimedRun(i, (await Timed(conn, queries[i], ct)).Ms);
                 }
-            return queries.Select((query, i) =>
-            {
-                var sorted = times[i].Order().ToList();
-                var median = (sorted[(sorted.Count - 1) / 2] + sorted[sorted.Count / 2]) / 2;
-                return new BenchmarkQuery(query, rows[i], sorted.Count, sorted[0], median, sorted[(int)Math.Ceiling(sorted.Count * 0.95) - 1],
-                    PlanWarnings(provider, plans[i]), string.Join("\n", plans[i].Rows.Select(r => string.Join("  ", r))));
-            }).ToList();
+        }
+        // MySqlConnector words this one itself; here it has to read as running out of time, as the others do.
+        catch (MySqlException e) when (e.ErrorCode == MySqlErrorCode.CommandTimeoutExpired)
+        {
+            throw new ApiException(400, TooSlow);
         }
         finally
         {
@@ -180,24 +195,57 @@ public sealed partial class DbService
         }
     }
 
-    static async Task<(int Rows, double Ms)> Timed(DbConnection conn, string sql, CancellationToken ct)
+    /// <summary>What has been measured so far. The limit gives up on work that may still be adding to it, hence the lock.</summary>
+    sealed class Measured(List<string> queries)
+    {
+        readonly Lock gate = new();
+        readonly ResultSet?[] plans = new ResultSet?[queries.Count];
+        readonly (int Rows, double Ms)?[] first = new (int, double)?[queries.Count];
+        readonly List<double>[] times = [.. queries.Select(_ => new List<double>())];
+
+        public List<string> Queries => queries;
+        public bool Any { get { lock (gate) return first.Any(run => run is not null); } }
+        public void Planned(int i, ResultSet plan) { lock (gate) plans[i] = plan; }
+        public void FirstRun(int i, (int Rows, double Ms) run) { lock (gate) first[i] = run; }
+        public void TimedRun(int i, double ms) { lock (gate) times[i].Add(ms); }
+
+        /// <summary>Every query has its plan by the time one has run.</summary>
+        public List<BenchmarkQuery> Report(string provider)
+        {
+            lock (gate)
+                return [.. queries.Select((query, i) =>
+                {
+                    // With no timed run, the first one is all there is to show.
+                    List<double> figures = times[i].Count > 0 ? [.. times[i].Order()] : first[i] is { } only ? [only.Ms] : [];
+                    var none = figures.Count == 0;
+                    return new BenchmarkQuery(query, first[i]?.Rows, times[i].Count,
+                        none ? null : figures[0],
+                        none ? null : (figures[(figures.Count - 1) / 2] + figures[figures.Count / 2]) / 2,
+                        none ? null : figures[(int)Math.Ceiling(figures.Count * 0.95) - 1],
+                        PlanWarnings(provider, plans[i]!), string.Join("\n", plans[i]!.Rows.Select(r => string.Join("  ", r))));
+                })];
+        }
+    }
+
+    async Task<(int Rows, double Ms)> Timed(DbConnection conn, string sql, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         // SQLite does not watch the token while it works: it has to be told to stop.
         using var stop = conn is SqliteConnection sqlite ? ct.Register(() => SQLitePCL.raw.sqlite3_interrupt(sqlite.Handle)) : default;
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
-        // Under the benchmark's own limit, so that a driver that knows why it gave up says so: a SQLite file that stays
-        // locked, a MySQL command timeout. It does not end a running SQLite statement; the interrupt above does.
-        cmd.CommandTimeout = 55;
+        cmd.CommandTimeout = (int)Math.Ceiling(BenchmarkStatementTimeout.TotalSeconds);
         var rows = 0;
         var watch = Stopwatch.StartNew();
-        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+        try
         {
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
             // Every value is read: a query that brings more than it needs has to pay for it.
             var values = new object[reader.FieldCount];
             while (await reader.ReadAsync(ct)) { reader.GetValues(values); rows++; }
         }
+        // The interrupt above can surface before the limit's own wait does: it is the limit all the same.
+        catch (SqliteException) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
         return (rows, watch.Elapsed.TotalMilliseconds);
     }
 }

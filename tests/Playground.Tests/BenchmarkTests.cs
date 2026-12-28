@@ -85,6 +85,79 @@ public sealed class BenchmarkTests : IDisposable
         Assert.Null(write.Error);
     }
 
+    const string Runaway = "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from item, n";
+
+    [Fact]
+    public async Task A_benchmark_out_of_time_keeps_what_it_measured()
+    {
+        db.BenchmarkLimit = TimeSpan.FromSeconds(1);
+
+        var result = await Bench($"select * from item where price = 2; {Runaway}; select * from item");
+
+        Assert.True(result.TimedOut);
+        var (first, stuck, never) = (result.Queries[0], result.Queries[1], result.Queries[2]);
+        // No timed run was reached: its figures are those of the first one.
+        Assert.Equal((1, 0), (first.Rows, first.Runs));
+        Assert.True(first.MedianMs > 0 && first.MinMs == first.MedianMs && first.P95Ms == first.MedianMs);
+        Assert.StartsWith("Full scan of item:", Assert.Single(first.Warnings));
+        Assert.All([stuck, never], q =>
+        {
+            Assert.Equal((null, 0), (q.Rows, q.Runs));
+            Assert.Equal((null, null, null), (q.MinMs, q.MedianMs, q.P95Ms));
+            Assert.NotEmpty(q.Plan);
+        });
+        // A statement still reading would keep the write waiting.
+        var write = await db.QueryAsync(id, "insert into item(price, name) values (4, 'd')", 1, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(write.Error);
+    }
+
+    [Fact]
+    public async Task Timed_runs_cut_short_by_the_limit_still_count()
+    {
+        db.BenchmarkTime = TimeSpan.FromMinutes(1);
+        db.BenchmarkLimit = TimeSpan.FromSeconds(5);
+
+        var result = await Bench("with recursive n(i) as (select 1 union all select i + 1 from n where i < 2000000) select count(*) from n");
+
+        Assert.True(result.TimedOut);
+        var query = Assert.Single(result.Queries);
+        Assert.InRange(query.Runs, 1, 49);
+        Assert.Equal(1, query.Rows);
+    }
+
+    [Fact]
+    public async Task A_benchmark_the_person_gives_up_on_answers_nothing()
+    {
+        using var givenUp = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.BenchmarkAsync(id, $"select 1; {Runaway}", givenUp.Token));
+    }
+
+    // The driver gives up on one statement before the benchmark's own limit does.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public Task PostgreSql_keeps_what_it_measured_when_a_statement_runs_out_of_time() =>
+        StatementOutOfTime("postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES")!, "select pg_sleep(20)");
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public Task MySql_keeps_what_it_measured_when_a_statement_runs_out_of_time() =>
+        StatementOutOfTime("mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!,
+            "select count(*) from information_schema.columns a, information_schema.columns b, information_schema.columns c");
+
+    async Task StatementOutOfTime(string provider, string connectionString, string slow)
+    {
+        db.BenchmarkStatementTimeout = TimeSpan.FromSeconds(1);
+        var saved = db.Add("slow", provider, connectionString);
+        try
+        {
+            var result = await db.BenchmarkAsync(saved.Id, $"select 1; {slow}", CancellationToken.None);
+
+            Assert.True(result.TimedOut);
+            Assert.Equal((1, null), (result.Queries[0].Rows, result.Queries[1].Rows));
+            Assert.True(result.Queries[0].MedianMs > 0);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
     // Npgsql words a read that ran out of time "Exception while reading from stream", which says nothing to a person.
     [Fact]
     public async Task A_PostgreSql_server_that_stops_answering_is_said_to_be_too_slow()
@@ -152,6 +225,7 @@ public sealed class BenchmarkTests : IDisposable
             """);
 
         Assert.Equal(2, result.Queries.Count);
+        Assert.False(result.TimedOut);
         Assert.All(result.Queries, q =>
         {
             Assert.Equal(1, q.Rows);

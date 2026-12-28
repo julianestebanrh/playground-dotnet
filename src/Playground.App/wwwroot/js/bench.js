@@ -1,9 +1,13 @@
 // What the SQL console says about a benchmark: which query is fastest among those that answer alike.
 export function compare(queries) {
-  const sameRows = queries.every((q) => q.rows === queries[0].rows);
+  // A benchmark out of time leaves queries with no rows to tell, or with only their first run, which is not ranked.
+  const finished = queries.filter((q) => q.rows != null);
+  const ranked = finished.filter((q) => q.runs !== 0);
+  const sameRows = finished.every((q) => q.rows === finished[0].rows);
   const verdict = (query) => {
+    if (!ranked.includes(query)) return '';
     // A different number of rows is a different question: its time says nothing about these.
-    const group = queries.filter((q) => q.rows === query.rows);
+    const group = ranked.filter((q) => q.rows === query.rows);
     if (group.length < 2) return '';
     const fastest = Math.min(...group.map((q) => q.medianMs)) || 1;
     const close = (q) => q.medianMs / fastest < 1.1; // under 10% apart is noise

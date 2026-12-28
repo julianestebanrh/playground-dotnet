@@ -18,14 +18,16 @@ const Warning = (text, key) => html`<div key=${key} class="banner warn">${icon('
 function Benchmark({ result }) {
   const { sameRows, queries } = compare(result.queries);
   return html`<div style="display:flex;flex-direction:column;gap:10px">
+    ${result.timedOut && Warning('The benchmark ran out of time, so these timings are incomplete. A query with only its first run is not ranked.')}
     ${!sameRows && Warning('These queries return different numbers of rows, so only those that return the same number are compared.')}
     <div class="grid-wrap"><table class="dgrid">
       <thead><tr><th>#</th><th>Query</th><th>Median</th><th></th><th>Rows</th><th>Min</th><th>95%</th><th>Runs</th></tr></thead>
       <tbody>${queries.map((q, i) => html`<tr key=${i}>
         <td>${i + 1}</td><td title=${q.sql} style="white-space:normal;min-width:170px;max-width:240px;word-break:break-word">${q.sql.replace(/\s+/g, ' ')}</td>
         <td><b>${fmtMs(q.medianMs)}</b></td>
-        <td>${q.verdict && html`<span class=${cx('pill', q.verdict === 'fastest' && 'ok')}>${q.verdict}</span>`}</td>
-        <td>${fmtInt(q.rows)}</td><td>${fmtMs(q.minMs)}</td><td>${fmtMs(q.p95Ms)}</td><td>${q.runs}</td></tr>`)}</tbody>
+        <td>${q.runs === 0 ? html`<span class="pill">${q.rows == null ? 'did not finish' : 'first run only'}</span>`
+          : q.verdict && html`<span class=${cx('pill', q.verdict === 'fastest' && 'ok')}>${q.verdict}</span>`}</td>
+        <td>${q.rows == null ? '–' : fmtInt(q.rows)}</td><td>${q.runs ? fmtMs(q.minMs) : '–'}</td><td>${q.runs ? fmtMs(q.p95Ms) : '–'}</td><td>${q.runs}</td></tr>`)}</tbody>
     </table></div>
     ${queries.map((q, i) => q.warnings.map((w, n) => Warning(queries.length > 1 ? `Query ${i + 1}: ${w}` : w, `${i}-${n}`)))}
     ${queries.map((q, i) => html`<details key=${i}><summary class="muted">Plan of query ${i + 1}</summary><pre class="sqlfull">${q.plan}</pre></details>`)}

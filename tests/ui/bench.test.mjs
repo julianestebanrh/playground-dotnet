@@ -23,3 +23,14 @@ test('only queries that bring the same number of rows are compared with each oth
   assert.equal(result.sameRows, false);
   assert.deepEqual(result.queries.map((q) => q.verdict), ['', '1.3× slower', 'fastest', '']);
 });
+
+test('a query the time limit cut short is not ranked, and one that never finished has no row count to differ', () => {
+  const measured = (medianMs) => ({ medianMs, rows: 2, runs: 3 });
+  const firstRunOnly = { medianMs: 0.5, rows: 2, runs: 0 };
+  const unfinished = { medianMs: null, rows: null, runs: 0 };
+
+  const result = compare([measured(1), measured(5), firstRunOnly, unfinished]);
+
+  assert.deepEqual(result.queries.map((q) => q.verdict), ['fastest', '5.0× slower', '', '']);
+  assert.equal(result.sameRows, true);
+});
