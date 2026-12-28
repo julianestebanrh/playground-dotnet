@@ -169,6 +169,44 @@ public sealed class ConsoleRunTests : IDisposable
         Assert.Equal(3, await Rows());
     }
 
+    // abs() of the smallest integer is an error SQLite only finds when it gets to that row.
+    const string Overflow = "select abs(-9223372036854775808)";
+    const string SecondRowOverflows = "select abs(column1) from (values (1), (-9223372036854775808))";
+    const string ThirdRowOverflows = "select abs(column1) from (values (1), (2), (-9223372036854775808))";
+    const string OverflowError = "SQLite Error 1: 'integer overflow'.";
+    const string DuplicateError = "SQLite Error 19: 'UNIQUE constraint failed: t.id'.";
+
+    [Theory]
+    // On the first row, on a later one, and on one past the rows that are shown.
+    [InlineData($"{Overflow}; delete from t", 500, OverflowError)]
+    [InlineData($"{SecondRowOverflows}; delete from t", 500, OverflowError)]
+    [InlineData($"{ThirdRowOverflows}; delete from t", 1, OverflowError)]
+    // In a later statement: one that reads, one that writes and one that cannot be prepared.
+    [InlineData($"select 1; {SecondRowOverflows}; delete from t", 500, OverflowError)]
+    [InlineData("select 1; select * from nope; delete from t", 500, "SQLite Error 1: 'no such table: nope'.")]
+    [InlineData("select 1; insert into t values (1); delete from t", 500, DuplicateError)]
+    // Past the eight results that are shown.
+    [InlineData("select 1; select 2; select 3; select 4; select 5; select 6; select 7; select 8; insert into t values (1); delete from t", 500, DuplicateError)]
+    // In a transaction the script opened, whose commit does not run either.
+    [InlineData($"begin; delete from t; {Overflow}; commit", 500, OverflowError)]
+    public async Task Nothing_runs_after_a_statement_that_fails(string sql, int maxRows, string error)
+    {
+        var result = await db.QueryAsync(id, sql, maxRows, CancellationToken.None);
+
+        Assert.Equal(error, result.Error);
+        Assert.Equal(3, await Rows());
+    }
+
+    [Fact]
+    public async Task What_ran_before_a_statement_that_fails_stays()
+    {
+        var result = await Run($"delete from t where id = 1; select id from t order by id; {SecondRowOverflows}; delete from t");
+
+        Assert.Equal(OverflowError, result.Error);
+        Assert.Equal([2L, 3L], Assert.Single(result.Sets).Rows.Select(r => r[0]));
+        Assert.Equal(2, await Rows());
+    }
+
     // The program recreates data.db on every run: Windows refuses to delete a file the app still holds open.
     [Fact]
     public async Task The_console_lets_go_of_the_database_file()

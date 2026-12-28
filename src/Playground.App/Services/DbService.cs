@@ -197,37 +197,47 @@ public sealed partial class DbService(ProjectService projects)
             timeout.CancelAfter(ConsoleLimit);
             await using var conn = Create(provider, cs);
             await conn.OpenAsync(timeout.Token);
-            StopWhenCancelled(conn, timeout.Token);
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+            StopWhenCancelled(conn, stop.Token);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = sql;
             cmd.CommandTimeout = 55;
             await using var reader = await cmd.ExecuteReaderAsync(timeout.Token);
-            do
+            try
             {
-                var cols = Enumerable.Range(0, reader.FieldCount)
-                    .Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
-                var rows = new List<object?[]>();
-                var truncated = false;
-                while (await reader.ReadAsync(timeout.Token))
+                do
                 {
-                    if (rows.Count >= maxRows) { truncated = true; break; }
-                    var row = new object?[reader.FieldCount];
-                    for (var i = 0; i < row.Length; i++) row[i] = Cell(reader.IsDBNull(i) ? null : reader.GetValue(i));
-                    rows.Add(row);
+                    var cols = Enumerable.Range(0, reader.FieldCount)
+                        .Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
+                    var rows = new List<object?[]>();
+                    var truncated = false;
+                    while (await reader.ReadAsync(timeout.Token))
+                    {
+                        if (rows.Count >= maxRows) { truncated = true; break; }
+                        var row = new object?[reader.FieldCount];
+                        for (var i = 0; i < row.Length; i++) row[i] = Cell(reader.IsDBNull(i) ? null : reader.GetValue(i));
+                        rows.Add(row);
+                    }
+                    sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
+                    if (truncated) while (await reader.ReadAsync(timeout.Token)) { }
+                } while (sets.Count < 8 && await reader.NextResultAsync(timeout.Token));
+                // Statements after the last result shown still run here, inside the time limit.
+                while (await reader.NextResultAsync(timeout.Token)) { }
+                // A statement that returns no rows has no result of its own when another one does (a delete after a
+                // select), so the rows the whole script changed are told first, above any rows. -1 means it only read.
+                if (reader.RecordsAffected >= 0)
+                {
+                    sets.RemoveAll(s => s.Columns.Count == 0);
+                    sets.Insert(0, new ResultSet([], [], false, reader.RecordsAffected));
                 }
-                sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
-                if (truncated) while (await reader.ReadAsync(timeout.Token)) { }
-            } while (sets.Count < 8 && await reader.NextResultAsync(timeout.Token));
-            // Statements after the last result shown still run here, inside the time limit.
-            while (await reader.NextResultAsync(timeout.Token)) { }
-            // A statement that returns no rows has no result of its own when another one does (a delete after a
-            // select), so the rows the whole script changed are told first, above any rows. -1 means it only read.
-            if (reader.RecordsAffected >= 0)
-            {
-                sets.RemoveAll(s => s.Columns.Count == 0);
-                sets.Insert(0, new ResultSet([], [], false, reader.RecordsAffected));
+                return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, null);
             }
-            return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, null);
+            catch
+            {
+                // Disposing the reader runs what is left of its script, which must not run after a failed row.
+                stop.Cancel();
+                throw;
+            }
         }
         catch (Exception ex)
         {
@@ -240,7 +250,8 @@ public sealed partial class DbService(ProjectService projects)
     /// <summary>
     /// SQLite does not watch the token while it works, so it asks every so often whether to go on. An interrupt sent
     /// to it would be lost while the statement waits for a lock, and the statement would run on once it had it.
-    /// Disposing a reader runs what is left of its script, so no further statement may be prepared either. And a
+    /// Disposing a reader runs what is left of its script, so no further statement may be prepared either (the
+    /// token is also cancelled when a script fails, for that reason). And a
     /// write too short to be asked may get the lock it waited for after the stop, so nothing is committed then.
     /// </summary>
     static void StopWhenCancelled(DbConnection conn, CancellationToken ct)
