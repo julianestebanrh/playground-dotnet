@@ -240,12 +240,14 @@ public sealed partial class DbService(ProjectService projects)
     /// <summary>
     /// SQLite does not watch the token while it works, so it asks every so often whether to go on. An interrupt sent
     /// to it would be lost while the statement waits for a lock, and the statement would run on once it had it.
-    /// Disposing a reader runs what is left of its script, so no further statement may be prepared either.
+    /// Disposing a reader runs what is left of its script, so no further statement may be prepared either. And a
+    /// write too short to be asked may get the lock it waited for after the stop, so nothing is committed then.
     /// </summary>
     static void StopWhenCancelled(DbConnection conn, CancellationToken ct)
     {
         if (conn is not SqliteConnection sqlite) return;
         SQLitePCL.raw.sqlite3_progress_handler(sqlite.Handle, 10_000, _ => ct.IsCancellationRequested ? 1 : 0, null);
+        SQLitePCL.raw.sqlite3_commit_hook(sqlite.Handle, _ => ct.IsCancellationRequested ? 1 : 0, null);
         SQLitePCL.raw.sqlite3_set_authorizer(sqlite.Handle,
             (object _, int _, SQLitePCL.utf8z _, SQLitePCL.utf8z _, SQLitePCL.utf8z _, SQLitePCL.utf8z _) =>
                 ct.IsCancellationRequested ? SQLitePCL.raw.SQLITE_DENY : SQLitePCL.raw.SQLITE_OK, null);

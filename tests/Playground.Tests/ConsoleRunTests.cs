@@ -118,6 +118,57 @@ public sealed class ConsoleRunTests : IDisposable
         Assert.Equal(3, await Rows());
     }
 
+    // Each is too short to be asked whether to go on: only refusing to prepare the next one stops the script.
+    [Fact]
+    public async Task A_script_of_many_short_statements_is_stopped_at_the_limit()
+    {
+        db.ConsoleLimit = TimeSpan.FromMilliseconds(300);
+
+        var result = await InTime(string.Concat(Enumerable.Repeat("insert into t default values;", 400_000)) + "delete from t where id <= 3");
+
+        Assert.Equal("The database did not answer in time.", result.Error);
+        Assert.Equal(3L, (await Run("select count(*) from t where id <= 3")).Sets[0].Rows[0][0]);
+    }
+
+    [Fact]
+    public async Task A_vacuum_after_the_stopped_statement_does_not_run()
+    {
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+        var copy = file + ".copy";
+
+        await InTime($"{Endless}; vacuum into '{copy}'");
+
+        Assert.False(File.Exists(copy));
+    }
+
+    // A write too short to be asked whether to go on, which gets the lock it waited for only after the stop.
+    // "begin immediate" makes the write itself wait; a reader makes its commit wait.
+    [Theory]
+    [InlineData("begin immediate", "delete from t where id = 1", false)]
+    [InlineData("begin immediate", "delete from t where id = 1", true)]
+    [InlineData("begin; select * from t", "begin; delete from t where id = 1; commit", false)]
+    public async Task A_write_that_waited_past_the_stop_is_not_applied(string held, string sql, bool givesUp)
+    {
+        if (!givesUp) db.ConsoleLimit = TimeSpan.FromMilliseconds(500);
+        using var givenUp = new CancellationTokenSource();
+        Task<QueryResult> write;
+        using (var other = new SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            other.Open();
+            using var hold = other.CreateCommand();
+            hold.CommandText = held;
+            hold.ExecuteNonQuery();
+            if (givesUp) givenUp.CancelAfter(500);
+            write = InTime(sql, givenUp.Token);
+            await Task.Delay(2000);
+        }
+
+        var result = await write;
+
+        if (!givesUp) Assert.Equal("The database did not answer in time.", result.Error);
+        Assert.Equal(3, await Rows());
+    }
+
     // The program recreates data.db on every run: Windows refuses to delete a file the app still holds open.
     [Fact]
     public async Task The_console_lets_go_of_the_database_file()
