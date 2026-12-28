@@ -31,7 +31,7 @@ function Benchmark({ result }) {
     </table></div>
     ${queries.map((q, i) => q.warnings.map((w, n) => Warning(queries.length > 1 ? `Query ${i + 1}: ${w}` : w, `${i}-${n}`)))}
     ${queries.map((q, i) => html`<details key=${i}><summary class="muted">Plan of query ${i + 1}</summary><pre class="sqlfull">${q.plan}</pre></details>`)}
-    <div class="muted" style="font-size:11.5px">Measured on this computer with this data${queries.some((q) => q.runs < 5) ? ', and slow queries ran only a few times' : ''}. A small table may be read whole even with an index, and what is fast with few rows may not be with many.</div>
+    <div class="muted" style="font-size:11.5px">Measured on this computer with this data${queries.some((q) => q.runs && q.runs < 5) ? ', and slow queries ran only a few times' : ''}. A small table may be read whole even with an index, and what is fast with few rows may not be with many.</div>
   </div>`;
 }
 
