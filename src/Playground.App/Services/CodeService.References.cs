@@ -19,36 +19,62 @@ public sealed partial class CodeService
 
     async Task<RefSet?> EnsureRefsAsync(Ctx ctx, CancellationToken ct)
     {
-        Task<RefSet?> task;
-        lock (ctx) // the folder is read under it: a removal waits here before it touches anything
+        Task<SdkInfo?> asking;
+        CancellationTokenSource stop;
+        Task<RefSet?>? task = null;
+        lock (ctx)
         {
             if (ctx.Removing) return null;
             var dir = projects.Dir(ctx.Name);
             if (!File.Exists(ProjectService.BuildFile(dir))) return null;
-            var info = projects.Get(ctx.Name);
-            var sdk = sdks.ForProject(info.Sdk, dir);
-            if (sdk is null) { ctx.Error = SdkService.NotInstalled(info.Sdk); return null; }
-            // A file-based app is defined by the managed props, brought up to date with the "#:" lines here.
-            // Under the lock, so that nothing is written into a project that is being deleted.
-            if (ProjectService.IsSingleFile(dir)) projects.EnsureKit(dir);
-            var definition = ProjectService.DefinitionFile(dir);
-            var assets = ProjectService.AssetsFile(dir, sdk.Major);
-            var inputs = $"{sdk.Version}|{File.GetLastWriteTimeUtc(definition).Ticks}";
-            var key = CacheKey(inputs, assets); // read under the lock: a load that restores moves ctx.Key to it
-            // The assets file a running restore writes is that load's own doing: no reason to start another one.
-            if (ctx.Restoring && ctx.Loading is { IsCompleted: false } && ctx.Key.StartsWith(inputs + "|", StringComparison.Ordinal)) key = ctx.Key;
-            if (ctx.Refs is not null && ctx.Key == key) return ctx.Refs;
-            if (ctx.Loading is { IsCompleted: false } running && ctx.Key == key) task = running;
-            else if (ctx.Key == key && ctx.Refs is null && ctx.Loading is not null && DateTime.UtcNow - ctx.FailedAt < TimeSpan.FromSeconds(20)) return null;
-            else
+            stop = ctx.LoadStop;
+            asking = sdks.ForProjectAsync(projects.Get(ctx.Name).Sdk, dir);
+            if (asking.IsCompletedSuccessfully) task = LoadFor(ctx, asking.Result);
+            else ctx.Loads = Task.WhenAll(ctx.Loads, asking); // dotnet runs in the folder: a removal waits for it
+        }
+        if (task is null)
+        {
+            var sdk = await asking.WaitAsync(ct); // outside the lock: other requests and projects must not wait for dotnet
+            lock (ctx)
             {
-                ctx.Key = key;
-                ctx.Restoring = !File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(definition);
-                ctx.Loading = task = LoadRefsAsync(ctx, key, inputs, ctx.Restoring, dir, assets, sdk, ctx.LoadStop.Token);
-                ctx.Loads = Task.WhenAll(ctx.Loads, task);
+                if (ctx.LoadStop != stop) return null; // stopped while dotnet was asked
+                task = LoadFor(ctx, sdk);
             }
         }
         return await task.WaitAsync(ct);
+    }
+
+    /// <summary>
+    /// The load of the project's references with this SDK: what is already loaded, the one running, or a new one.
+    /// Called with <paramref name="ctx"/> locked: the folder is read under it, and a removal waits there before it
+    /// touches anything.
+    /// </summary>
+    Task<RefSet?> LoadFor(Ctx ctx, SdkInfo? sdk)
+    {
+        var none = Task.FromResult<RefSet?>(null);
+        if (ctx.Removing) return none;
+        var dir = projects.Dir(ctx.Name);
+        if (!File.Exists(ProjectService.BuildFile(dir))) return none;
+        var info = projects.Get(ctx.Name);
+        if (sdk is null) { ctx.Error = SdkService.NotInstalled(info.Sdk); return none; }
+        // A file-based app is defined by the managed props, brought up to date with the "#:" lines here.
+        // Under the lock, so that nothing is written into a project that is being deleted.
+        if (ProjectService.IsSingleFile(dir)) projects.EnsureKit(dir);
+        var definition = ProjectService.DefinitionFile(dir);
+        var assets = ProjectService.AssetsFile(dir, sdk.Major);
+        var inputs = $"{sdk.Version}|{File.GetLastWriteTimeUtc(definition).Ticks}";
+        var key = CacheKey(inputs, assets); // read under the lock: a load that restores moves ctx.Key to it
+        // The assets file a running restore writes is that load's own doing: no reason to start another one.
+        if (ctx.Restoring && ctx.Loading is { IsCompleted: false } && ctx.Key.StartsWith(inputs + "|", StringComparison.Ordinal)) key = ctx.Key;
+        if (ctx.Refs is not null && ctx.Key == key) return Task.FromResult<RefSet?>(ctx.Refs);
+        if (ctx.Loading is { IsCompleted: false } running && ctx.Key == key) return running;
+        if (ctx.Key == key && ctx.Refs is null && ctx.Loading is not null && DateTime.UtcNow - ctx.FailedAt < TimeSpan.FromSeconds(20)) return none;
+        ctx.Key = key;
+        ctx.Restoring = !File.Exists(assets) || File.GetLastWriteTimeUtc(assets) < File.GetLastWriteTimeUtc(definition);
+        var task = LoadRefsAsync(ctx, key, inputs, ctx.Restoring, dir, assets, sdk, ctx.LoadStop.Token);
+        ctx.Loading = task;
+        ctx.Loads = Task.WhenAll(ctx.Loads, task);
+        return task;
     }
 
     static string CacheKey(string inputs, string assets) => $"{inputs}|{(File.Exists(assets) ? File.GetLastWriteTimeUtc(assets).Ticks : 0)}";

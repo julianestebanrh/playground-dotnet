@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Playground.App.Core;
@@ -79,40 +78,52 @@ public sealed partial class SdkService
         Find(version) ?? Default() ?? throw new ApiException(409, "No .NET SDK found. Install one from the SDKs panel.");
 
     // What dotnet answered for a folder whose SDK is not installed: the editor asks on every request, and dotnet is a process.
-    readonly ConcurrentDictionary<string, (string Asked, SdkInfo? Sdk)> picks = new();
+    readonly Dictionary<string, (string Asked, Task<SdkInfo?> Answer, DateTime At)> picks = new();
+
+    /// <summary>A refusal is asked again after this: an SDK may have been half installed then, or dotnet too slow to answer.</summary>
+    internal TimeSpan RefusalTime { get; init; } = TimeSpan.FromSeconds(20);
 
     /// <summary>
     /// The SDK that works on the project in <paramref name="dir"/>: the one it names or, when that one is not installed,
     /// the one dotnet picks for the folder's global.json. Null when no installed SDK satisfies that file.
+    /// Done at once for an installed SDK; otherwise dotnet runs in the folder, so await it before taking a lock.
     /// </summary>
-    public SdkInfo? ForProject(string? version, string dir)
+    public Task<SdkInfo?> ForProjectAsync(string? version, string dir)
     {
-        if (Find(version) is { } named) return named;
+        if (Find(version) is { } named) return Task.FromResult<SdkInfo?>(named);
         var preferred = Resolve(null).Dotnet; // refuses when there is no SDK at all
         var installed = Installed();
         var asked = $"{File.GetLastWriteTimeUtc(Path.Combine(dir, "global.json")).Ticks}|{string.Join(';', installed.Select(s => s.Dotnet + s.Version))}";
-        if (picks.TryGetValue(dir, out var known) && known.Asked == asked) return known.Sdk;
-        // Each dotnet only sees its own folder, so every one is asked, the preferred SDK's first.
-        var picked = installed.Select(s => s.Dotnet).Distinct().OrderByDescending(d => d == preferred)
-            .Select(dotnet => Picked(dotnet, dir, installed)).FirstOrDefault(s => s is not null);
-        picks[dir] = (asked, picked);
-        return picked;
+        lock (picks)
+        {
+            if (picks.TryGetValue(dir, out var known) && known.Asked == asked
+                && (!known.Answer.IsCompleted || known.Answer is { IsCompletedSuccessfully: true, Result: not null } || DateTime.UtcNow - known.At < RefusalTime))
+                return known.Answer;
+            var answer = AskAsync(installed, preferred, dir);
+            picks[dir] = (asked, answer, DateTime.UtcNow);
+            return answer;
+        }
     }
 
-    static SdkInfo? Picked(string dotnet, string dir, IReadOnlyList<SdkInfo> installed)
+    static async Task<SdkInfo?> AskAsync(IReadOnlyList<SdkInfo> installed, string preferred, string dir)
     {
-        // On the pool: blocking here must not deadlock a caller that has a synchronization context.
-        var (code, output) = Task.Run(() => Proc.Capture(dotnet, ["--version"], dir)).GetAwaiter().GetResult();
-        if (code != 0) return null;
-        var lines = output.Split('\n').Select(l => l.Trim()).ToHashSet();
-        return installed.FirstOrDefault(s => s.Dotnet == dotnet && lines.Contains(s.Version));
+        // Each dotnet only sees its own folder, so every one is asked, the preferred SDK's first.
+        foreach (var dotnet in installed.Select(s => s.Dotnet).Distinct().OrderByDescending(d => d == preferred))
+        {
+            var (code, output) = await Proc.Capture(dotnet, ["--version"], dir);
+            if (code != 0) continue;
+            var lines = output.Split('\n').Select(l => l.Trim()).ToHashSet();
+            if (installed.FirstOrDefault(s => s.Dotnet == dotnet && lines.Contains(s.Version)) is { } sdk) return sdk;
+        }
+        return null;
     }
 
-    public SdkInfo RequireForProject(string? version, string dir) =>
-        ForProject(version, dir) ?? throw new ApiException(409, NotInstalled(version));
+    public async Task<SdkInfo> RequireForProjectAsync(string? version, string dir) =>
+        await ForProjectAsync(version, dir) ?? throw new ApiException(409, NotInstalled(version));
 
     public static string NotInstalled(string? version) =>
-        $"SDK {version ?? "(none)"} is not installed. Pick an installed one in the toolbar, or install one from the SDKs panel.";
+        (version is null ? "The SDK this project's global.json asks for" : $"SDK {version}")
+        + " is not installed. Pick an installed one in the toolbar, or install one from the SDKs panel.";
 
     static IEnumerable<(string Root, bool Managed)> CandidateRoots()
     {

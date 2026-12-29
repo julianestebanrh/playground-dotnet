@@ -171,7 +171,7 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
                 // A program that is already running may hold the files a build would overwrite.
                 if (_active.TryGetValue(project, out var session) && session.Launching) return;
 
-                var build = await BuildAsync(new RunSession { Project = project }, PlanFor(project, null), rebuild: false, ct);
+                var build = await BuildAsync(new RunSession { Project = project }, await PlanForAsync(project, null), rebuild: false, ct);
                 if (build is { FailedPhase: null, Cached: false, Diags.Count: > 0 } && !ct.IsCancellationRequested)
                     _warmDiags[project] = (build.Stamp, build.Diags);
             }
@@ -215,13 +215,13 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
 
     sealed record Build(string Stamp, bool Cached, long RestoreMs, long BuildMs, int Exit, string? FailedPhase, List<object> Diags);
 
-    Plan PlanFor(string project, string? requestedConfig)
+    async Task<Plan> PlanForAsync(string project, string? requestedConfig)
     {
         var info = projects.Get(project);
         var dir = projects.Dir(project);
         var config = requestedConfig ?? info.Config;
         if (config is not ("Release" or "Debug")) config = "Release";
-        var sdk = sdks.RequireForProject(info.Sdk, dir);
+        var sdk = await sdks.RequireForProjectAsync(info.Sdk, dir);
         var env = new Dictionary<string, string?>
         {
             ["DOTNET_ROOT"] = sdk.Root,
@@ -236,7 +236,7 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
     async Task ExecuteAsync(RunSession run, RunOptions options)
     {
         var ct = run.Cts.Token;
-        var plan = PlanFor(run.Project, options.Config);
+        var plan = await PlanForAsync(run.Project, options.Config);
         var (_, info, dir, config, sdk, env, dll) = plan;
         if (info.Sdk != sdk.Version)
             run.Post(new { t = "err", s = $"SDK {info.Sdk ?? "(none)"} is not installed; using {sdk.Version} instead. Pick one in the toolbar to silence this.\n" });

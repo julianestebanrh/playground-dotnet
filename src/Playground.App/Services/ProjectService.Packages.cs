@@ -29,7 +29,7 @@ public sealed partial class ProjectService
     {
         var info = Get(name);
         var dir = Dir(name);
-        var sdk = sdks.RequireForProject(info.Sdk, dir); // before anything is written: no restore could check the package
+        var sdk = await sdks.RequireForProjectAsync(info.Sdk, dir); // before anything is written: no restore could check the package
         if (string.IsNullOrWhiteSpace(version))
         {
             version = await nuget.LatestAsync(id, AlignedMajor(id, info), ct)
