@@ -670,6 +670,31 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.Contains("terminating connection", result.Error);
     }
 
+    // Ending a session can take longer than it is given, and by then the driver has given up on the run.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_stops_a_script_whose_session_is_slow_to_be_ended()
+    {
+        var id = await Server("postgres");
+        var (host, port) = Address("postgres");
+        var startups = 0;
+        // The driver's cancel is lost, and the first connection made to end the session gets no answer.
+        using var proxy = new RelayProxy(host, port, opening: first =>
+            // A cancel request: its length of 16 and the code 80877102.
+            first.StartsWith((ReadOnlySpan<byte>)[0, 0, 0, 16, 4, 210, 22, 46]) ? Opening.Lost
+            : Interlocked.Increment(ref startups) == 1 ? Opening.Unanswered : Opening.Passed);
+        var runs = db.Add(t + "slow", "postgres", Through("postgres", proxy)).Id;
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+
+        var result = await Run(runs, $"select pg_sleep(14); delete from {t}");
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+        db.Remove(runs);
+
+        Assert.Equal("The database did not answer in time.", result.Error);
+        // Long enough for what is left of the script to run, if the server went on with it.
+        await Task.Delay(TimeSpan.FromSeconds(14));
+        Assert.Equal(3, await Rows(id));
+    }
+
     // Behind a pooler, what the stop leaves set on its server connection reaches whoever is lent it next.
     [ServerFact("PG_TEST_POSTGRES")]
     public async Task PostgreSql_leaves_no_setting_on_the_connection_it_stops_from()
@@ -735,6 +760,11 @@ public sealed class ServerTheoryAttribute : TheoryAttribute
     }
 }
 
+/// <summary>What a proxy does with a connection, told what the client says first.</summary>
+enum Opening { Passed, Lost, Unanswered }
+
+delegate Opening Opens(ReadOnlySpan<byte> first);
+
 /// <summary>
 /// Passes connections through to a server. It can change what the server says on the first one, and it can pool the
 /// PostgreSQL connections after it: a client that says goodbye leaves its server connection open for the next.
@@ -748,11 +778,12 @@ sealed class RelayProxy : IDisposable
     readonly TaskCompletionSource<NetworkStream> left = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly Channel<byte[]> answers = Channel.CreateUnbounded<byte[]>();
     readonly Func<Memory<byte>, bool>? change;
+    readonly Opens? opening;
     readonly bool pools;
 
-    public RelayProxy(string host, int port, Func<Memory<byte>, bool>? change = null, bool pools = false)
+    public RelayProxy(string host, int port, Func<Memory<byte>, bool>? change = null, bool pools = false, Opens? opening = null)
     {
-        (this.change, this.pools) = (change, pools);
+        (this.change, this.pools, this.opening) = (change, pools, opening);
         listener.Start();
         _ = Accept(host, port);
     }
@@ -767,11 +798,29 @@ sealed class RelayProxy : IDisposable
         for (var number = 0; ; number++)
         {
             var client = await listener.AcceptTcpClientAsync();
-            var server = new TcpClient(host, port);
             clients.Add(client);
-            clients.Add(server);
-            _ = Relay(client.GetStream(), server.GetStream(), first: number == 0);
+            _ = Open(client, host, port, first: number == 0);
         }
+    }
+
+    // A client of the first connection waits for the server to speak first (MySQL), so only later ones are asked.
+    async Task Open(TcpClient client, string host, int port, bool first)
+    {
+        var said = Array.Empty<byte>();
+        if (opening is not null && !first)
+        {
+            var buffer = new byte[8192];
+            said = buffer[..await client.GetStream().ReadAsync(buffer)];
+            switch (opening(said))
+            {
+                case Opening.Lost: client.Close(); return;
+                case Opening.Unanswered: return;
+            }
+        }
+        var server = new TcpClient(host, port);
+        clients.Add(server);
+        await server.GetStream().WriteAsync(said);
+        await Relay(client.GetStream(), server.GetStream(), first);
     }
 
     async Task Relay(NetworkStream client, NetworkStream server, bool first)

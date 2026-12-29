@@ -159,14 +159,23 @@ public sealed partial class DbService
         else SqlConnection.ClearPool((SqlConnection)conn);
         for (var wait = 10; ; wait = Math.Min(wait * 2, 500))
         {
-            try
-            {
-                if (await EndSession(conn, cs, session)) return;
-                cmd.Cancel();
-            }
+            if (await EndSession(conn, cs, session)) return;
+            try { cmd.Cancel(); }
             catch (Exception ex) { Console.Error.WriteLine($"Stopping a query failed: {ex.Message}"); }
-            if (done.IsCancellationRequested) return;
+            if (done.IsCancellationRequested) break;
             await Task.Delay(wait, done).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+        // The driver has given up on the run, which the server can still be going on with.
+        if (session.Server is not null) _ = EndLater(conn, cs, session);
+    }
+
+    // A server too slow to end a session in the time given is given longer, without keeping the answer back.
+    static async Task EndLater(DbConnection conn, string cs, ServerSession session)
+    {
+        foreach (var seconds in (int[])[10, 20, 30])
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            if (await EndSession(conn, cs, session, seconds)) return;
         }
     }
 
@@ -203,20 +212,23 @@ public sealed partial class DbService
     }
 
     /// <summary>False when the session could not be ended, and a cancel is all there is.</summary>
-    internal static async Task<bool> EndSession(DbConnection conn, string cs, ServerSession session)
+    internal static async Task<bool> EndSession(DbConnection conn, string cs, ServerSession session, int seconds = 5)
     {
         if (session.Server is null) return false;
-        // Not from the pool, which may have no room for another.
+        // Not from the pool, which may have no room for another. The driver's own time limits are set too: waiting for
+        // a server to answer a new connection, Npgsql does not heed the token.
         await using DbConnection? other = conn switch
         {
-            NpgsqlConnection => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
-            MySqlConnection => new MySqlConnection(new MySqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
+            NpgsqlConnection => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs)
+                { Pooling = false, Timeout = seconds, CommandTimeout = seconds }.ConnectionString),
+            MySqlConnection => new MySqlConnection(new MySqlConnectionStringBuilder(cs)
+                { Pooling = false, ConnectionTimeout = (uint)seconds, DefaultCommandTimeout = (uint)seconds }.ConnectionString),
             _ => null,
         };
         if (other is null) return false;
         try
         {
-            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
             await other.OpenAsync(limit.Token);
             await using var cmd = other.CreateCommand();
             if (conn is MySqlConnection)
@@ -240,7 +252,8 @@ public sealed partial class DbService
         }
         // It ended by itself in the meantime.
         catch (MySqlException ex) when (ex.ErrorCode == MySqlErrorCode.NoSuchThread) { return true; }
-        catch (DbException ex)
+        // Whatever else went wrong, running out of time included, a cancel is what is left.
+        catch (Exception ex)
         {
             Console.Error.WriteLine($"Ending a query's session failed: {ex.Message}");
             return false;
