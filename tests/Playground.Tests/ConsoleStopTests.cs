@@ -370,6 +370,16 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.Null(result.Error);
     }
 
+    // An empty name is not a server: tried as one, it costs a connect timeout.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_ignores_a_stray_comma_between_servers()
+    {
+        var id = db.Add(t + "comma", "mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!.Replace("Server=127.0.0.1", "Server=127.0.0.1,")).Id;
+
+        for (var i = 0; i < 12; i++) Assert.Null((await db.QueryAsync(id, "select 1", 500, default).WaitAsync(TimeSpan.FromSeconds(5))).Error);
+        db.Remove(id);
+    }
+
     // A server that stops answering mid statement leaves the driver's cancel unanswered too.
     [ServerFact("PG_TEST_MYSQL")]
     public async Task MySql_returns_when_the_server_stops_answering()

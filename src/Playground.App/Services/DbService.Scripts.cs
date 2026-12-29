@@ -119,8 +119,8 @@ public sealed partial class DbService
     static List<string> OneServerEach(string cs)
     {
         var options = new MySqlConnectionStringBuilder(cs);
-        var servers = options.Server.Split(',');
-        if (servers.Length == 1) return [cs];
+        var servers = options.Server.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (!options.Server.Contains(',') || servers.Length == 0) return [cs];
         if (options.LoadBalance != MySqlLoadBalance.FailOver) Random.Shared.Shuffle(servers);
         return servers.Select(server => new MySqlConnectionStringBuilder(cs) { Server = server }.ConnectionString).ToList();
     }
