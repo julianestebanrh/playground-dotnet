@@ -56,6 +56,8 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     [InlineData("copy t to stdout; delete from t", true)]
     [InlineData("select 1;\n  COPY public.\"a;b\" (id) TO STDOUT (format csv); delete from t", true)]
     [InlineData("copy (select ';' from t) to /* here */ stdin", true)]
+    [InlineData("/* a /* b */ c */ copy t to stdout; delete from t", true)]
+    [InlineData("/* /* old */ */ copy t to stdout; delete from t", true)]
     [InlineData("-- copy t to stdout\ndelete from t", false)]
     [InlineData("select 'x; copy t to stdout'; delete from t", false)]
     [InlineData("select E'it\\'s; copy t to stdout'", false)]
@@ -98,6 +100,8 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     [InlineData("select 'NaN'::numeric, 7", "(unreadable numeric value) | 7")]
     [InlineData("select array['NaN'::numeric]", "(unreadable numeric[] value)")]
     [InlineData("select '10000-01-01'::date", "(unreadable date value)")]
+    [InlineData("select 'infinity'::interval", "(unreadable interval value)")]
+    [InlineData("select interval '1 mon 300000000 hours'", "(unreadable interval value)")]
     public Task PostgreSql_shows_what_it_can_of_a_value(string select, string shown) => Shows("postgres", select, shown);
 
     [ServerTheory("PG_TEST_MYSQL")]
@@ -209,6 +213,11 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     // Never committed: what it did is rolled back when the console lets go of the connection.
     [InlineData("begin tran; delete from {t}", 3)]
     [InlineData("set implicit_transactions on; delete from {t}", 3)]
+    [InlineData("begin tran; delete from {t} -- execute later", 3)]
+    [InlineData("begin tran; select id as executed_id from {t}", 3)]
+    [InlineData("declare @executed int = 1; begin tran; delete from {t}", 3)]
+    [InlineData("begin tran; select 'exec', 1 as [exec it's]; delete from {t} /* a /* exec */ b */", 3)]
+    [InlineData("; with x as (select 1 i) select * from x; begin tran; delete from {t}", 3)]
     public async Task SqlServer_runs_what_it_ran_before(string script, long left)
     {
         var id = await Server("sqlserver");
@@ -218,6 +227,139 @@ public sealed class ConsoleStopTests : IAsyncLifetime
 
         Assert.Null(result.Error);
         Assert.Equal(left, await Rows(id));
+    }
+
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task SqlServer_says_when_an_open_transaction_ended_a_script_early()
+    {
+        var id = await Server("sqlserver");
+        await Run(id, $"create synonym {t}_s for sys.sp_executesql");
+        try { Assert.NotNull((await Run(id, $"{t}_s N'begin tran'; delete from {t}; commit")).Error); }
+        finally { await Run(id, $"drop synonym {t}_s"); }
+    }
+
+    // A procedure called without "exec" can leave the transaction open half way, from a batch of its own.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task SqlServer_says_so_for_a_procedure_that_ends_a_script_early()
+    {
+        var id = await Server("sqlserver");
+        Assert.Null((await Run(id, $"create procedure {t}_q as exec('begin tran')")).Error);
+        try
+        {
+            Assert.Contains("Transaction count", (await Run(id, $"{t}_q; delete from {t}")).Error);
+            Assert.Equal(3, await Rows(id));
+        }
+        finally { await Run(id, $"drop procedure {t}_q"); }
+    }
+
+    // The statement the limit stops is a write waiting for a lock, which gets it after the limit.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_stops_a_write_waiting_for_a_lock_with_a_pool_of_one()
+    {
+        var id = await Server("mysql");
+        var one = db.Add(t + "one", "mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL") + ";Maximum Pool Size=1").Id;
+        await using var other = new MySqlConnector.MySqlConnection(Environment.GetEnvironmentVariable("PG_TEST_MYSQL"));
+        await other.OpenAsync();
+        await using var hold = other.CreateCommand();
+        hold.CommandText = $"begin; select * from {t} where id = 1 for update";
+        await hold.ExecuteNonQueryAsync();
+        db.ConsoleLimit = TimeSpan.FromSeconds(2);
+
+        var write = Run(one, $"update {t} set id = id where id = 1; delete from {t} where id = 2");
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        hold.CommandText = "rollback";
+        await hold.ExecuteNonQueryAsync();
+        var result = await write;
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+        db.Remove(one);
+
+        Assert.Equal("The database did not answer in time.", result.Error);
+        Assert.Equal(3, await Rows(id));
+    }
+
+    // The driver gives up on a file only after the server has the script, unless it is told not to offer files at all.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_stops_at_a_local_file_the_driver_will_not_send()
+    {
+        var id = await Server("mysql");
+        var files = db.Add(t + "files", "mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL") + ";AllowLoadLocalInfile=true").Id;
+
+        var result = await Run(files, $"load data local infile '/nope' into table {t}; delete from {t}");
+        db.Remove(files);
+
+        Assert.NotNull(result.Error);
+        Assert.Equal(3, await Rows(id));
+    }
+
+    // Between two statements a server has nothing to cancel.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_stops_a_script_given_up_on_between_statements()
+    {
+        var id = await Server("postgres");
+        var script = string.Concat(Enumerable.Repeat("select length(md5(repeat('x', 100000)));", 5000)) + $"delete from {t}";
+
+        for (var i = 0; i < 100; i++)
+        {
+            using var givenUp = new CancellationTokenSource(TimeSpan.FromMilliseconds(20 + i * 7));
+            await Run(id, script, givenUp.Token);
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        Assert.Equal(3, await Rows(id));
+    }
+
+    // A connection that was killed must not be the one the next run gets.
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData("postgres", "select pg_sleep(4)")]
+    public Task PostgreSql_runs_the_next_script_after_a_stop(string provider, string sleep) => RunsAfterAStop(provider, sleep);
+
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData("mysql", "select sleep(4)")]
+    public Task MySql_runs_the_next_script_after_a_stop(string provider, string sleep) => RunsAfterAStop(provider, sleep);
+
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("sqlserver", "waitfor delay '00:00:04'")]
+    public Task SqlServer_runs_the_next_script_after_a_stop(string provider, string sleep) => RunsAfterAStop(provider, sleep);
+
+    async Task RunsAfterAStop(string provider, string sleep)
+    {
+        var id = await Server(provider);
+        for (var i = 0; i < 5; i++)
+        {
+            db.ConsoleLimit = TimeSpan.FromMilliseconds(500);
+            await Run(id, sleep);
+            db.ConsoleLimit = TimeSpan.FromSeconds(60);
+            Assert.Equal(3, await Rows(id));
+        }
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_stops_at_the_limit_with_a_pool_of_one()
+    {
+        var id = await Server("mysql");
+        var one = db.Add(t + "one", "mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL") + ";Maximum Pool Size=1").Id;
+        db.ConsoleLimit = TimeSpan.FromSeconds(2);
+        var result = await Run(one, $"select sleep(4); delete from {t}");
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+        db.Remove(one);
+        Assert.Equal("The database did not answer in time.", result.Error);
+        Assert.Equal(3, await Rows(id));
+    }
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_stops_a_large_script_given_up_on_while_it_is_sent()
+    {
+        var id = await Server("postgres");
+        var pad = "/* " + new string('x', 8_000_000) + " */ ";
+
+        for (var i = 0; i < 60; i++)
+        {
+            using var givenUp = new CancellationTokenSource(TimeSpan.FromMilliseconds(i));
+            await Run(id, $"{pad}select pg_sleep(3); delete from {t}", givenUp.Token);
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        Assert.Equal(3, await Rows(id));
     }
 
     // ── A stop ──

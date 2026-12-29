@@ -17,7 +17,8 @@ public sealed partial class DbService
     // SQL Server goes on with a batch after most errors, so the script is run as a batch of its own inside a "try".
     // It stays the first statement of its batch, which "create view" and a procedure called without "exec" need.
     // A script that leaves a transaction open is error 266 here, after all of it has run: it says nothing, and is
-    // rolled back as it was before. Not when the script itself can run a batch, whose 266 stops it half way.
+    // rolled back as it was before. A batch the script runs can raise the same 266 and stop it half way, so it is
+    // only kept quiet for a script that cannot run one.
     const string StopAtFirstError = """
         begin try
             exec sp_executesql @playground_script;
@@ -35,57 +36,114 @@ public sealed partial class DbService
     {
         cmd.CommandText = StopAtFirstError;
         cmd.Parameters.Add("@playground_script", SqlDbType.NVarChar, -1).Value = script;
-        cmd.Parameters.Add("@playground_keep_quiet", SqlDbType.Bit).Value = !script.Contains("exec", StringComparison.OrdinalIgnoreCase);
+        cmd.Parameters.Add("@playground_keep_quiet", SqlDbType.Bit).Value = RunsNoOtherBatch(script);
     }
+
+    // A procedure is called with "exec", or without it as the first statement of the script and nowhere else.
+    static bool RunsNoOtherBatch(string script)
+    {
+        var code = WithoutComments("sqlserver", script, codeOnly: true);
+        return StartsWithAStatement().IsMatch(code) && !Execute().IsMatch(code);
+    }
+
+    [GeneratedRegex(@"^[\s;]*(?:alter|begin|commit|create|declare|delete|drop|if|insert|merge|print|raiserror|rollback|save|select|set|throw|truncate|update|use|waitfor|while|with)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex StartsWithAStatement();
+
+    [GeneratedRegex(@"\bexec(?:ute)?\b", RegexOptions.IgnoreCase)]
+    private static partial Regex Execute();
 
     // ───────────────────────────── PostgreSQL: copy to the client ─────────────────────────────
 
     const string NoCopyOut = "COPY to STDOUT is not supported in the SQL console, so nothing in the script ran.";
 
-    [GeneratedRegex("""--[^\n]*|/\*[\s\S]*?\*/|(?<![\w$])[eE]'(?:\\[\s\S]|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|(?<![\w$])\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$""")]
-    private static partial Regex CommentsAndQuotes();
-
     [GeneratedRegex(@"(?:^|;)\s*copy\b[^;]*\bto\s+std(?:out|in)\b", RegexOptions.IgnoreCase)]
     private static partial Regex CopyToClient();
 
     // Npgsql gives up on it only once the server has the whole script, and the server goes on.
-    static bool CopiesToClient(string sql) => CopyToClient().IsMatch(CommentsAndQuotes().Replace(sql, " "));
+    static bool CopiesToClient(string sql) => CopyToClient().IsMatch(WithoutComments("postgres", sql, codeOnly: true));
+
+    // ───────────────────────────── MySQL: files of the client ─────────────────────────────
+
+    // The driver sends a file a script names only under a verified certificate, and otherwise gives up on it once the
+    // server has the whole script, which goes on. Told that the client takes no files, the server stops there itself.
+    static string WithoutLocalFiles(string cs)
+    {
+        var options = new MySqlConnectionStringBuilder(cs);
+        if (options.SslMode is not (MySqlSslMode.VerifyCA or MySqlSslMode.VerifyFull)) options.AllowLoadLocalInfile = false;
+        return options.ConnectionString;
+    }
 
     // ───────────────────────────── stop ─────────────────────────────
 
     /// <summary>
-    /// Once <paramref name="stop"/> fires, stops the server, again and again until the run is <paramref name="done"/>:
-    /// a cancel sent before the server has the statement, or while nothing waits on the token, can be lost.
-    /// MySQL answers an interrupted "sleep" without an error and goes on, so there the whole connection is killed.
+    /// Once <paramref name="stop"/> fires, stops the server, again and again until the run is <paramref name="done"/>.
+    /// A cancel is lost when it is sent before the server has the statement, between two statements or while nothing
+    /// waits on the token, and MySQL answers an interrupted "sleep" without an error and goes on. So MySQL and
+    /// PostgreSQL have the whole session ended, from a connection of its own, and SQL Server is cancelled repeatedly.
     /// </summary>
-    static async Task HaltWhenCancelled(DbConnection conn, DbCommand cmd, string cs, CancellationToken stop, CancellationToken done)
+    static async Task HaltWhenCancelled(DbConnection conn, DbCommand cmd, string cs, int session, CancellationToken stop, CancellationToken done)
     {
         if (conn is not (NpgsqlConnection or MySqlConnection or SqlConnection)) return;
         using (var either = CancellationTokenSource.CreateLinkedTokenSource(stop, done))
             await Task.Delay(Timeout.Infinite, either.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        // Even if the run is over by now: a driver can give up on an answer while the server goes on.
+        if (!stop.IsCancellationRequested) return;
         await Task.Yield();
-        for (var wait = 10; !done.IsCancellationRequested; wait = Math.Min(wait * 2, 500))
+        // The session is not to be lent to the next run, and a transaction it left open not to keep its locks.
+        if (conn is NpgsqlConnection postgres) NpgsqlConnection.ClearPool(postgres);
+        else if (conn is MySqlConnection mysql) await MySqlConnection.ClearPoolAsync(mysql);
+        else SqlConnection.ClearPool((SqlConnection)conn);
+        for (var wait = 10; ; wait = Math.Min(wait * 2, 500))
         {
             try
             {
-                if (conn is MySqlConnection mysql) await Kill(cs, mysql.ServerThread, done);
-                else cmd.Cancel();
+                if (!await EndSession(conn, cs, session)) cmd.Cancel();
             }
-            catch (Exception ex)
-            {
-                if (!done.IsCancellationRequested) Console.Error.WriteLine($"Stopping a query failed: {ex.Message}");
-            }
+            catch (Exception ex) { Console.Error.WriteLine($"Stopping a query failed: {ex.Message}"); }
+            if (done.IsCancellationRequested) return;
             await Task.Delay(wait, done).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
-    static async Task Kill(string cs, int thread, CancellationToken ct)
+    /// <summary>The number the server knows this connection by, asked while the connection is still sound.</summary>
+    static int SessionOf(DbConnection conn) => conn switch
     {
-        await using var conn = new MySqlConnection(cs);
-        await conn.OpenAsync(ct);
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = $"kill {thread}";
-        await cmd.ExecuteNonQueryAsync(ct);
+        NpgsqlConnection postgres => postgres.ProcessID,
+        MySqlConnection mysql => mysql.ServerThread,
+        _ => 0,
+    };
+
+    /// <summary>False when the session could not be ended, and a cancel is all there is.</summary>
+    static async Task<bool> EndSession(DbConnection conn, string cs, int session)
+    {
+        // Not from the pool, which may have no room for another.
+        await using DbConnection? other = conn switch
+        {
+            NpgsqlConnection => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
+            MySqlConnection => new MySqlConnection(new MySqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
+            _ => null,
+        };
+        if (other is null) return false;
+        try
+        {
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await other.OpenAsync(limit.Token);
+            await using var cmd = other.CreateCommand();
+            if (conn is MySqlConnection)
+            {
+                cmd.CommandText = $"kill {session}";
+                await cmd.ExecuteNonQueryAsync(limit.Token);
+                return true;
+            }
+            // Behind a pooler the number is not a backend's: nothing matches, rather than another session being ended.
+            cmd.CommandText = $"select pg_terminate_backend(pid) from pg_stat_activity where pid = {session} and usename = session_user";
+            return await cmd.ExecuteScalarAsync(limit.Token) is true;
+        }
+        catch (DbException ex)
+        {
+            Console.Error.WriteLine($"Ending a query's session failed: {ex.Message}");
+            return false;
+        }
     }
 
     // ───────────────────────────── values ─────────────────────────────
@@ -109,7 +167,8 @@ public sealed partial class DbService
             {
                 case NpgsqlDataReader pg when pg.GetDataTypeName(i) == "interval":
                     var v = pg.GetFieldValue<NpgsqlInterval>(i);
-                    return $"{v.Months} mons {v.Days} days {new TimeSpan(v.Time * TimeSpan.TicksPerMicrosecond)}";
+                    // Out of range (infinity, or more hours than a TimeSpan holds) it must not wrap into another value.
+                    return $"{v.Months} mons {v.Days} days {new TimeSpan(checked(v.Time * TimeSpan.TicksPerMicrosecond))}";
                 case NpgsqlDataReader pg:
                     return pg.GetFieldValue<BigInteger>(i).ToString();
                 case MySqlDataReader mysql:

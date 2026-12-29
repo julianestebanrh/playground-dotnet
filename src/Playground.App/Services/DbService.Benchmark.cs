@@ -95,8 +95,12 @@ public sealed partial class DbService
         return queries;
     }
 
-    /// <summary>Each comment as a blank, but for an optimizer hint inside a statement, which changes the plan; read the way the database reads it. Strings and quoted names are kept whole.</summary>
-    internal static string WithoutComments(string provider, string sql)
+    /// <summary>
+    /// Each comment as a blank, but for an optimizer hint inside a statement, which changes the plan; read the way the
+    /// database reads it. Strings and quoted names are kept whole, unless only the code is asked for: then they, and
+    /// hints, are blanks too.
+    /// </summary>
+    internal static string WithoutComments(string provider, string sql, bool codeOnly = false)
     {
         var mysql = provider == "mysql";
         var text = new StringBuilder(sql.Length);
@@ -107,43 +111,49 @@ public sealed partial class DbService
             var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
             var end = i + 1;
             var comment = false;
-            if (c is '\'' or '"' or '`' || (c == '[' && provider == "sqlite"))
+            var quoted = false;
+            if (c is '\'' or '"' or '`' || (c == '[' && provider is "sqlite" or "sqlserver"))
             {
                 var close = c == '[' ? ']' : c;
                 // PostgreSQL only escapes with a backslash in E'...'.
                 var escapes = mysql ? c != '`' : provider == "postgres" && c == '\'' && i > 0 && sql[i - 1] is 'E' or 'e'
                     && (i < 2 || !(char.IsLetterOrDigit(sql[i - 2]) || sql[i - 2] == '_'));
                 // In an E'...' a doubled quote does not end it: what follows is still read with escapes.
-                while (end < sql.Length && (sql[end] != close || (escapes && !mysql && end + 1 < sql.Length && sql[end + 1] == close)))
-                    end += escapes && (sql[end] == '\\' || sql[end] == close) ? 2 : 1;
+                var doubles = escapes && !mysql || c == '[' && provider == "sqlserver";
+                while (end < sql.Length && (sql[end] != close || (doubles && end + 1 < sql.Length && sql[end + 1] == close)))
+                    end += escapes && sql[end] == '\\' || sql[end] == close ? 2 : 1;
                 end++;
+                quoted = true;
             }
-            else if (c == '$' && provider == "postgres" && DollarQuote().Match(sql, i) is { Success: true } quote)
+            // Right after a name, "$" is part of it.
+            else if (c == '$' && provider == "postgres" && !(codeOnly && i > 0 && (char.IsLetterOrDigit(sql[i - 1]) || sql[i - 1] is '_' or '$'))
+                && DollarQuote().Match(sql, i) is { Success: true } quote)
             {
+                quoted = true;
                 var close = sql.IndexOf(quote.Value, i + quote.Length, StringComparison.Ordinal);
                 end = close < 0 ? sql.Length : close + quote.Length;
             }
             else if ((c == '-' && next == '-' && (!mysql || i + 2 >= sql.Length || sql[i + 2] <= ' ')) || (mysql && c == '#'))
             {
-                var line = sql.IndexOf('\n', i);
+                var line = codeOnly ? sql.AsSpan(i).IndexOfAny('\n', '\r') is var at and >= 0 ? i + at : -1 : sql.IndexOf('\n', i);
                 (end, comment) = (line < 0 ? sql.Length : line, true);
             }
             else if (c == '/' && next == '*')
             {
-                // PostgreSQL nests block comments; the others end at the first "*/".
+                // PostgreSQL and SQL Server nest block comments; the others end at the first "*/".
                 var depth = 1;
                 end = i + 2;
                 while (end < sql.Length && depth > 0)
                 {
                     var two = sql.AsSpan(end, Math.Min(2, sql.Length - end));
                     if (two is "*/") { depth--; end += 2; }
-                    else if (two is "/*" && provider == "postgres") { depth++; end += 2; }
+                    else if (two is "/*" && provider is "postgres" or "sqlserver") { depth++; end += 2; }
                     else end++;
                 }
-                comment = !IsHint(text, sql.AsSpan(i, Math.Min(end, sql.Length) - i));
+                comment = codeOnly || !IsHint(text, sql.AsSpan(i, Math.Min(end, sql.Length) - i));
             }
             end = Math.Min(end, sql.Length);
-            if (comment) text.Append(' ');
+            if (comment || quoted && codeOnly) text.Append(' ');
             else text.Append(sql, i, end - i);
             i = end;
         }
