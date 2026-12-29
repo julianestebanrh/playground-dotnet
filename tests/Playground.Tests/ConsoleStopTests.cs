@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
 using Playground.App.Services;
 using Xunit;
 
@@ -335,20 +338,76 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.Equal(3, await Rows(id));
     }
 
+    // ── A connection string that names several servers ──
+
+    // The same server under two names.
+    static string Several(string provider, string options = "")
+    {
+        var cs = Environment.GetEnvironmentVariable(Variable(provider))!;
+        if (provider == "mysql") return new MySqlConnector.MySqlConnectionStringBuilder(cs) { Server = "127.0.0.1,localhost" }.ConnectionString + options;
+        var postgres = new Npgsql.NpgsqlConnectionStringBuilder(cs);
+        postgres.Host = $"127.0.0.1:{postgres.Port},localhost:{postgres.Port}";
+        return postgres.ConnectionString + options;
+    }
+
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(false, "")]
+    [InlineData(true, "")]
+    [InlineData(false, ";Load Balance=FailOver")]
+    public Task MySql_stops_a_script_on_a_connection_with_several_servers(bool givesUp, string options) =>
+        StopsDuring("mysql", "select sleep(4); delete from {t}", givesUp, Several("mysql", options));
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_goes_on_to_the_next_server_when_one_cannot_be_reached()
+    {
+        var cs = new MySqlConnector.MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_MYSQL"))
+        { Server = "nothing.invalid,127.0.0.1", LoadBalance = MySqlConnector.MySqlLoadBalance.FailOver };
+        var id = db.Add(t + "next", "mysql", cs.ConnectionString).Id;
+
+        var result = await Run(id, "select 1");
+        db.Remove(id);
+
+        Assert.Null(result.Error);
+    }
+
+    // A server that stops answering mid statement leaves the driver's cancel unanswered too.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_returns_when_the_server_stops_answering()
+    {
+        var cs = new MySqlConnector.MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_MYSQL"));
+        using var proxy = new StallingProxy(cs.Server, (int)cs.Port);
+        cs.Server = "127.0.0.1";
+        cs.Port = (uint)proxy.Port;
+        var id = db.Add(t + "proxy", "mysql", cs.ConnectionString).Id;
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+
+        var run = db.QueryAsync(id, "select sleep(8)", 500, default);
+        await Task.Delay(TimeSpan.FromMilliseconds(500));
+        proxy.Stall();
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(90));
+        db.Remove(id);
+
+        Assert.NotNull(result.Error);
+    }
+
     // Between two statements a server has nothing to cancel.
-    [ServerFact("PG_TEST_POSTGRES")]
-    public async Task PostgreSql_stops_a_script_given_up_on_between_statements()
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PostgreSql_stops_a_script_given_up_on_between_statements(bool several)
     {
         var id = await Server("postgres");
+        var runs = several ? db.Add(t + "several", "postgres", Several("postgres")).Id : id;
         var script = string.Concat(Enumerable.Repeat("select length(md5(repeat('x', 100000)));", 5000)) + $"delete from {t}";
 
         for (var i = 0; i < 100; i++)
         {
             using var givenUp = new CancellationTokenSource(TimeSpan.FromMilliseconds(20 + i * 7));
-            await Run(id, script, givenUp.Token);
+            await Run(runs, script, givenUp.Token);
         }
 
         await Task.Delay(TimeSpan.FromSeconds(4));
+        if (several) db.Remove(runs);
         Assert.Equal(3, await Rows(id));
     }
 
@@ -408,15 +467,17 @@ public sealed class ConsoleStopTests : IAsyncLifetime
 
     // ── A stop ──
 
-    async Task StopsDuring(string provider, string script, bool givesUp)
+    async Task StopsDuring(string provider, string script, bool givesUp, string? connection = null)
     {
         var id = await Server(provider);
+        var runs = connection is null ? id : db.Add(t + "other", provider, connection).Id;
         if (!givesUp) db.ConsoleLimit = TimeSpan.FromSeconds(2);
         using var givenUp = new CancellationTokenSource();
         if (givesUp) givenUp.CancelAfter(TimeSpan.FromSeconds(2));
 
-        var result = await Run(id, script.Replace("{t}", t), givenUp.Token);
+        var result = await Run(runs, script.Replace("{t}", t), givenUp.Token);
         db.ConsoleLimit = TimeSpan.FromSeconds(60);
+        if (connection is not null) db.Remove(runs);
 
         if (givesUp) Assert.NotNull(result.Error);
         else Assert.Equal("The database did not answer in time.", result.Error);
@@ -490,5 +551,50 @@ public sealed class ServerTheoryAttribute : TheoryAttribute
     public ServerTheoryAttribute(string variable)
     {
         if (Environment.GetEnvironmentVariable(variable) is null) Skip = $"Set {variable} to run against a server.";
+    }
+}
+
+/// <summary>Passes a connection through to a server until told to stall: from then on nothing gets an answer.</summary>
+sealed class StallingProxy : IDisposable
+{
+    readonly TcpListener listener = new(IPAddress.Loopback, 0);
+    readonly ConcurrentBag<TcpClient> clients = [];
+    volatile bool stalled;
+
+    public StallingProxy(string host, int port)
+    {
+        listener.Start();
+        _ = Accept(host, port);
+    }
+
+    public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+    public void Stall() => stalled = true;
+
+    async Task Accept(string host, int port)
+    {
+        while (true)
+        {
+            var client = await listener.AcceptTcpClientAsync();
+            clients.Add(client);
+            if (stalled) continue;
+            var server = new TcpClient(host, port);
+            clients.Add(server);
+            _ = Forward(client, server);
+            _ = Forward(server, client);
+        }
+    }
+
+    async Task Forward(TcpClient from, TcpClient to)
+    {
+        var buffer = new byte[8192];
+        while (await from.GetStream().ReadAsync(buffer) is var read and > 0)
+            if (!stalled) await to.GetStream().WriteAsync(buffer.AsMemory(0, read));
+    }
+
+    public void Dispose()
+    {
+        listener.Stop();
+        foreach (var client in clients) client.Dispose();
     }
 }

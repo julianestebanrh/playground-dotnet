@@ -89,6 +89,54 @@ public sealed partial class DbService
         return options.ConnectionString;
     }
 
+    // ───────────────────────────── connect ─────────────────────────────
+
+    /// <summary>
+    /// Opens the console's connection, and tells the string that reaches the same server again, to end its session
+    /// from. A string may name several: Npgsql says which one it chose, MySqlConnector does not, so a MySQL
+    /// connection is opened with one server named at a time.
+    /// </summary>
+    static async Task<(DbConnection Connection, string Reach)> OpenForConsole(string provider, string cs, CancellationToken ct)
+    {
+        var each = provider == "mysql" ? OneServerEach(cs) : [cs];
+        for (var i = 0; ; i++)
+        {
+            var conn = Create(provider, each[i]);
+            try
+            {
+                await conn.OpenAsync(ct);
+                return (conn, conn is NpgsqlConnection postgres ? OnlyServer(postgres, each[i]) : each[i]);
+            }
+            catch (Exception)
+            {
+                await conn.DisposeAsync();
+                if (i == each.Count - 1 || ct.IsCancellationRequested) throw;
+            }
+        }
+    }
+
+    // In the order the driver would try them: as listed to fail over, any of them first to balance the load.
+    static List<string> OneServerEach(string cs)
+    {
+        var options = new MySqlConnectionStringBuilder(cs);
+        var servers = options.Server.Split(',');
+        if (servers.Length == 1) return [cs];
+        if (options.LoadBalance != MySqlLoadBalance.FailOver) Random.Shared.Shuffle(servers);
+        return servers.Select(server => new MySqlConnectionStringBuilder(cs) { Server = server }.ConnectionString).ToList();
+    }
+
+    static string OnlyServer(NpgsqlConnection conn, string cs)
+    {
+        var options = new NpgsqlConnectionStringBuilder(cs);
+        if (options.Host?.Contains(',') != true) return cs;
+        options.Host = conn.Host;
+        options.Port = conn.Port;
+        // Both are only for a choice between servers.
+        options.LoadBalanceHosts = false;
+        options.TargetSessionAttributes = null;
+        return options.ConnectionString;
+    }
+
     // ───────────────────────────── stop ─────────────────────────────
 
     /// <summary>
@@ -133,14 +181,11 @@ public sealed partial class DbService
     /// <summary>False when the session could not be ended, and a cancel is all there is.</summary>
     static async Task<bool> EndSession(DbConnection conn, string cs, int session)
     {
-        // Not from the pool, which may have no room for another. Nor when the string names several servers, where
-        // this could reach another one and end a session of its own there.
+        // Not from the pool, which may have no room for another.
         await using DbConnection? other = conn switch
         {
-            NpgsqlConnection when new NpgsqlConnectionStringBuilder(cs).Host?.Contains(',') != true
-                => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
-            MySqlConnection when !new MySqlConnectionStringBuilder(cs).Server.Contains(',')
-                => new MySqlConnection(new MySqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
+            NpgsqlConnection => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
+            MySqlConnection => new MySqlConnection(new MySqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
             _ => null,
         };
         if (other is null) return false;
