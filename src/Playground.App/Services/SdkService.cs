@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Playground.App.Core;
@@ -76,6 +77,42 @@ public sealed partial class SdkService
 
     public SdkInfo Resolve(string? version) =>
         Find(version) ?? Default() ?? throw new ApiException(409, "No .NET SDK found. Install one from the SDKs panel.");
+
+    // What dotnet answered for a folder whose SDK is not installed: the editor asks on every request, and dotnet is a process.
+    readonly ConcurrentDictionary<string, (string Asked, SdkInfo? Sdk)> picks = new();
+
+    /// <summary>
+    /// The SDK that works on the project in <paramref name="dir"/>: the one it names or, when that one is not installed,
+    /// the one dotnet picks for the folder's global.json. Null when no installed SDK satisfies that file.
+    /// </summary>
+    public SdkInfo? ForProject(string? version, string dir)
+    {
+        if (Find(version) is { } named) return named;
+        var preferred = Resolve(null).Dotnet; // refuses when there is no SDK at all
+        var installed = Installed();
+        var asked = $"{File.GetLastWriteTimeUtc(Path.Combine(dir, "global.json")).Ticks}|{string.Join(';', installed.Select(s => s.Dotnet + s.Version))}";
+        if (picks.TryGetValue(dir, out var known) && known.Asked == asked) return known.Sdk;
+        // Each dotnet only sees its own folder, so every one is asked, the preferred SDK's first.
+        var picked = installed.Select(s => s.Dotnet).Distinct().OrderByDescending(d => d == preferred)
+            .Select(dotnet => Picked(dotnet, dir, installed)).FirstOrDefault(s => s is not null);
+        picks[dir] = (asked, picked);
+        return picked;
+    }
+
+    static SdkInfo? Picked(string dotnet, string dir, IReadOnlyList<SdkInfo> installed)
+    {
+        // On the pool: blocking here must not deadlock a caller that has a synchronization context.
+        var (code, output) = Task.Run(() => Proc.Capture(dotnet, ["--version"], dir)).GetAwaiter().GetResult();
+        if (code != 0) return null;
+        var lines = output.Split('\n').Select(l => l.Trim()).ToHashSet();
+        return installed.FirstOrDefault(s => s.Dotnet == dotnet && lines.Contains(s.Version));
+    }
+
+    public SdkInfo RequireForProject(string? version, string dir) =>
+        ForProject(version, dir) ?? throw new ApiException(409, NotInstalled(version));
+
+    public static string NotInstalled(string? version) =>
+        $"SDK {version ?? "(none)"} is not installed. Pick an installed one in the toolbar, or install one from the SDKs panel.";
 
     static IEnumerable<(string Root, bool Managed)> CandidateRoots()
     {

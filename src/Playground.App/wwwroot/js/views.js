@@ -254,7 +254,7 @@ export function SdksView() {
   const [avail, setAvail] = useState({ loading: true, channels: [], offline: false });
   useEffect(() => { api.get('/api/sdks/available').then((r) => setAvail({ loading: false, ...r })).catch(() => setAvail({ loading: false, channels: [], offline: true })); }, [S.sdks.length]);
   const uninstall = async (s) => {
-    if (!(await confirmDialog({ title: `Remove SDK ${s.version}?`, body: 'Projects pinned to this version will fall back to another installed SDK.', confirm: 'Remove', danger: true }))) return;
+    if (!(await confirmDialog({ title: `Remove SDK ${s.version}?`, body: 'Projects pinned to this version will not run until you pick another SDK for them, unless a newer patch of it is installed.', confirm: 'Remove', danger: true }))) return;
     try { set({ sdks: await api.del(`/api/sdks/${enc(s.version)}`) }); } catch (e) { toast(e.message, 'err'); }
   };
   const channelRow = (c) => html`<div class="item" key=${c.channel}>${icon('download', 15)}<div class="grow"><div><b>.NET ${c.channel}</b> <span class="muted">${c.releaseType.toUpperCase()} · ${c.support}</span></div>

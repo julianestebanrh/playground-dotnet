@@ -29,6 +29,7 @@ public sealed partial class ProjectService
     {
         var info = Get(name);
         var dir = Dir(name);
+        var sdk = sdks.RequireForProject(info.Sdk, dir); // before anything is written: no restore could check the package
         if (string.IsNullOrWhiteSpace(version))
         {
             version = await nuget.LatestAsync(id, AlignedMajor(id, info), ct)
@@ -50,7 +51,6 @@ public sealed partial class ProjectService
                 EnsureKit(dir);
 
                 // Validate right away so a typo or an incompatible package never leaves the project broken.
-                var sdk = sdks.Resolve(info.Sdk);
                 var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
                 BeforeRestore?.Invoke();
                 var sw = Stopwatch.StartNew();

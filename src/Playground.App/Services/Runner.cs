@@ -221,7 +221,7 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
         var dir = projects.Dir(project);
         var config = requestedConfig ?? info.Config;
         if (config is not ("Release" or "Debug")) config = "Release";
-        var sdk = sdks.Resolve(info.Sdk);
+        var sdk = sdks.RequireForProject(info.Sdk, dir);
         var env = new Dictionary<string, string?>
         {
             ["DOTNET_ROOT"] = sdk.Root,
