@@ -1,6 +1,11 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Channels;
 using Playground.App.Services;
 using Xunit;
 
@@ -531,6 +536,141 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     [InlineData("begin tran; delete from {t}; waitfor delay '00:00:04'; commit", false)]
     public Task SqlServer_stops_a_script(string script, bool givesUp) => StopsDuring("sqlserver", script, givesUp);
 
+    // ── What a stop may do to others ──
+
+    /// <summary>The saved connection string, reaching the server through the proxy.</summary>
+    static string Through(string provider, RelayProxy proxy, string? user = null, string? password = null)
+    {
+        var cs = Environment.GetEnvironmentVariable(Variable(provider))!;
+        if (provider == "mysql")
+            return new MySqlConnector.MySqlConnectionStringBuilder(cs) { Server = "127.0.0.1", Port = (uint)proxy.Port }.ConnectionString;
+        var postgres = new Npgsql.NpgsqlConnectionStringBuilder(cs) { Host = "127.0.0.1", Port = proxy.Port, SslMode = Npgsql.SslMode.Disable };
+        if (user is not null) (postgres.Username, postgres.Password) = (user, password);
+        return postgres.ConnectionString;
+    }
+
+    static (string Host, int Port) Address(string provider)
+    {
+        var cs = Environment.GetEnvironmentVariable(Variable(provider))!;
+        if (provider == "mysql")
+        {
+            var mysql = new MySqlConnector.MySqlConnectionStringBuilder(cs);
+            return (mysql.Server, (int)mysql.Port);
+        }
+        var postgres = new Npgsql.NpgsqlConnectionStringBuilder(cs);
+        return (postgres.Host!, postgres.Port);
+    }
+
+    // A balancer or a proxy may give the console a number that is another session's on the server it reaches.
+    async Task SparesOnAStop(string provider, DbConnection victim, Func<Memory<byte>, bool> renumber, string sleep)
+    {
+        var (host, port) = Address(provider);
+        using var proxy = new RelayProxy(host, port, renumber);
+        var runs = db.Add(t + "numbered", provider, Through(provider, proxy)).Id;
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+        await Run(runs, sleep);
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+        db.Remove(runs);
+
+        Assert.True(proxy.Changed, "The console was not given the other session's number.");
+        await using var ping = victim.CreateCommand();
+        ping.CommandText = "select 1";
+        Assert.Equal(1, Convert.ToInt32(await ping.ExecuteScalarAsync()));
+    }
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_ends_no_session_that_is_not_the_consoles()
+    {
+        await using var victim = new Npgsql.NpgsqlConnection(Environment.GetEnvironmentVariable("PG_TEST_POSTGRES") + ";Pooling=false");
+        await victim.OpenAsync();
+        var number = victim.ProcessID;
+
+        await SparesOnAStop("postgres", victim, bytes =>
+        {
+            // BackendKeyData: "K", its length of 12, the process id and the secret key.
+            var at = bytes.Span.IndexOf("K\0\0\0\u000c"u8);
+            if (at < 0) return false;
+            BinaryPrimitives.WriteInt32BigEndian(bytes.Span[(at + 5)..], number);
+            return true;
+        }, "select pg_sleep(3)");
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_ends_no_session_that_is_not_the_consoles()
+    {
+        await using var victim = new MySqlConnector.MySqlConnection(Environment.GetEnvironmentVariable("PG_TEST_MYSQL") + ";Pooling=false");
+        await victim.OpenAsync();
+        var number = victim.ServerThread;
+
+        await SparesOnAStop("mysql", victim, bytes =>
+        {
+            // The greeting: a header of 4 bytes, the protocol 10, the version up to a zero, then the thread id.
+            if (bytes.Span[4] != 10) return false;
+            var at = 5 + bytes.Span[5..].IndexOf((byte)0) + 1;
+            BinaryPrimitives.WriteInt32LittleEndian(bytes.Span[at..], number);
+            return true;
+        }, "select sleep(3)");
+    }
+
+    // Behind a balancer, the connection a stop makes can reach another server, where the number is someone else's.
+    static async Task SparesOnAnotherServer(string provider, DbConnection victim, Func<int> number)
+    {
+        await victim.OpenAsync();
+
+        var ended = await DbService.EndSession(victim, Environment.GetEnvironmentVariable(Variable(provider))!, new(number(), "another server"));
+
+        Assert.False(ended);
+        await using var ping = victim.CreateCommand();
+        ping.CommandText = "select 1";
+        Assert.Equal(1, Convert.ToInt32(await ping.ExecuteScalarAsync()));
+    }
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_ends_no_session_of_another_server()
+    {
+        await using var victim = new Npgsql.NpgsqlConnection(Environment.GetEnvironmentVariable("PG_TEST_POSTGRES") + ";Pooling=false");
+        await SparesOnAnotherServer("postgres", victim, () => victim.ProcessID);
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_ends_no_session_of_another_server()
+    {
+        await using var victim = new MySqlConnector.MySqlConnection(Environment.GetEnvironmentVariable("PG_TEST_MYSQL") + ";Pooling=false");
+        await SparesOnAnotherServer("mysql", victim, () => victim.ServerThread);
+    }
+
+    // Behind a pooler, what the stop leaves set on its server connection reaches whoever is lent it next.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_leaves_no_setting_on_the_connection_it_stops_from()
+    {
+        var id = await Server("postgres");
+        var (login, role, password) = ($"{t}_login", $"{t}_app", Guid.NewGuid().ToString("N"));
+        foreach (var sql in new[]
+        {
+            $"create role {role}", $"create role {login} login password '{password}'",
+            $"grant {role} to {login}", $"alter role {login} set role = {role}",
+        })
+            Assert.Null((await Run(id, sql)).Error);
+        try
+        {
+            var (host, port) = Address("postgres");
+            using var proxy = new RelayProxy(host, port, pools: true);
+            var runs = db.Add(t + "pooled", "postgres", Through("postgres", proxy, login, password)).Id;
+            db.ConsoleLimit = TimeSpan.FromSeconds(1);
+            var result = await Run(runs, "select pg_sleep(4)");
+            db.ConsoleLimit = TimeSpan.FromSeconds(60);
+            db.Remove(runs);
+
+            Assert.Equal("The database did not answer in time.", result.Error);
+            Assert.Equal(role, await proxy.AskAsTheNextClient("select current_user").WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            await Run(id, $"drop role {login}");
+            await Run(id, $"drop role {role}");
+        }
+    }
+
     // Cancelled before the server has the statement, a driver can lose the cancel.
     async Task StopsFromTheStart(string provider, string script)
     {
@@ -561,6 +701,112 @@ public sealed class ServerTheoryAttribute : TheoryAttribute
     public ServerTheoryAttribute(string variable)
     {
         if (Environment.GetEnvironmentVariable(variable) is null) Skip = $"Set {variable} to run against a server.";
+    }
+}
+
+/// <summary>
+/// Passes connections through to a server. It can change what the server says on the first one, and it can pool the
+/// PostgreSQL connections after it: a client that says goodbye leaves its server connection open for the next.
+/// </summary>
+sealed class RelayProxy : IDisposable
+{
+    static readonly byte[] Goodbye = [(byte)'X', 0, 0, 0, 4];
+
+    readonly TcpListener listener = new(IPAddress.Loopback, 0);
+    readonly ConcurrentBag<TcpClient> clients = [];
+    readonly TaskCompletionSource<NetworkStream> left = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly Channel<byte[]> answers = Channel.CreateUnbounded<byte[]>();
+    readonly Func<Memory<byte>, bool>? change;
+    readonly bool pools;
+
+    public RelayProxy(string host, int port, Func<Memory<byte>, bool>? change = null, bool pools = false)
+    {
+        (this.change, this.pools) = (change, pools);
+        listener.Start();
+        _ = Accept(host, port);
+    }
+
+    public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+    /// <summary>Whether what the server said has been changed.</summary>
+    public bool Changed { get; private set; }
+
+    async Task Accept(string host, int port)
+    {
+        for (var number = 0; ; number++)
+        {
+            var client = await listener.AcceptTcpClientAsync();
+            var server = new TcpClient(host, port);
+            clients.Add(client);
+            clients.Add(server);
+            _ = Relay(client.GetStream(), server.GetStream(), first: number == 0);
+        }
+    }
+
+    async Task Relay(NetworkStream client, NetworkStream server, bool first)
+    {
+        var lent = false;
+        async Task Up()
+        {
+            var buffer = new byte[8192];
+            while (await client.ReadAsync(buffer) is var read and > 0)
+            {
+                if (pools && !first && buffer.AsSpan(0, read).EndsWith(Goodbye))
+                {
+                    lent = true;
+                    await server.WriteAsync(buffer.AsMemory(0, read - Goodbye.Length));
+                    left.TrySetResult(server);
+                }
+                else await server.WriteAsync(buffer.AsMemory(0, read));
+            }
+            if (!lent) server.Socket.Shutdown(SocketShutdown.Send);
+        }
+        async Task Down()
+        {
+            var buffer = new byte[8192];
+            while (await server.ReadAsync(buffer) is var read and > 0)
+            {
+                if (first && !Changed && change is not null) Changed = change(buffer.AsMemory(0, read));
+                if (lent) answers.Writer.TryWrite(buffer[..read]);
+                else await client.WriteAsync(buffer.AsMemory(0, read));
+            }
+            // A cancel request is answered by the server closing: the driver waits for it.
+            if (!lent) client.Socket.Shutdown(SocketShutdown.Send);
+        }
+        await Task.WhenAll(Up(), Down());
+    }
+
+    /// <summary>The first value of the query, asked on the server connection a client has left.</summary>
+    public async Task<string> AskAsTheNextClient(string sql)
+    {
+        var server = await left.Task;
+        var text = Encoding.UTF8.GetBytes(sql + "\0");
+        var query = new byte[5 + text.Length];
+        query[0] = (byte)'Q';
+        BinaryPrimitives.WriteInt32BigEndian(query.AsSpan(1), 4 + text.Length);
+        text.CopyTo(query, 5);
+        await server.WriteAsync(query);
+
+        // Messages are a type, a length and a body. A row is "D": the number of columns, then each with its length.
+        var received = new List<byte>();
+        string? value = null;
+        for (var at = 0; ;)
+        {
+            var bytes = CollectionsMarshal.AsSpan(received);
+            if (bytes.Length - at >= 5 && bytes.Length - at > BinaryPrimitives.ReadInt32BigEndian(bytes[(at + 1)..]))
+            {
+                if (bytes[at] == 'D') value = Encoding.UTF8.GetString(bytes.Slice(at + 11, BinaryPrimitives.ReadInt32BigEndian(bytes[(at + 7)..])));
+                if (bytes[at] == 'Z') return value!;
+                at += 1 + BinaryPrimitives.ReadInt32BigEndian(bytes[(at + 1)..]);
+            }
+            else received.AddRange(await answers.Reader.ReadAsync());
+        }
+    }
+
+    public void Dispose()
+    {
+        listener.Stop();
+        foreach (var client in clients) client.Dispose();
     }
 }
 

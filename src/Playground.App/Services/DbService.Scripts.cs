@@ -145,7 +145,7 @@ public sealed partial class DbService
     /// waits on the token, and MySQL answers an interrupted "sleep" without an error and goes on. So MySQL and
     /// PostgreSQL have the whole session ended, from a connection of its own, and SQL Server is cancelled repeatedly.
     /// </summary>
-    static async Task HaltWhenCancelled(DbConnection conn, DbCommand cmd, string cs, int session, CancellationToken stop, CancellationToken done)
+    static async Task HaltWhenCancelled(DbConnection conn, DbCommand cmd, string cs, ServerSession session, CancellationToken stop, CancellationToken done)
     {
         if (conn is not (NpgsqlConnection or MySqlConnection or SqlConnection)) return;
         using (var either = CancellationTokenSource.CreateLinkedTokenSource(stop, done))
@@ -170,17 +170,42 @@ public sealed partial class DbService
         }
     }
 
-    /// <summary>The number the server knows this connection by, asked while the connection is still sound.</summary>
-    static int SessionOf(DbConnection conn) => conn switch
+    /// <summary>
+    /// The number the server knows a connection by, and what tells that server from others. Without the second, the
+    /// number is not proven to be this connection's there, and no session is ended by it.
+    /// </summary>
+    internal readonly record struct ServerSession(int Number, string? Server);
+
+    // The same for every session of one server, and for no other server.
+    const string PostgresServer = "extract(epoch from pg_postmaster_start_time())::text";
+    // MySQL 8 alone reads what is inside "/*!80000": older ones and MariaDB have no "server_uuid".
+    const string MySqlServer = "concat_ws(':', @@hostname, @@port, @@server_id /*!80000 , @@server_uuid */)";
+
+    /// <summary>
+    /// Asked over the connection itself, before its script. A proxy or a pooler can give a client a number of its own,
+    /// which on the server is another session's or nobody's: then nothing answers.
+    /// </summary>
+    static async Task<ServerSession> SessionOf(DbConnection conn, TimeSpan limit, CancellationToken ct)
     {
-        NpgsqlConnection postgres => postgres.ProcessID,
-        MySqlConnection mysql => mysql.ServerThread,
-        _ => 0,
-    };
+        var (number, query) = conn switch
+        {
+            NpgsqlConnection postgres => (postgres.ProcessID, $"select {PostgresServer} where pg_backend_pid() = {postgres.ProcessID}"),
+            MySqlConnection mysql => (mysql.ServerThread, $"select {MySqlServer} from dual where connection_id() = {mysql.ServerThread}"),
+            _ => (0, null),
+        };
+        if (query is null) return default;
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = query;
+        cmd.CommandTimeout = (int)limit.TotalSeconds + 30;
+        try { return new(number, await cmd.ExecuteScalarAsync(ct) as string); }
+        // A server that cannot answer it proves nothing, and the script still runs.
+        catch (DbException) when (!ct.IsCancellationRequested) { return new(number, null); }
+    }
 
     /// <summary>False when the session could not be ended, and a cancel is all there is.</summary>
-    static async Task<bool> EndSession(DbConnection conn, string cs, int session)
+    internal static async Task<bool> EndSession(DbConnection conn, string cs, ServerSession session)
     {
+        if (session.Server is null) return false;
         // Not from the pool, which may have no room for another.
         await using DbConnection? other = conn switch
         {
@@ -196,14 +221,22 @@ public sealed partial class DbService
             await using var cmd = other.CreateCommand();
             if (conn is MySqlConnection)
             {
-                cmd.CommandText = $"kill {session}";
+                // Behind a balancer this can be another server, where the number is someone else's.
+                cmd.CommandText = $"select {MySqlServer}";
+                if (await cmd.ExecuteScalarAsync(limit.Token) as string != session.Server) return false;
+                cmd.CommandText = $"kill {session.Number}";
                 await cmd.ExecuteNonQueryAsync(limit.Token);
                 return true;
             }
-            // "set role none": a login given another role by default may only end its own sessions as itself. Behind a
-            // pooler the number is not a backend's: nothing matches, rather than another session being ended.
-            cmd.CommandText = $"set role none; select pg_terminate_backend(pid) from pg_stat_activity where pid = {session} and usename = session_user";
-            return await cmd.ExecuteScalarAsync(limit.Token) is true;
+            // "set role none": a login given another role by default may only end its own sessions as itself. For the
+            // transaction alone, as a pooler lends the server connection on. Another server has another start time.
+            await using var transaction = await other.BeginTransactionAsync(limit.Token);
+            cmd.Transaction = transaction;
+            cmd.CommandText = $"set local role none; select pg_terminate_backend(pid) from pg_stat_activity where pid = {session.Number} and usename = session_user and {PostgresServer} = @server";
+            ((NpgsqlCommand)cmd).Parameters.AddWithValue("server", session.Server);
+            var ended = await cmd.ExecuteScalarAsync(limit.Token) is true;
+            await transaction.CommitAsync(limit.Token);
+            return ended;
         }
         // It ended by itself in the meantime.
         catch (MySqlException ex) when (ex.ErrorCode == MySqlErrorCode.NoSuchThread) { return true; }

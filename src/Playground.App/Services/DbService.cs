@@ -201,6 +201,7 @@ public sealed partial class DbService(ProjectService projects)
             await using var conn = opened;
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
             StopWhenCancelled(conn, stop.Token);
+            var session = await SessionOf(conn, ConsoleLimit, timeout.Token);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = sql;
             if (cmd is SqlCommand server && !string.IsNullOrWhiteSpace(sql)) RunUntilFirstError(server, sql);
@@ -213,7 +214,7 @@ public sealed partial class DbService(ProjectService projects)
             using var late = timeout.Token.Register(() => abandoned.CancelAfter(TimeSpan.FromSeconds(5)));
             var watched = conn is MySqlConnection ? abandoned.Token : timeout.Token;
             using var done = new CancellationTokenSource();
-            var halting = HaltWhenCancelled(conn, cmd, reach, SessionOf(conn), timeout.Token, done.Token);
+            var halting = HaltWhenCancelled(conn, cmd, reach, session, timeout.Token, done.Token);
             try
             {
                 timeout.Token.ThrowIfCancellationRequested();
