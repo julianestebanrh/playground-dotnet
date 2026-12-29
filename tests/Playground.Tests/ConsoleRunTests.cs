@@ -207,6 +207,44 @@ public sealed class ConsoleRunTests : IDisposable
         Assert.Equal(2, await Rows());
     }
 
+    // Negating it overflows, so a check of its size cannot use Math.Abs. In a write with RETURNING, failing to
+    // show it also made the stop roll the write back and answer "constraint failed".
+    [Theory]
+    [InlineData("select -9223372036854775808")]
+    [InlineData("delete from t where id = 1 returning -9223372036854775808")]
+    [InlineData("insert into t values (4) returning -9223372036854775808")]
+    public async Task The_smallest_integer_is_shown(string sql)
+    {
+        var result = await Run(sql);
+
+        Assert.Null(result.Error);
+        Assert.Equal("-9223372036854775808", Assert.Single(result.Sets, s => s.Columns.Count > 0).Rows[0][0]);
+    }
+
+    const string EightResults = "select 1; select 2; select 3; select 4; select 5; select 6; select 7; select 8; ";
+
+    [Theory]
+    [InlineData($"{EightResults}{SecondRowOverflows}; delete from t")]
+    [InlineData($"begin; {EightResults}{SecondRowOverflows}; delete from t; commit")]
+    public async Task Nothing_runs_after_a_failure_in_a_result_that_is_not_shown(string sql)
+    {
+        var result = await Run(sql);
+
+        Assert.Equal(OverflowError, result.Error);
+        Assert.Equal(3, await Rows());
+    }
+
+    // A script that says how to go on after an error still does.
+    [Theory]
+    [InlineData("select 1; insert or ignore into t values (1); delete from t where id = 1")]
+    [InlineData("select 1; insert into t values (1) on conflict do nothing; delete from t where id = 1")]
+    [InlineData("begin; savepoint s; delete from t; rollback to s; delete from t where id = 1; commit")]
+    public async Task A_script_that_says_how_to_go_on_still_does(string sql)
+    {
+        Assert.Null((await Run(sql)).Error);
+        Assert.Equal(2, await Rows());
+    }
+
     // The program recreates data.db on every run: Windows refuses to delete a file the app still holds open.
     [Fact]
     public async Task The_console_lets_go_of_the_database_file()

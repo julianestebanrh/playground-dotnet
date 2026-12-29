@@ -221,8 +221,10 @@ public sealed partial class DbService(ProjectService projects)
                     sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
                     if (truncated) while (await reader.ReadAsync(timeout.Token)) { }
                 } while (sets.Count < 8 && await reader.NextResultAsync(timeout.Token));
-                // Statements after the last result shown still run here, inside the time limit.
-                while (await reader.NextResultAsync(timeout.Token)) { }
+                // Statements after the last result shown still run here, inside the time limit. Their rows are read
+                // too: SQLite finds some errors only when it gets to the row.
+                while (await reader.NextResultAsync(timeout.Token))
+                    while (await reader.ReadAsync(timeout.Token)) { }
                 // A statement that returns no rows has no result of its own when another one does (a delete after a
                 // select), so the rows the whole script changed are told first, above any rows. -1 means it only read.
                 if (reader.RecordsAffected >= 0)
@@ -274,7 +276,8 @@ public sealed partial class DbService(ProjectService projects)
         null => null,
         string s => s.Length > 4000 ? s[..4000] + "…" : s,
         bool or int or short or byte or sbyte or ushort or uint => v,
-        long l => Math.Abs(l) > 9_007_199_254_740_991L ? l.ToString() : l,
+        // Not Math.Abs, which throws on the smallest one.
+        long l => l is > 9_007_199_254_740_991L or < -9_007_199_254_740_991L ? l.ToString() : l,
         ulong ul => ul > 9_007_199_254_740_991UL ? ul.ToString() : ul,
         float f => double.IsFinite(f) ? f : f.ToString(),
         double d => double.IsFinite(d) ? d : d.ToString(),
