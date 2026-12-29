@@ -360,7 +360,7 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     [ServerFact("PG_TEST_MYSQL")]
     public async Task MySql_goes_on_to_the_next_server_when_one_cannot_be_reached()
     {
-        var cs = new MySqlConnector.MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_MYSQL"))
+        var cs = new MySqlConnector.MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!)
         { Server = "nothing.invalid,127.0.0.1", LoadBalance = MySqlConnector.MySqlLoadBalance.FailOver };
         var id = db.Add(t + "next", "mysql", cs.ConnectionString).Id;
 
@@ -374,7 +374,7 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     [ServerFact("PG_TEST_MYSQL")]
     public async Task MySql_returns_when_the_server_stops_answering()
     {
-        var cs = new MySqlConnector.MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_MYSQL"));
+        var cs = new MySqlConnector.MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!);
         using var proxy = new StallingProxy(cs.Server, (int)cs.Port);
         cs.Server = "127.0.0.1";
         cs.Port = (uint)proxy.Port;
