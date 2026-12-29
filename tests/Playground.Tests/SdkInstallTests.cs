@@ -47,10 +47,9 @@ public class SdkInstallTests
         Assert.Equal("eol", channels[1].Support);
     }
 
-    [Fact]
+    [UnixFact("the fake installer is a bash script")]
     public async Task Install_reports_download_progress_and_removes_the_temporary_archive()
     {
-        if (OperatingSystem.IsWindows()) return; // the fake installer below is a bash script
         // Stands in for dotnet-install.sh: a fresh file is used as-is, so nothing is downloaded.
         File.WriteAllText(Paths.InstallScript, """
             while [ $# -gt 0 ]; do [ "$1" = "--zip-path" ] && zip="$2"; [ "$1" = "--dry-run" ] && exit 0; shift; done
@@ -74,10 +73,9 @@ public class SdkInstallTests
         finally { File.Delete(Paths.InstallScript); }
     }
 
-    [Fact]
+    [UnixFact("the fake installer is a bash script")]
     public async Task Install_says_when_the_latest_version_is_already_there()
     {
-        if (OperatingSystem.IsWindows()) return;
         File.WriteAllText(Paths.InstallScript, "echo \"dotnet-install: .NET Core SDK with version '10.0.101' is already installed.\"\n");
         try
         {

@@ -39,10 +39,9 @@ public class PathsTests
 
 public class SymlinkTests
 {
-    [Fact]
+    [UnixFact("creating symlinks needs elevated rights there")]
     public void Inside_rejects_paths_through_a_symlink()
     {
-        if (OperatingSystem.IsWindows()) return; // creating symlinks needs elevated rights there
         var root = Directory.CreateTempSubdirectory("pg-link-").FullName;
         var outside = Directory.CreateTempSubdirectory("pg-outside-").FullName;
         try

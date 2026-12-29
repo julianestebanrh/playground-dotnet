@@ -21,11 +21,8 @@ public class CodeServiceTests : IAsyncLifetime
         code = new CodeService(projects, sdks);
     }
 
-    bool HasSdk => sdks.Installed().Count > 0;
-
     public async Task InitializeAsync()
     {
-        if (!HasSdk) return;
         name = (await projects.CreateAsync("lang-tests", "hello", null, CancellationToken.None)).Name;
         await LoadReferences();
     }
@@ -50,10 +47,9 @@ public class CodeServiceTests : IAsyncLifetime
         throw new TimeoutException("The language service never became ready.");
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Completes_bcl_members_with_the_replacement_span()
     {
-        if (!HasSdk) return;
         var text = "var xs = new List<int>();\nxs.Ad";
         var r = await Complete(text);
         Assert.Contains(r.Items, i => i.Label == "Add" && i.Kind == "method");
@@ -61,28 +57,25 @@ public class CodeServiceTests : IAsyncLifetime
         Assert.Equal(text.Length, r.End);
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Sees_the_injected_Pg_kit()
     {
-        if (!HasSdk) return;
         var r = await Complete("Pg.");
         Assert.Contains(r.Items, i => i.Label == "Bench");
         Assert.Contains(r.Items, i => i.Label == "Section");
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Sees_other_files_of_the_project_and_the_unsaved_buffer()
     {
-        if (!HasSdk) return;
         File.WriteAllText(Path.Combine(projects.Dir(name), "Helpers.cs"), "public static class Helpers { public static int Twice(int x) => x * 2; }\n");
         var r = await Complete("var n = Helpers.");
         Assert.Contains(r.Items, i => i.Label == "Twice");
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Resolves_documentation_for_an_item()
     {
-        if (!HasSdk) return;
         var r = await Complete("Console.WriteL");
         var idx = r.Items.FindIndex(i => i.Label == "WriteLine");
         Assert.True(idx >= 0);
@@ -91,10 +84,9 @@ public class CodeServiceTests : IAsyncLifetime
         Assert.Contains("WriteLine", d!.Detail);
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Reports_semantic_errors_once_and_nothing_for_clean_code()
     {
-        if (!HasSdk) return;
         var bad = await code.DiagnosticsAsync(name, "Program.cs", "int x = \"s\";\nint y = ;\n", CancellationToken.None);
         Assert.NotNull(bad);
         Assert.Contains(bad!, d => d.Code == "CS0029" && d.L1 == 1 && d.Sev == "error");
@@ -104,20 +96,18 @@ public class CodeServiceTests : IAsyncLifetime
         Assert.Empty(clean!);
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Hover_shows_the_symbol_signature()
     {
-        if (!HasSdk) return;
         var text = "var s = string.Join(\",\", new[] { \"a\" });";
         var r = await code.HoverAsync(name, "Program.cs", text, text.IndexOf("Join", StringComparison.Ordinal) + 1, CancellationToken.None);
         Assert.NotNull(r);
         Assert.Contains("Join", r!.Markdown);
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Signature_help_tracks_the_active_parameter()
     {
-        if (!HasSdk) return;
         var text = "Math.Max(1, ";
         var r = await code.SignatureAsync(name, "Program.cs", text, text.Length, CancellationToken.None);
         Assert.NotNull(r);
@@ -125,7 +115,7 @@ public class CodeServiceTests : IAsyncLifetime
         Assert.All(r.Signatures, s => Assert.Equal(2, s.Params.Count));
     }
 
-    [Theory]
+    [SdkTheory(SdkNeed.Any)]
     [InlineData("Math.Max(1, ", "int Max(int val1, int val2)")]
     [InlineData("Math.Max(1.5, ", "double Max(double val1, double val2)")]
     [InlineData("Math.Max(1L, ", "long Max(long val1, long val2)")]
@@ -133,16 +123,14 @@ public class CodeServiceTests : IAsyncLifetime
     [InlineData("Math.Max(", "byte Max(byte val1, byte val2)")] // nothing typed yet: the first overload is as good as any
     public async Task Signature_help_highlights_the_overload_that_fits_the_arguments_typed_so_far(string text, string expected)
     {
-        if (!HasSdk) return;
         var r = await code.SignatureAsync(name, "Program.cs", text, text.Length, CancellationToken.None);
         Assert.NotNull(r);
         Assert.Equal(expected, r!.Signatures[r.Active].Label);
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Rejects_paths_outside_the_project_and_non_csharp_files()
     {
-        if (!HasSdk) return;
         foreach (var p in new[] { "../Program.cs", "/etc/passwd.cs", "notes.txt" })
         {
             var r = await code.CompleteAsync(name, p, "x", 1, null, CancellationToken.None);
@@ -150,10 +138,9 @@ public class CodeServiceTests : IAsyncLifetime
         }
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task A_removal_that_fails_half_way_does_not_keep_what_was_loaded()
     {
-        if (!HasSdk) return;
         await Complete("//builds the workspace\n");
 
         await Assert.ThrowsAsync<IOException>(() => code.RemoveAsync(name, () =>
@@ -166,10 +153,9 @@ public class CodeServiceTests : IAsyncLifetime
         Assert.Contains(r.Items, i => i.Label == "Count");
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Evicted_workspaces_are_rebuilt_on_the_next_request()
     {
-        if (!HasSdk) return;
         await Complete("//builds the workspace to evict\n");
         code.Evict(TimeSpan.Zero, keep: 0);
         var r = await Complete("var xs = new List<int>();\nxs.Cou");
@@ -198,10 +184,9 @@ public class CodeServiceTests : IAsyncLifetime
         return await code.FixesAsync(name, "Program.cs", text, offset, offset + at.Length, CancellationToken.None) ?? [];
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Formats_the_document()
     {
-        if (!HasSdk) return;
         const string text = "class  A{void B( ){var x=1;}}\n";
         var edits = await code.FormatAsync(name, "Program.cs", text, CancellationToken.None);
         var formatted = Apply(text, edits!);
@@ -210,19 +195,17 @@ public class CodeServiceTests : IAsyncLifetime
         Assert.Empty((await code.FormatAsync(name, "Program.cs", formatted, CancellationToken.None))!);
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Offers_to_add_the_missing_using()
     {
-        if (!HasSdk) return;
         const string text = "var sb = new StringBuilder();\nConsole.WriteLine(sb);\n";
         var fix = (await Fixes(text, "StringBuilder")).First(f => f.Title.Contains("using System.Text;"));
         Assert.Contains("using System.Text;\n", Apply(text, fix.Edits));
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Any)]
     public async Task Offers_to_implement_an_interface()
     {
-        if (!HasSdk) return;
         const string text = "Console.WriteLine(1);\n\nclass C : IDisposable\n{\n}\n";
         var all = await Fixes(text, "IDisposable");
         var fix = all.FirstOrDefault(f => f.Title.Contains("Implement interface"));

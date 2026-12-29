@@ -1,6 +1,7 @@
 using System.Data.Common;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.Versioning;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Playground.App.Core;
@@ -352,10 +353,10 @@ public sealed class ExplainTests : IAsyncLifetime
         finally { db.Remove(saved.Id); }
     }
 
-    [Fact]
+    [UnixFact("takes read access away with Unix file modes")]
+    [UnsupportedOSPlatform("windows")]
     public async Task An_unreadable_saved_database_neither_blocks_the_others_nor_crashes()
     {
-        if (OperatingSystem.IsWindows()) return;
         var outside = Directory.CreateTempSubdirectory("pg-saved-").FullName;
         var locked = Directory.CreateDirectory(Path.Combine(outside, "locked")).FullName;
         var good = Path.Combine(outside, "good.db");

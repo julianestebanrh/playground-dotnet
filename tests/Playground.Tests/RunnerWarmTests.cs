@@ -415,10 +415,9 @@ public sealed class RunnerWarmTests : IAsyncLifetime
         return false;
     }
 
-    [Fact]
+    [UnixFact("the stall does not say which process it is there")]
     public async Task Deleting_a_project_ends_the_load_a_completion_request_started()
     {
-        if (OperatingSystem.IsWindows()) return; // the stall does not say which process it is there
         var code = new CodeService(projects, sdks);
         var stalled = Stall();
         var asking = code.CompleteAsync(name, "Program.cs", "System.", 7, null, CancellationToken.None);
