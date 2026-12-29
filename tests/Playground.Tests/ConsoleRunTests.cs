@@ -169,6 +169,21 @@ public sealed class ConsoleRunTests : IDisposable
         Assert.Equal(3, await Rows());
     }
 
+    // SQLite waits for a lock by itself, past the stop, so that wait has to end inside the minute too.
+    [Fact]
+    public async Task A_write_waiting_for_a_lock_that_is_kept_ends_within_the_minute()
+    {
+        using var other = new SqliteConnection($"Data Source={file};Pooling=False");
+        other.Open();
+        using var hold = other.CreateCommand();
+        hold.CommandText = "begin immediate";
+        hold.ExecuteNonQuery();
+
+        var result = await Task.Run(() => db.QueryAsync(id, "delete from t", 500, default)).WaitAsync(TimeSpan.FromSeconds(65));
+
+        Assert.Contains("database is locked", result.Error);
+    }
+
     // abs() of the smallest integer is an error SQLite only finds when it gets to that row.
     const string Overflow = "select abs(-9223372036854775808)";
     const string SecondRowOverflows = "select abs(column1) from (values (1), (-9223372036854775808))";

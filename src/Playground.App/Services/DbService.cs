@@ -208,7 +208,8 @@ public sealed partial class DbService(ProjectService projects)
             // A driver's own time limit sends one cancel, which can be lost, and MySqlConnector's only interrupts the
             // statement, which a "sleep" survives. The console's limit stops the run, so theirs is past it: it is what
             // is left when the server stops answering.
-            cmd.CommandTimeout = (int)ConsoleLimit.TotalSeconds + 30;
+            // SQLite's is how long it waits for a lock, which no stop interrupts: it has to end inside the minute.
+            cmd.CommandTimeout = conn is SqliteConnection ? 55 : (int)ConsoleLimit.TotalSeconds + 30;
             // So its cancel is left for when the connection could not be killed, and the answer still has not come.
             using var abandoned = new CancellationTokenSource();
             using var late = timeout.Token.Register(() => abandoned.CancelAfter(TimeSpan.FromSeconds(5)));
