@@ -29,10 +29,17 @@ public sealed partial class SdkService
     [GeneratedRegex(@"^\d+\.\d+(\.\d{3}xx)?$|^\d+\.\d+\.\d{3,4}(-[A-Za-z0-9.]+)?$")]
     private static partial Regex RequestRx();
 
+    readonly Func<IEnumerable<(string Root, bool Managed)>> roots;
+
+    public SdkService() => roots = CandidateRoots;
+
+    /// <summary>For tests: looks for SDKs in these folders only, to stand in for a machine that lacks some.</summary>
+    internal SdkService(IReadOnlyList<string> only) => roots = () => only.Select(root => (root, false));
+
     public IReadOnlyList<SdkInfo> Installed()
     {
         var found = new Dictionary<string, SdkInfo>();
-        foreach (var (root, managed) in CandidateRoots())
+        foreach (var (root, managed) in roots())
         {
             var sdkDir = Path.Combine(root, "sdk");
             var dotnet = Path.Combine(root, Exe);

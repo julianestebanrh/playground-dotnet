@@ -159,6 +159,38 @@ public class ArchiveTests : IDisposable
         Assert.False(File.Exists(target) && File.ReadAllText(target) == "planted");
     }
 
+    /// <summary>A project service on a machine whose only SDK is this one, as far as it can tell.</summary>
+    ProjectService WithOnlySdk(string version)
+    {
+        var root = Path.Combine(work, "dotnet-" + version);
+        Directory.CreateDirectory(Path.Combine(root, "sdk", version));
+        File.WriteAllText(Path.Combine(root, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet"), "");
+        return new ProjectService(new SdkService([root]), new NuGetService());
+    }
+
+    [Fact]
+    public void Import_refuses_a_single_file_project_without_the_net_10_sdk_and_leaves_no_folder()
+    {
+        var path = Zip((FileApp.Entry, "1.Dump();\n"), ("playground.json", """{"template":"single","sdk":"10.0.100","tfm":"net10.0"}"""));
+
+        var error = Assert.Throws<ApiException>(() => WithOnlySdk("8.0.100").Import(path));
+
+        Assert.Equal(400, error.Status);
+        Assert.Equal("A single-file project needs the .NET 10 SDK or later. Install one from the SDKs panel.", error.Message);
+        Assert.False(Path.Exists(Path.Combine(Paths.Projects, Path.GetFileNameWithoutExtension(path))));
+    }
+
+    [Fact]
+    public void Import_still_accepts_a_project_with_a_project_file_without_the_net_10_sdk()
+    {
+        var path = Zip((ProjectService.CsprojName, Csproj));
+
+        var info = WithOnlySdk("8.0.100").Import(path);
+        created.Add(info.Name);
+
+        Assert.Equal("8.0.100", info.Sdk);
+    }
+
     [Fact]
     public void Import_only_keeps_a_known_build_configuration()
     {

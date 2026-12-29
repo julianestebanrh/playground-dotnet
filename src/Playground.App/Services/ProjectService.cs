@@ -454,9 +454,9 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
             : sdkMajor > FileApp.MinSdk ? Path.Combine(dir, "obj", "file", "obj", FileApp.Entry, "project.assets.json")
             : Path.Combine(dir, "obj", "file", "obj", "project.assets.json");
 
-    static void RequireFileApps(SdkInfo sdk)
+    static void RequireFileApps(SdkInfo? sdk)
     {
-        if (sdk.Major < FileApp.MinSdk)
+        if (!(sdk?.Major >= FileApp.MinSdk))
             throw new ApiException(400, "A single-file project needs the .NET 10 SDK or later. Install one from the SDKs panel.");
     }
 

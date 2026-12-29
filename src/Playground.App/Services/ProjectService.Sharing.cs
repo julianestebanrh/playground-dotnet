@@ -129,7 +129,11 @@ public sealed partial class ProjectService
         info.Created = DateTime.UtcNow;
         var single = IsSingleFile(dir);
         var usable = sdks.Default();
-        if (single && !(usable?.Major >= FileApp.MinSdk)) usable = sdks.Installed().FirstOrDefault(s => s.Major >= FileApp.MinSdk);
+        if (single)
+        {
+            if (!(usable?.Major >= FileApp.MinSdk)) usable = sdks.Installed().FirstOrDefault(s => s.Major >= FileApp.MinSdk);
+            RequireFileApps(usable); // it would import, then fail to run; Import removes the folder
+        }
         var named = sdks.Find(info.Sdk);
         if ((named is null || (single && named.Major < FileApp.MinSdk)) && usable is { } sdk)
         {
