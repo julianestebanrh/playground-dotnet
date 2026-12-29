@@ -191,6 +191,7 @@ public sealed partial class DbService(ProjectService projects)
         var (provider, cs) = Resolve(id);
         var sw = Stopwatch.StartNew();
         var sets = new List<ResultSet>();
+        if (provider == "postgres" && CopiesToClient(sql)) return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, NoCopyOut);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
@@ -201,44 +202,61 @@ public sealed partial class DbService(ProjectService projects)
             StopWhenCancelled(conn, stop.Token);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = sql;
-            cmd.CommandTimeout = 55;
-            await using var reader = await cmd.ExecuteReaderAsync(timeout.Token);
+            if (cmd is SqlCommand server && !string.IsNullOrWhiteSpace(sql)) RunUntilFirstError(server, sql);
+            // MySqlConnector's own time limit and cancel only interrupt the statement, which a "sleep" survives.
+            cmd.CommandTimeout = conn is MySqlConnection ? 0 : 55;
+            // So its cancel is left for when the connection could not be killed.
+            using var abandoned = new CancellationTokenSource();
+            using var late = timeout.Token.Register(() => abandoned.CancelAfter(TimeSpan.FromSeconds(5)));
+            var watched = conn is MySqlConnection ? abandoned.Token : timeout.Token;
+            using var done = new CancellationTokenSource();
+            var halting = HaltWhenCancelled(conn, cmd, cs, timeout.Token, done.Token);
             try
             {
-                do
+                timeout.Token.ThrowIfCancellationRequested();
+                await using var reader = await cmd.ExecuteReaderAsync(watched);
+                try
                 {
-                    var cols = Enumerable.Range(0, reader.FieldCount)
-                        .Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
-                    var rows = new List<object?[]>();
-                    var truncated = false;
-                    while (await reader.ReadAsync(timeout.Token))
+                    do
                     {
-                        if (rows.Count >= maxRows) { truncated = true; break; }
-                        var row = new object?[reader.FieldCount];
-                        for (var i = 0; i < row.Length; i++) row[i] = Cell(reader.IsDBNull(i) ? null : reader.GetValue(i));
-                        rows.Add(row);
+                        var cols = Enumerable.Range(0, reader.FieldCount)
+                            .Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
+                        var rows = new List<object?[]>();
+                        var truncated = false;
+                        while (await reader.ReadAsync(watched))
+                        {
+                            if (rows.Count >= maxRows) { truncated = true; break; }
+                            var row = new object?[reader.FieldCount];
+                            for (var i = 0; i < row.Length; i++) row[i] = Cell(Value(reader, i));
+                            rows.Add(row);
+                        }
+                        sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
+                        if (truncated) while (await reader.ReadAsync(watched)) { }
+                    } while (sets.Count < 8 && await reader.NextResultAsync(watched));
+                    // Statements after the last result shown still run here, inside the time limit. Their rows are read
+                    // too: SQLite finds some errors only when it gets to the row.
+                    while (await reader.NextResultAsync(watched))
+                        while (await reader.ReadAsync(watched)) { }
+                    // A statement that returns no rows has no result of its own when another one does (a delete after a
+                    // select), so the rows the whole script changed are told first, above any rows. -1 means it only read.
+                    if (reader.RecordsAffected >= 0)
+                    {
+                        sets.RemoveAll(s => s.Columns.Count == 0);
+                        sets.Insert(0, new ResultSet([], [], false, reader.RecordsAffected));
                     }
-                    sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
-                    if (truncated) while (await reader.ReadAsync(timeout.Token)) { }
-                } while (sets.Count < 8 && await reader.NextResultAsync(timeout.Token));
-                // Statements after the last result shown still run here, inside the time limit. Their rows are read
-                // too: SQLite finds some errors only when it gets to the row.
-                while (await reader.NextResultAsync(timeout.Token))
-                    while (await reader.ReadAsync(timeout.Token)) { }
-                // A statement that returns no rows has no result of its own when another one does (a delete after a
-                // select), so the rows the whole script changed are told first, above any rows. -1 means it only read.
-                if (reader.RecordsAffected >= 0)
-                {
-                    sets.RemoveAll(s => s.Columns.Count == 0);
-                    sets.Insert(0, new ResultSet([], [], false, reader.RecordsAffected));
+                    return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, null);
                 }
-                return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, null);
+                catch
+                {
+                    // Disposing the reader runs what is left of its script, which must not run after a failed row.
+                    stop.Cancel();
+                    throw;
+                }
             }
-            catch
+            finally
             {
-                // Disposing the reader runs what is left of its script, which must not run after a failed row.
-                stop.Cancel();
-                throw;
+                done.Cancel();
+                await halting;
             }
         }
         catch (Exception ex)

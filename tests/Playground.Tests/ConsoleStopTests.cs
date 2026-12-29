@@ -1,0 +1,308 @@
+using Playground.App.Services;
+using Xunit;
+
+namespace Playground.Tests;
+
+/// <summary>Against a real server: nothing later in a console script runs after a failure or a stop.</summary>
+[Collection("dotnet root")] // with ExplainTests: each rewrites the saved connections, which are one file
+public sealed class ConsoleStopTests : IAsyncLifetime
+{
+    readonly DbService db = new(new ProjectService(new SdkService(), new NuGetService()));
+    readonly string t = "stop_" + Guid.NewGuid().ToString("N")[..8];
+    readonly List<(string Provider, string Id)> saved = [];
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync()
+    {
+        foreach (var (_, id) in saved)
+        {
+            await Run(id, $"drop table {t}");
+            db.Remove(id);
+        }
+    }
+
+    /// <summary>A connection to the server, with a table of the rows 1, 2 and 3.</summary>
+    async Task<string> Server(string provider)
+    {
+        var id = db.Add(t, provider, Environment.GetEnvironmentVariable(Variable(provider))!).Id;
+        saved.Add((provider, id));
+        Assert.Null((await Run(id, $"create table {t}(id int primary key)")).Error);
+        Assert.Null((await Run(id, $"insert into {t} values (1), (2), (3)")).Error);
+        return id;
+    }
+
+    static string Variable(string provider) => provider switch
+    {
+        "postgres" => "PG_TEST_POSTGRES",
+        "mysql" => "PG_TEST_MYSQL",
+        _ => "PG_TEST_SQLSERVER",
+    };
+
+    Task<QueryResult> Run(string id, string sql, CancellationToken ct = default) =>
+        db.QueryAsync(id, sql, 500, ct).WaitAsync(TimeSpan.FromSeconds(30));
+
+    async Task<long> Rows(string id)
+    {
+        var result = await Run(id, $"select count(*) from {t}");
+        Assert.Null(result.Error);
+        return Convert.ToInt64(result.Sets[0].Rows[0][0]);
+    }
+
+    // ── PostgreSQL's "copy" to the client ──
+
+    // Refused before connecting, so no server is needed: any other script gets as far as failing to connect.
+    [Theory]
+    [InlineData("copy t to stdout; delete from t", true)]
+    [InlineData("select 1;\n  COPY public.\"a;b\" (id) TO STDOUT (format csv); delete from t", true)]
+    [InlineData("copy (select ';' from t) to /* here */ stdin", true)]
+    [InlineData("-- copy t to stdout\ndelete from t", false)]
+    [InlineData("select 'x; copy t to stdout'; delete from t", false)]
+    [InlineData("select E'it\\'s; copy t to stdout'", false)]
+    [InlineData("do $body$ begin; copy t to stdout; end $body$", false)]
+    [InlineData("copy t to '/tmp/t.csv'; delete from t", false)]
+    public async Task A_script_that_copies_to_the_client_is_refused_whole(string sql, bool refused)
+    {
+        var id = db.Add(t, "postgres", "Host=127.0.0.1;Port=1;Username=nobody;Timeout=2").Id;
+        try
+        {
+            var result = await Run(id, sql);
+
+            Assert.Equal(refused, result.Error == "COPY to STDOUT is not supported in the SQL console, so nothing in the script ran.");
+        }
+        finally { db.Remove(id); }
+    }
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public Task PostgreSql_runs_nothing_of_a_script_that_copies_to_the_client() =>
+        StopsAt("postgres", "delete from {t} where id = 1; copy {t} to stdout; delete from {t}", "COPY to STDOUT");
+
+    // ── A value the console cannot turn into a .NET one is not a failure of its statement ──
+
+    // The server has run the whole script before the value is read, so nothing could be held back.
+    async Task Shows(string provider, string select, string shown)
+    {
+        var id = await Server(provider);
+
+        var result = await Run(id, $"{select}; delete from {t}");
+
+        Assert.Null(result.Error);
+        var values = result.Sets.Last(s => s.Columns.Count > 0).Rows[0];
+        Assert.Equal(shown, string.Join(" | ", values.Select(v => v?.ToString() ?? "NULL")));
+        Assert.Equal(0, await Rows(id));
+    }
+
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData("select interval '1 year 2 mons 3 days 04:05:06.5', 7", "14 mons 3 days 04:05:06.5000000 | 7")]
+    [InlineData("select 1e40::numeric", "10000000000000000000000000000000000000000")]
+    [InlineData("select 'NaN'::numeric, 7", "(unreadable numeric value) | 7")]
+    [InlineData("select array['NaN'::numeric]", "(unreadable numeric[] value)")]
+    [InlineData("select '10000-01-01'::date", "(unreadable date value)")]
+    public Task PostgreSql_shows_what_it_can_of_a_value(string select, string shown) => Shows("postgres", select, shown);
+
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData("select cast(repeat('9', 65) as decimal(65,0))", "99999999999999999999999999999999999999999999999999999999999999999")]
+    [InlineData("set sql_mode = ''; create temporary table z(d date); insert into z values ('0000-00-00'); select d, 7 from z", "(unreadable DATE value) | 7")]
+    public Task MySql_shows_what_it_can_of_a_value(string select, string shown) => Shows("mysql", select, shown);
+
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("select cast('99999999999999999999999999999999999999' as decimal(38,0)), 7", "99999999999999999999999999999999999999 | 7")]
+    [InlineData("select cast('/1/2/' as hierarchyid), cast(null as hierarchyid)", "0x5B40 | NULL")]
+    [InlineData("select geometry::Point(1, 2, 0)", "0x00000000010C000000000000F03F0000000000000040")]
+    public Task SqlServer_shows_what_it_can_of_a_value(string select, string shown) => Shows("sqlserver", select, shown);
+
+    // ── A statement that fails ──
+
+    const string Duplicate = "insert into {t} values (1)";
+    const string EightResults = "select 1; select 2; select 3; select 4; select 5; select 6; select 7; select 8; ";
+
+    async Task StopsAt(string provider, string script, string error, long left = 3)
+    {
+        var id = await Server(provider);
+
+        var result = await Run(id, script.Replace("{t}", t));
+
+        Assert.NotNull(result.Error);
+        Assert.Contains(error, result.Error);
+        Assert.Equal(left, await Rows(id));
+    }
+
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData($"{Duplicate}; delete from {{t}}", "duplicate key")]
+    [InlineData("select 1/(id-2) from {t} order by id; delete from {t}", "division by zero")]
+    [InlineData($"begin; delete from {{t}}; {Duplicate}; {Duplicate}; commit", "duplicate key")]
+    public Task PostgreSql_stops_at_a_failing_statement(string script, string error) => StopsAt("postgres", script, error);
+
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData($"{Duplicate}; delete from {{t}}", "Duplicate entry")]
+    [InlineData($"{EightResults}{Duplicate}; delete from {{t}}", "Duplicate entry")]
+    [InlineData($"begin; delete from {{t}} where id > 1; {Duplicate}; commit", "Duplicate entry")]
+    public Task MySql_stops_at_a_failing_statement(string script, string error) => StopsAt("mysql", script, error);
+
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData($"{Duplicate}; delete from {{t}}", "duplicate key")]
+    [InlineData($"select 1; {Duplicate}; delete from {{t}}", "duplicate key")]
+    [InlineData($"{EightResults}{Duplicate}; delete from {{t}}", "duplicate key")]
+    [InlineData("select 1/(id-2) from {t}; delete from {t}", "Divide by zero")]
+    [InlineData("raiserror('boom', 16, 1); delete from {t}", "boom")]
+    [InlineData("select 1; raiserror('boom', 11, 1); delete from {t}", "boom")]
+    [InlineData($"begin tran; delete from {{t}} where id > 1; {Duplicate}; commit", "duplicate key")]
+    [InlineData("begin tran; delete from {t}; raiserror('boom', 16, 1); commit", "boom")]
+    [InlineData("exec('raiserror(''boom'', 16, 1)'); delete from {t}", "boom")]
+    [InlineData("exec sp_executesql N'begin tran'; delete from {t}", "Transaction count")]
+    public Task SqlServer_stops_at_a_failing_statement(string script, string error) => StopsAt("sqlserver", script, error);
+
+    // Both lines say why; the second alone says nothing.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task SqlServer_keeps_every_message_of_a_statement_that_fails()
+    {
+        var id = await Server("sqlserver");
+        await Run(id, $"alter table {t} add v int constraint {t}_df default 0");
+
+        var result = await Run(id, $"alter table {t} drop column v; delete from {t}");
+
+        Assert.Contains("is dependent on column", result.Error);
+        Assert.Contains("ALTER TABLE DROP COLUMN v failed", result.Error);
+        Assert.Equal(3, await Rows(id));
+    }
+
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task SqlServer_keeps_what_ran_before_a_statement_that_fails_and_holds_no_lock()
+    {
+        var id = await Server("sqlserver");
+
+        var result = await Run(id, $"delete from {t} where id = 1; begin tran; delete from {t}; raiserror('boom', 16, 1); commit");
+
+        Assert.Equal("boom", result.Error);
+        // Asked by a connection of its own, which would wait for a transaction left open on the console's.
+        await using var other = new Microsoft.Data.SqlClient.SqlConnection(Environment.GetEnvironmentVariable("PG_TEST_SQLSERVER") + ";Application Name=other");
+        await other.OpenAsync();
+        await using var count = other.CreateCommand();
+        count.CommandText = $"set lock_timeout 2000; select count(*) from {t}";
+        Assert.Equal(2, await count.ExecuteScalarAsync());
+    }
+
+    // A procedure without a "try" of its own stops at its first error too.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task SqlServer_stops_a_procedure_at_its_failing_statement()
+    {
+        var id = await Server("sqlserver");
+        Assert.Null((await Run(id, $"create procedure {t}_p as insert into {t} values (1); delete from {t}")).Error);
+        try
+        {
+            Assert.Contains("duplicate key", (await Run(id, $"exec {t}_p")).Error);
+            Assert.Equal(3, await Rows(id));
+        }
+        finally { await Run(id, $"drop procedure {t}_p"); }
+    }
+
+    // ── What works today goes on working ──
+
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    // A procedure called without "exec" must be the first thing in its batch.
+    [InlineData("sp_executesql N'delete from {t} where id = 3'", 2)]
+    [InlineData("create view {t}_v as select id from {t}", 3)]
+    [InlineData("begin try insert into {t} values (1) end try begin catch delete from {t} where id = 3 end catch", 2)]
+    [InlineData("raiserror('note', 10, 1); delete from {t} where id = 3", 2)]
+    [InlineData("delete from {t} where id = 3 -- the last one", 2)]
+    [InlineData("  -- nothing to run", 3)]
+    // Never committed: what it did is rolled back when the console lets go of the connection.
+    [InlineData("begin tran; delete from {t}", 3)]
+    [InlineData("set implicit_transactions on; delete from {t}", 3)]
+    public async Task SqlServer_runs_what_it_ran_before(string script, long left)
+    {
+        var id = await Server("sqlserver");
+
+        var result = await Run(id, script.Replace("{t}", t));
+        await Run(id, $"drop view if exists {t}_v");
+
+        Assert.Null(result.Error);
+        Assert.Equal(left, await Rows(id));
+    }
+
+    // ── A stop ──
+
+    async Task StopsDuring(string provider, string script, bool givesUp)
+    {
+        var id = await Server(provider);
+        if (!givesUp) db.ConsoleLimit = TimeSpan.FromSeconds(2);
+        using var givenUp = new CancellationTokenSource();
+        if (givesUp) givenUp.CancelAfter(TimeSpan.FromSeconds(2));
+
+        var result = await Run(id, script.Replace("{t}", t), givenUp.Token);
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+
+        if (givesUp) Assert.NotNull(result.Error);
+        else Assert.Equal("The database did not answer in time.", result.Error);
+        // Long enough for what is left of the script to run, if the server went on with it.
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        Assert.Equal(3, await Rows(id));
+    }
+
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData("select pg_sleep(4); delete from {t}", false)]
+    [InlineData("select pg_sleep(4); delete from {t}", true)]
+    [InlineData("begin; delete from {t}; select pg_sleep(4); commit", false)]
+    public Task PostgreSql_stops_a_script(string script, bool givesUp) => StopsDuring("postgres", script, givesUp);
+
+    // The limit fires while rows are read, when no statement of the script is being waited for.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_stops_a_script_while_reading_its_rows()
+    {
+        var id = await Server("postgres");
+        db.ConsoleLimit = TimeSpan.FromMilliseconds(300);
+
+        var result = await Run(id, $"select generate_series(1, 30000000); delete from {t}");
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+
+        Assert.Equal("The database did not answer in time.", result.Error);
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        Assert.Equal(3, await Rows(id));
+    }
+
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData("select sleep(4); delete from {t}", false)]
+    [InlineData("select sleep(4); delete from {t}", true)]
+    [InlineData("do sleep(4); delete from {t}", false)]
+    [InlineData("begin; delete from {t}; select sleep(4); commit", false)]
+    [InlineData("select 1; select sleep(4); delete from {t}", true)]
+    public Task MySql_stops_a_script(string script, bool givesUp) => StopsDuring("mysql", script, givesUp);
+
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("waitfor delay '00:00:04'; delete from {t}", false)]
+    [InlineData("waitfor delay '00:00:04'; delete from {t}", true)]
+    [InlineData("begin tran; delete from {t}; waitfor delay '00:00:04'; commit", false)]
+    public Task SqlServer_stops_a_script(string script, bool givesUp) => StopsDuring("sqlserver", script, givesUp);
+
+    // Cancelled before the server has the statement, a driver can lose the cancel.
+    async Task StopsFromTheStart(string provider, string script)
+    {
+        var id = await Server(provider);
+
+        for (var i = 0; i < 100; i++)
+        {
+            using var givenUp = new CancellationTokenSource(TimeSpan.FromMilliseconds(i % 25));
+            await Run(id, script.Replace("{t}", t), givenUp.Token);
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(2));
+        Assert.Equal(3, await Rows(id));
+    }
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public Task PostgreSql_stops_a_script_given_up_on_at_once() => StopsFromTheStart("postgres", "select pg_sleep(1); delete from {t}");
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public Task MySql_stops_a_script_given_up_on_at_once() => StopsFromTheStart("mysql", "select sleep(1); delete from {t}");
+
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public Task SqlServer_stops_a_script_given_up_on_at_once() => StopsFromTheStart("sqlserver", "waitfor delay '00:00:01'; delete from {t}");
+}
+
+public sealed class ServerTheoryAttribute : TheoryAttribute
+{
+    public ServerTheoryAttribute(string variable)
+    {
+        if (Environment.GetEnvironmentVariable(variable) is null) Skip = $"Set {variable} to run against a server.";
+    }
+}
