@@ -58,14 +58,11 @@ public sealed class SingleFileTests : IAsyncLifetime
         runner = new Runner(projects, sdks, new DbService(projects));
     }
 
-    bool HasSdk => sdks.Installed().Any(s => s.Major >= 10);
-
     string Dir => projects.Dir(name);
     string Source => File.ReadAllText(Path.Combine(Dir, "Program.cs"));
 
     public async Task InitializeAsync()
     {
-        if (!HasSdk) return;
         var sdk = sdks.Installed().First(s => s.Major >= 10);
         name = (await projects.CreateAsync("single-" + Guid.NewGuid().ToString("N")[..6], "single", sdk.Version, CancellationToken.None)).Name;
         created.Add(name);
@@ -99,21 +96,18 @@ public sealed class SingleFileTests : IAsyncLifetime
         Assert.Contains(expected, Output(events));
     }
 
-    [Fact]
+    [SdkFact]
     public void A_single_file_project_is_one_Program_cs()
     {
-        if (!HasSdk) return;
-
         Assert.True(File.Exists(Path.Combine(Dir, "Program.cs")));
         Assert.False(File.Exists(Path.Combine(Dir, ProjectService.CsprojName)));
         Assert.Equal(["Program.cs", "global.json"], projects.Files(name).Select(f => f.Path).Order(StringComparer.Ordinal));
         Assert.Empty(projects.Packages(name));
     }
 
-    [Fact]
+    [SdkFact]
     public async Task It_runs_with_the_kit_and_its_packages()
     {
-        if (!HasSdk) return;
         projects.SetPackage(name, "Humanizer.Core", "2.14.1");
         projects.Write(name, "Program.cs", Source + "\nSystem.Console.WriteLine(Humanizer.NumberToWordsExtension.ToWords(42, new System.Globalization.CultureInfo(\"en\")));\nSystem.Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new { ok = 1 }));\n");
 
@@ -123,10 +117,9 @@ public sealed class SingleFileTests : IAsyncLifetime
         Assert.Contains("{\"ok\":1}", Output(events));
     }
 
-    [Fact]
+    [SdkFact]
     public async Task The_editor_sees_the_kit_and_the_packages_and_accepts_the_directives()
     {
-        if (!HasSdk) return;
         projects.SetPackage(name, "Humanizer.Core", "2.14.1");
         var code = new CodeService(projects, sdks);
         try
@@ -143,10 +136,9 @@ public sealed class SingleFileTests : IAsyncLifetime
         finally { await code.RemoveAsync(name, () => { }); }
     }
 
-    [Fact]
+    [SdkFact]
     public async Task A_compile_error_is_reported_on_Program_cs()
     {
-        if (!HasSdk) return;
         projects.Write(name, "Program.cs", "int x = \"a\";\n");
 
         var events = await Run(name);
@@ -156,11 +148,9 @@ public sealed class SingleFileTests : IAsyncLifetime
         Assert.Equal(1, diag.GetProperty("line").GetInt32());
     }
 
-    [Fact]
+    [SdkFact]
     public void Its_only_source_cannot_be_renamed_deleted_or_joined_by_another()
     {
-        if (!HasSdk) return;
-
         Assert.Throws<ApiException>(() => projects.DeleteFile(name, "Program.cs"));
         Assert.Throws<ApiException>(() => projects.RenameFile(name, "Program.cs", "Main.cs"));
         Assert.Throws<ApiException>(() => projects.Create(name, "Other.cs", null));
@@ -173,10 +163,9 @@ public sealed class SingleFileTests : IAsyncLifetime
         Assert.Throws<ApiException>(() => projects.RenameFile(name, "read.md", "Read.cs"));
     }
 
-    [Fact]
+    [SdkFact]
     public async Task A_renamed_and_a_duplicated_copy_still_run()
     {
-        if (!HasSdk) return;
         projects.Write(name, "Program.cs", "System.Console.WriteLine(\"still here\");\n");
         AssertRan(await Run(name), "still here");
 
@@ -189,10 +178,9 @@ public sealed class SingleFileTests : IAsyncLifetime
         AssertRan(await Run(renamed), "still here");
     }
 
-    [Fact]
+    [SdkFact]
     public void An_export_can_be_imported_again()
     {
-        if (!HasSdk) return;
         var zip = Path.Combine(Path.GetTempPath(), name + ".zip");
         try
         {
@@ -207,10 +195,10 @@ public sealed class SingleFileTests : IAsyncLifetime
         finally { File.Delete(zip); }
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Net10AsDefault)]
     public void An_import_from_a_machine_with_another_sdk_takes_the_default_one()
     {
-        if (!HasSdk || sdks.Default() is not { Major: >= 10 } standard) return;
+        var standard = sdks.Default()!;
         var zip = Path.Combine(Path.GetTempPath(), name + "-sdk.zip");
         try
         {
@@ -231,10 +219,10 @@ public sealed class SingleFileTests : IAsyncLifetime
         finally { File.Delete(zip); }
     }
 
-    [Fact]
+    [SdkFact(SdkNeed.Net10AndOlder)]
     public async Task An_older_sdk_is_refused()
     {
-        if (sdks.Installed().FirstOrDefault(s => s.Major < 10) is not { } old || !HasSdk) return;
+        var old = sdks.Installed().First(s => s.Major < 10);
 
         var created = await Assert.ThrowsAsync<ApiException>(() => projects.CreateAsync("single-old", "single", old.Version, CancellationToken.None));
         var switched = Assert.Throws<ApiException>(() => projects.UpdateSettings(name, new(old.Version, null, null, null)));
