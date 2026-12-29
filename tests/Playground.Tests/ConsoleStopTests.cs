@@ -58,6 +58,7 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     [InlineData("copy (select ';' from t) to /* here */ stdin", true)]
     [InlineData("/* a /* b */ c */ copy t to stdout; delete from t", true)]
     [InlineData("/* /* old */ */ copy t to stdout; delete from t", true)]
+    [InlineData("select $é$ ' $é$; copy t to stdout; delete from t --'", true)]
     [InlineData("-- copy t to stdout\ndelete from t", false)]
     [InlineData("select 'x; copy t to stdout'; delete from t", false)]
     [InlineData("select E'it\\'s; copy t to stdout'", false)]
@@ -218,6 +219,12 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     [InlineData("declare @executed int = 1; begin tran; delete from {t}", 3)]
     [InlineData("begin tran; select 'exec', 1 as [exec it's]; delete from {t} /* a /* exec */ b */", 3)]
     [InlineData("; with x as (select 1 i) select * from x; begin tran; delete from {t}", 3)]
+    [InlineData("(select 1); begin tran; delete from {t}", 3)]
+    [InlineData("dbcc useroptions; begin tran; delete from {t}", 3)]
+    [InlineData("checkpoint; begin tran; delete from {t}", 3)]
+    [InlineData("again: begin tran; delete from {t}", 3)]
+    [InlineData("begin tran; grant execute to public; delete from {t}", 3)]
+    [InlineData("execute as user = 'dbo'; begin tran; delete from {t}", 3)]
     public async Task SqlServer_runs_what_it_ran_before(string script, long left)
     {
         var id = await Server("sqlserver");
@@ -250,6 +257,43 @@ public sealed class ConsoleStopTests : IAsyncLifetime
             Assert.Equal(3, await Rows(id));
         }
         finally { await Run(id, $"drop procedure {t}_q"); }
+    }
+
+    // However the name is written, the call is not a statement of the script itself.
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("[{t}_p]", "[{t}_p]; delete from {t}")]
+    [InlineData("[{t}_p]", "\"{t}_p\"; delete from {t}")]
+    [InlineData("[{t}_p]", "/* c */ -- d\n[{t}_p] delete from {t}")]
+    [InlineData("[{t}_p]", "[{t}_p]; insert into {t} values (9)")]
+    [InlineData("[save#{t}]", "save#{t}; delete from {t}")]
+    [InlineData("[select {t}]", "[select {t}]; delete from {t}")]
+    public async Task SqlServer_says_so_however_the_procedure_is_named(string name, string script)
+    {
+        var id = await Server("sqlserver");
+        Assert.Null((await Run(id, $"create procedure {name.Replace("{t}", t)} as exec('begin tran')")).Error);
+        try
+        {
+            Assert.Contains("Transaction count", (await Run(id, script.Replace("{t}", t))).Error);
+            Assert.Equal(3, await Rows(id));
+        }
+        finally { await Run(id, $"drop procedure {name.Replace("{t}", t)}"); }
+    }
+
+    // Options of a connection string that a stop needs otherwise.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_runs_and_stops_with_multiplexing_in_the_connection_string()
+    {
+        var id = await Server("postgres");
+        var many = db.Add(t + "many", "postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES") + ";Multiplexing=true").Id;
+        var one = await Run(many, "select 1");
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+        var stopped = await Run(many, $"select pg_sleep(4); delete from {t}");
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+        db.Remove(many);
+
+        Assert.Null(one.Error);
+        Assert.Equal("The database did not answer in time.", stopped.Error);
+        Assert.Equal(3, await Rows(id));
     }
 
     // The statement the limit stops is a write waiting for a lock, which gets it after the limit.

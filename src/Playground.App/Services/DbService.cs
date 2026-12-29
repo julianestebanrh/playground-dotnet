@@ -196,15 +196,17 @@ public sealed partial class DbService(ProjectService projects)
         try
         {
             timeout.CancelAfter(ConsoleLimit);
-            await using var conn = Create(provider, provider == "mysql" ? WithoutLocalFiles(cs) : cs);
+            cs = ForConsole(provider, cs);
+            await using var conn = Create(provider, cs);
             await conn.OpenAsync(timeout.Token);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
             StopWhenCancelled(conn, stop.Token);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = sql;
             if (cmd is SqlCommand server && !string.IsNullOrWhiteSpace(sql)) RunUntilFirstError(server, sql);
-            // MySqlConnector's own time limit and cancel only interrupt the statement, which a "sleep" survives.
-            cmd.CommandTimeout = conn is MySqlConnection ? 0 : 55;
+            // A driver's own time limit sends one cancel, which can be lost, and MySqlConnector's only interrupts the
+            // statement, which a "sleep" survives. The console's limit stops the run, so theirs is past it or off.
+            cmd.CommandTimeout = conn is MySqlConnection ? 0 : (int)ConsoleLimit.TotalSeconds + 30;
             // So its cancel is left for when the connection could not be killed, and the answer still has not come.
             using var abandoned = new CancellationTokenSource();
             using var late = timeout.Token.Register(() => abandoned.CancelAfter(TimeSpan.FromSeconds(5)));

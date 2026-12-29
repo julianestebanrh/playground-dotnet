@@ -33,7 +33,8 @@ public sealed partial class DbService
     [GeneratedRegex(@"\A(?:select|with)\b", RegexOptions.IgnoreCase)]
     private static partial Regex ReadKeyword();
 
-    [GeneratedRegex(@"\G\$(?:[a-z_]\w*)?\$", RegexOptions.IgnoreCase)]
+    // A tag is a name, which may be written with letters of any alphabet.
+    [GeneratedRegex(@"\G\$(?:(?:[a-z_]|[^\x00-\x7F])(?:\w|[^\x00-\x7F])*)?\$", RegexOptions.IgnoreCase)]
     private static partial Regex DollarQuote();
 
     /// <summary>For connecting, plans, warm-up and timed runs together.</summary>
@@ -97,8 +98,8 @@ public sealed partial class DbService
 
     /// <summary>
     /// Each comment as a blank, but for an optimizer hint inside a statement, which changes the plan; read the way the
-    /// database reads it. Strings and quoted names are kept whole, unless only the code is asked for: then they, and
-    /// hints, are blanks too.
+    /// database reads it. Strings and quoted names are kept whole, unless only the code is asked for: then each is a
+    /// "?", which still stands where something was written, and hints are blanks too.
     /// </summary>
     internal static string WithoutComments(string provider, string sql, bool codeOnly = false)
     {
@@ -153,7 +154,8 @@ public sealed partial class DbService
                 comment = codeOnly || !IsHint(text, sql.AsSpan(i, Math.Min(end, sql.Length) - i));
             }
             end = Math.Min(end, sql.Length);
-            if (comment || quoted && codeOnly) text.Append(' ');
+            if (comment) text.Append(' ');
+            else if (quoted && codeOnly) text.Append('?');
             else text.Append(sql, i, end - i);
             i = end;
         }

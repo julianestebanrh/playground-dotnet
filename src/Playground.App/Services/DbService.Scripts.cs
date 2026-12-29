@@ -46,10 +46,12 @@ public sealed partial class DbService
         return StartsWithAStatement().IsMatch(code) && !Execute().IsMatch(code);
     }
 
-    [GeneratedRegex(@"^[\s;]*(?:alter|begin|commit|create|declare|delete|drop|if|insert|merge|print|raiserror|rollback|save|select|set|throw|truncate|update|use|waitfor|while|with)\b", RegexOptions.IgnoreCase)]
+    // A keyword, which "save#1" is not, a "(" or a label.
+    [GeneratedRegex(@"^[\s;]*(?:\(|\w+:(?!:)|(?:alter|backup|begin|checkpoint|commit|create|dbcc|declare|delete|deny|drop|exec(?:ute)?(?=\s+as\b)|grant|if|insert|merge|print|raiserror|revert|revoke|rollback|save|select|set|truncate|update|use|waitfor|while|with)(?![\w#$@]))", RegexOptions.IgnoreCase)]
     private static partial Regex StartsWithAStatement();
 
-    [GeneratedRegex(@"\bexec(?:ute)?\b", RegexOptions.IgnoreCase)]
+    // Not "execute as", which changes the user, nor the permission "execute".
+    [GeneratedRegex(@"(?<!\b(?:grant|revoke|deny)\s+)\bexec(?:ute)?\b(?!\s+as\b)", RegexOptions.IgnoreCase)]
     private static partial Regex Execute();
 
     // ───────────────────────────── PostgreSQL: copy to the client ─────────────────────────────
@@ -61,6 +63,20 @@ public sealed partial class DbService
 
     // Npgsql gives up on it only once the server has the whole script, and the server goes on.
     static bool CopiesToClient(string sql) => CopyToClient().IsMatch(WithoutComments("postgres", sql, codeOnly: true));
+
+    // ───────────────────────────── connection options ─────────────────────────────
+
+    /// <summary>The saved connection string, without what would keep a script of the console from being stopped.</summary>
+    static string ForConsole(string provider, string cs)
+    {
+        if (provider == "mysql") return WithoutLocalFiles(cs);
+        if (provider != "postgres") return cs;
+        // Multiplexed, a connection has no session of its own: there would be nothing to end.
+        var options = new NpgsqlConnectionStringBuilder(cs);
+        if (!options.Multiplexing) return cs;
+        options.Multiplexing = false;
+        return options.ConnectionString;
+    }
 
     // ───────────────────────────── MySQL: files of the client ─────────────────────────────
 
@@ -97,7 +113,8 @@ public sealed partial class DbService
         {
             try
             {
-                if (!await EndSession(conn, cs, session)) cmd.Cancel();
+                if (await EndSession(conn, cs, session)) return;
+                cmd.Cancel();
             }
             catch (Exception ex) { Console.Error.WriteLine($"Stopping a query failed: {ex.Message}"); }
             if (done.IsCancellationRequested) return;
@@ -116,11 +133,14 @@ public sealed partial class DbService
     /// <summary>False when the session could not be ended, and a cancel is all there is.</summary>
     static async Task<bool> EndSession(DbConnection conn, string cs, int session)
     {
-        // Not from the pool, which may have no room for another.
+        // Not from the pool, which may have no room for another. Nor when the string names several servers, where
+        // this could reach another one and end a session of its own there.
         await using DbConnection? other = conn switch
         {
-            NpgsqlConnection => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
-            MySqlConnection => new MySqlConnection(new MySqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
+            NpgsqlConnection when new NpgsqlConnectionStringBuilder(cs).Host?.Contains(',') != true
+                => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
+            MySqlConnection when !new MySqlConnectionStringBuilder(cs).Server.Contains(',')
+                => new MySqlConnection(new MySqlConnectionStringBuilder(cs) { Pooling = false }.ConnectionString),
             _ => null,
         };
         if (other is null) return false;
@@ -135,10 +155,13 @@ public sealed partial class DbService
                 await cmd.ExecuteNonQueryAsync(limit.Token);
                 return true;
             }
-            // Behind a pooler the number is not a backend's: nothing matches, rather than another session being ended.
-            cmd.CommandText = $"select pg_terminate_backend(pid) from pg_stat_activity where pid = {session} and usename = session_user";
+            // "set role none": a login given another role by default may only end its own sessions as itself. Behind a
+            // pooler the number is not a backend's: nothing matches, rather than another session being ended.
+            cmd.CommandText = $"set role none; select pg_terminate_backend(pid) from pg_stat_activity where pid = {session} and usename = session_user";
             return await cmd.ExecuteScalarAsync(limit.Token) is true;
         }
+        // It ended by itself in the meantime.
+        catch (MySqlException ex) when (ex.ErrorCode == MySqlErrorCode.NoSuchThread) { return true; }
         catch (DbException ex)
         {
             Console.Error.WriteLine($"Ending a query's session failed: {ex.Message}");
