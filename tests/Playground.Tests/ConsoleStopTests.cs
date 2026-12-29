@@ -639,6 +639,37 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         await SparesOnAnotherServer("mysql", victim, () => victim.ServerThread);
     }
 
+    // "server_id" and the port alone can be alike on two servers.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_tells_a_server_by_its_uuid()
+    {
+        await using var conn = new MySqlConnector.MySqlConnection(Environment.GetEnvironmentVariable("PG_TEST_MYSQL"));
+        await conn.OpenAsync();
+        await using var ask = conn.CreateCommand();
+        ask.CommandText = "select @@server_uuid";
+        var uuid = (await ask.ExecuteScalarAsync())!.ToString()!;
+
+        var session = await DbService.SessionOf(conn, TimeSpan.FromSeconds(5), default);
+
+        Assert.Contains(uuid, session.Server);
+    }
+
+    // The pool can hand out a connection the server has ended since: the run says what the server said.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_says_why_a_pooled_connection_is_dead()
+    {
+        var id = await Server("postgres");
+        var named = db.Add(t + "dead", "postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES") + $";Application Name={t}").Id;
+        Assert.Null((await Run(named, "select 1")).Error);
+        Assert.Null((await Run(id, $"select pg_terminate_backend(pid) from pg_stat_activity where application_name = '{t}'")).Error);
+        await Task.Delay(500);
+
+        var result = await Run(named, "select 1");
+        db.Remove(named);
+
+        Assert.Contains("terminating connection", result.Error);
+    }
+
     // Behind a pooler, what the stop leaves set on its server connection reaches whoever is lent it next.
     [ServerFact("PG_TEST_POSTGRES")]
     public async Task PostgreSql_leaves_no_setting_on_the_connection_it_stops_from()

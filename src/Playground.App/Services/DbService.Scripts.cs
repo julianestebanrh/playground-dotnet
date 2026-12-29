@@ -178,14 +178,14 @@ public sealed partial class DbService
 
     // The same for every session of one server, and for no other server.
     const string PostgresServer = "extract(epoch from pg_postmaster_start_time())::text";
-    // MySQL 8 alone reads what is inside "/*!80000": older ones and MariaDB have no "server_uuid".
-    const string MySqlServer = "concat_ws(':', @@hostname, @@port, @@server_id /*!80000 , @@server_uuid */)";
+    // MariaDB, which has no "server_uuid", skips what is inside "/*!50700"; MySQL 5.7 and later read it.
+    const string MySqlServer = "concat_ws(':', @@hostname, @@port, @@server_id /*!50700 , @@server_uuid */)";
 
     /// <summary>
     /// Asked over the connection itself, before its script. A proxy or a pooler can give a client a number of its own,
     /// which on the server is another session's or nobody's: then nothing answers.
     /// </summary>
-    static async Task<ServerSession> SessionOf(DbConnection conn, TimeSpan limit, CancellationToken ct)
+    internal static async Task<ServerSession> SessionOf(DbConnection conn, TimeSpan limit, CancellationToken ct)
     {
         var (number, query) = conn switch
         {
@@ -198,8 +198,8 @@ public sealed partial class DbService
         cmd.CommandText = query;
         cmd.CommandTimeout = (int)limit.TotalSeconds + 30;
         try { return new(number, await cmd.ExecuteScalarAsync(ct) as string); }
-        // A server that cannot answer it proves nothing, and the script still runs.
-        catch (DbException) when (!ct.IsCancellationRequested) { return new(number, null); }
+        // A server that cannot answer it proves nothing, and the script still runs. A connection it broke says why.
+        catch (DbException) when (!ct.IsCancellationRequested && conn.State == ConnectionState.Open) { return new(number, null); }
     }
 
     /// <summary>False when the session could not be ended, and a cancel is all there is.</summary>
