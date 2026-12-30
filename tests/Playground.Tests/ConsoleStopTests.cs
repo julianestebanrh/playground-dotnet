@@ -513,6 +513,7 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     [InlineData("query_canceled", true)]
     [InlineData("Operator_Intervention", false)]
     [InlineData("sqlstate '57014'", false)]
+    [InlineData("sqlstate $q$57014$q$", false)]
     public Task PostgreSql_stops_a_script_that_catches_the_cancel(string condition, bool givesUp) => StopsDuring("postgres",
         $"do $$ begin perform pg_sleep(4); exception when {condition} then null; end $$; delete from {{t}}", givesUp);
 
@@ -552,11 +553,46 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.Equal(0, await Rows(id));
     }
 
-    // The connection opened ahead can be gone by the time of the stop.
+    // The script names the condition, but no handler is at work at the stop: the connection opened ahead, gone or
+    // silent by then, must not keep the cancel waiting.
     [ServerFact("PG_TEST_POSTGRES")]
-    public Task PostgreSql_stops_a_script_that_catches_the_cancel_when_the_connection_opened_ahead_is_gone() => StopsDuring(
-        "postgres", Handled("perform pg_sleep(4)") + "; delete from {t}", false,
-        Environment.GetEnvironmentVariable("PG_TEST_POSTGRES") + ";Options=-c idle_session_timeout=500");
+    public async Task PostgreSql_cancels_when_the_connection_opened_ahead_is_gone_and_a_new_one_is_slow()
+    {
+        var (host, port) = Address("postgres");
+        var startups = 0;
+        using var proxy = new RelayProxy(host, port, opening: said =>
+        {
+            // The connection opened ahead passes at once, as a cancel request (16 bytes) does. Later ones are slow.
+            if (said.Length != 16 && Interlocked.Increment(ref startups) > 1) Thread.Sleep(3000);
+            return Opening.Passed;
+        });
+        await CancelsWithoutTheConnectionOpenedAhead(proxy, ";Options=-c idle_session_timeout=500");
+    }
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_cancels_when_the_connection_opened_ahead_stops_answering()
+    {
+        var (host, port) = Address("postgres");
+        var swallowed = 0;
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+            said.IndexOf("pg_terminate_backend"u8) >= 0 && Interlocked.Increment(ref swallowed) == 1);
+        await CancelsWithoutTheConnectionOpenedAhead(proxy);
+        Assert.NotEqual(0, swallowed);
+    }
+
+    async Task CancelsWithoutTheConnectionOpenedAhead(RelayProxy proxy, string options = "")
+    {
+        var id = await Server("postgres");
+        var runs = db.Add(t + "ahead", "postgres", Through("postgres", proxy) + options).Id;
+        db.ConsoleLimit = TimeSpan.FromSeconds(2);
+
+        await Run(runs, $"select pg_sleep(4); delete from {t} -- query_canceled");
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+        db.Remove(runs);
+
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, await Rows(id));
+    }
 
     // The limit fires while rows are read, when no statement of the script is being waited for.
     [ServerFact("PG_TEST_POSTGRES")]
@@ -816,6 +852,9 @@ enum Opening { Passed, Lost, Unanswered }
 
 delegate Opening Opens(ReadOnlySpan<byte> first);
 
+/// <summary>Whether a proxy drops what a client says, instead of passing it on.</summary>
+delegate bool Swallows(ReadOnlySpan<byte> said);
+
 /// <summary>
 /// Passes connections through to a server. It can change what the server says on the first one, and it can pool the
 /// PostgreSQL connections after it: a client that says goodbye leaves its server connection open for the next.
@@ -830,11 +869,13 @@ sealed class RelayProxy : IDisposable
     readonly Channel<byte[]> answers = Channel.CreateUnbounded<byte[]>();
     readonly Func<Memory<byte>, bool>? change;
     readonly Opens? opening;
+    readonly Swallows? swallows;
     readonly bool pools;
 
-    public RelayProxy(string host, int port, Func<Memory<byte>, bool>? change = null, bool pools = false, Opens? opening = null)
+    public RelayProxy(string host, int port, Func<Memory<byte>, bool>? change = null, bool pools = false, Opens? opening = null,
+        Swallows? swallows = null)
     {
-        (this.change, this.pools, this.opening) = (change, pools, opening);
+        (this.change, this.pools, this.opening, this.swallows) = (change, pools, opening, swallows);
         listener.Start();
         _ = Accept(host, port);
     }
@@ -888,7 +929,7 @@ sealed class RelayProxy : IDisposable
                     await server.WriteAsync(buffer.AsMemory(0, read - Goodbye.Length));
                     left.TrySetResult(server);
                 }
-                else await server.WriteAsync(buffer.AsMemory(0, read));
+                else if (first || swallows?.Invoke(buffer.AsSpan(0, read)) != true) await server.WriteAsync(buffer.AsMemory(0, read));
             }
             if (!lent) server.Socket.Shutdown(SocketShutdown.Send);
         }

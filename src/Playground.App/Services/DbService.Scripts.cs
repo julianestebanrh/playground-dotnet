@@ -68,7 +68,7 @@ public sealed partial class DbService
 
     // "when others" lets a cancel through: a handler has to name it, its class or a code of them. Such a script goes on
     // past a cancel, not past the end of its session. A function the server already has is not read.
-    [GeneratedRegex(@"\b(?:query_canceled|operator_intervention)\b|'57(?:014|000)'", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:query_canceled|operator_intervention)\b|['$]57(?:014|000)['$]", RegexOptions.IgnoreCase)]
     private static partial Regex CatchesCancel();
 
     /// <summary>
@@ -189,17 +189,35 @@ public sealed partial class DbService
         if (conn is NpgsqlConnection postgres) NpgsqlConnection.ClearPool(postgres);
         else if (conn is MySqlConnection mysql) await MySqlConnection.ClearPoolAsync(mysql);
         else SqlConnection.ClearPool((SqlConnection)conn);
-        if (ready is not null && await EndSession(conn, cs, session, ready: ready)) return;
-        for (var wait = 10; ; wait = Math.Min(wait * 2, 500))
+        // The connection opened ahead goes first, by a little. Gone or silent, it must not keep the cancel waiting.
+        var ahead = Task.FromResult(false);
+        if (ready is not null)
         {
-            if (await EndSession(conn, cs, session)) return;
+            ahead = EndSession(conn, cs, session, ready: ready);
+            await Task.WhenAny(ahead, Task.Delay(250));
+            if (ahead is { IsCompleted: true, Result: true }) return;
+            Cancel();
+        }
+        try
+        {
+            for (var wait = 10; ; wait = Math.Min(wait * 2, 500))
+            {
+                if (await EndSession(conn, cs, session)) return;
+                Cancel();
+                if (done.IsCancellationRequested) break;
+                await Task.Delay(wait, done).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+            // The driver has given up on the run, which the server can still be going on with.
+            if (session.Server is not null && !await ahead) _ = EndLater(conn, cs, session);
+        }
+        // Its connection is disposed of once this returns.
+        finally { await ahead; }
+
+        void Cancel()
+        {
             try { cmd.Cancel(); }
             catch (Exception ex) { Console.Error.WriteLine($"Stopping a query failed: {ex.Message}"); }
-            if (done.IsCancellationRequested) break;
-            await Task.Delay(wait, done).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
-        // The driver has given up on the run, which the server can still be going on with.
-        if (session.Server is not null) _ = EndLater(conn, cs, session);
     }
 
     // A server too slow to end a session in the time given is given longer, without keeping the answer back.
