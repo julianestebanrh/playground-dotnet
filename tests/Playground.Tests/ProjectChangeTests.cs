@@ -142,9 +142,15 @@ public sealed class ProjectChangeTests : IAsyncLifetime
     {
         projects.SetPackage(name, "Humanizer.Core", "2.14.1");
         var build = new TaskCompletionSource();
-        _ = app.Services.GetRequiredService<Runner>().WarmAsync(name, _ => build.Task); // ends only when told to, stopped or not
+        var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = app.Services.GetRequiredService<Runner>().WarmAsync(name, stop =>
+        {
+            stop.Register(stopping.SetResult);
+            return build.Task; // ends only when told to, stopped or not
+        });
         var change = Send(method, $"{name}/{route}", route == "settings" ? new { sdk } : null);
-        await Task.Delay(LongEnoughToAnswer);
+        // Only a change stops the build, once the project is its own: a delete sent before that could get there first.
+        await stopping.Task.WaitAsync(Patience);
 
         var delete = Send("DELETE", name);
         await Task.Delay(LongEnoughToAnswer);

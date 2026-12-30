@@ -116,15 +116,18 @@ public sealed class BenchmarkTests : IDisposable
     public async Task A_query_kept_waiting_by_a_lock_past_the_limit_is_stopped_all_the_same()
     {
         db.BenchmarkLimit = TimeSpan.FromSeconds(4);
-        const string busy = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 5000000) select count(*) from item, n";
-        var benchmark = Bench($"{busy}; {Runaway}");
-        await Task.Delay(300);
         using (var other = new SqliteConnection($"Data Source={file};Pooling=False"))
         {
             other.Open();
-            // Taken as soon as the first query stops reading, so that the second one has to wait for it.
-            while (SQLitePCL.raw.sqlite3_exec(other.Handle, "begin exclusive") != SQLitePCL.raw.SQLITE_OK && !benchmark.IsCompleted) { }
-            Assert.Null((await benchmark).Queries[1].Rows);
+            int? locked = null;
+            // Taken between the two first runs: the first query is measured, and the second one has to wait.
+            db.BeforeFirstRun = i => { if (i == 1) locked = SQLitePCL.raw.sqlite3_exec(other.Handle, "begin exclusive"); };
+
+            var result = await Bench($"select * from item; {Runaway}");
+
+            Assert.Equal(SQLitePCL.raw.SQLITE_OK, locked);
+            Assert.True(result.TimedOut);
+            Assert.Null(result.Queries[1].Rows);
         }
         await Task.Delay(1000); // long enough for the abandoned statement to start reading, were it not stopped
 

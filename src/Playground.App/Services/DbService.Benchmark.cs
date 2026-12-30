@@ -46,6 +46,9 @@ public sealed partial class DbService
     /// </summary>
     public TimeSpan BenchmarkStatementTimeout { get; set; } = TimeSpan.FromSeconds(55);
 
+    /// <summary>For tests: runs when the query at this position is about to have its first run.</summary>
+    internal Action<int>? BeforeFirstRun;
+
     public async Task<BenchmarkResult> BenchmarkAsync(string id, string? sql, CancellationToken ct)
     {
         var (provider, cs) = Resolve(id);
@@ -187,7 +190,11 @@ public sealed partial class DbService
         {
             // A first run of each only fills the database's caches. The timed ones take turns, starting with a
             // different query each round, so that none has the better moment to itself.
-            for (var i = 0; i < queries.Count; i++) measured.FirstRun(i, await Timed(conn, queries[i], ct));
+            for (var i = 0; i < queries.Count; i++)
+            {
+                BeforeFirstRun?.Invoke(i);
+                measured.FirstRun(i, await Timed(conn, queries[i], ct));
+            }
             var watch = Stopwatch.StartNew();
             for (var round = 0; round < MaxRuns && (round == 0 || watch.Elapsed < BenchmarkTime); round++)
                 for (var n = 0; n < queries.Count; n++)
