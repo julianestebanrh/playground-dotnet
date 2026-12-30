@@ -507,6 +507,57 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     [InlineData("begin; delete from {t}; select pg_sleep(4); commit", false)]
     public Task PostgreSql_stops_a_script(string script, bool givesUp) => StopsDuring("postgres", script, givesUp);
 
+    // A handler that names the cancel keeps the script going past it, but not past the end of its session.
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData("query_canceled", false)]
+    [InlineData("query_canceled", true)]
+    [InlineData("Operator_Intervention", false)]
+    [InlineData("sqlstate '57014'", false)]
+    public Task PostgreSql_stops_a_script_that_catches_the_cancel(string condition, bool givesUp) => StopsDuring("postgres",
+        $"do $$ begin perform pg_sleep(4); exception when {condition} then null; end $$; delete from {{t}}", givesUp);
+
+    static string Handled(string body) => $"do $$ begin {body}; exception when query_canceled then null; end $$";
+
+    // Ending the session must not wait for a connection to be opened: the script would go on until it was.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_ends_a_script_that_catches_the_cancel_without_waiting_for_a_connection()
+    {
+        var id = await Server("postgres");
+        var (host, port) = Address("postgres");
+        using var proxy = new RelayProxy(host, port, opening: _ => { Thread.Sleep(3000); return Opening.Passed; });
+        var runs = db.Add(t + "far", "postgres", Through("postgres", proxy)).Id;
+        db.ConsoleLimit = TimeSpan.FromSeconds(4);
+
+        var result = await Run(runs, $"select pg_sleep(5); delete from {t}; {Handled("null")}");
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+        db.Remove(runs);
+
+        Assert.Equal("The database did not answer in time.", result.Error);
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, await Rows(id));
+    }
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_runs_a_script_that_catches_the_cancel_when_no_other_connection_is_let_in()
+    {
+        var id = await Server("postgres");
+        var (host, port) = Address("postgres");
+        using var proxy = new RelayProxy(host, port, opening: _ => Opening.Lost);
+        var runs = db.Add(t + "alone", "postgres", Through("postgres", proxy)).Id;
+
+        var result = await Run(runs, Handled($"delete from {t}"));
+        db.Remove(runs);
+
+        Assert.Null(result.Error);
+        Assert.Equal(0, await Rows(id));
+    }
+
+    // The connection opened ahead can be gone by the time of the stop.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public Task PostgreSql_stops_a_script_that_catches_the_cancel_when_the_connection_opened_ahead_is_gone() => StopsDuring(
+        "postgres", Handled("perform pg_sleep(4)") + "; delete from {t}", false,
+        Environment.GetEnvironmentVariable("PG_TEST_POSTGRES") + ";Options=-c idle_session_timeout=500");
+
     // The limit fires while rows are read, when no statement of the script is being waited for.
     [ServerFact("PG_TEST_POSTGRES")]
     public async Task PostgreSql_stops_a_script_while_reading_its_rows()

@@ -64,6 +64,37 @@ public sealed partial class DbService
     // Npgsql gives up on it only once the server has the whole script, and the server goes on.
     static bool CopiesToClient(string sql) => CopyToClient().IsMatch(WithoutComments("postgres", sql, codeOnly: true));
 
+    // ───────────────────────────── PostgreSQL: a script that catches the cancel ─────────────────────────────
+
+    // "when others" lets a cancel through: a handler has to name it, its class or a code of them. Such a script goes on
+    // past a cancel, not past the end of its session. A function the server already has is not read.
+    [GeneratedRegex(@"\b(?:query_canceled|operator_intervention)\b|'57(?:014|000)'", RegexOptions.IgnoreCase)]
+    private static partial Regex CatchesCancel();
+
+    /// <summary>
+    /// The connection to end the session from, opened before the script runs so that the stop does not wait for it.
+    /// Null for any other script, and when it cannot be opened: then the script is stopped as any other.
+    /// </summary>
+    static async Task<DbConnection?> ReadyToEnd(DbConnection conn, string cs, ServerSession session, string sql, CancellationToken ct)
+    {
+        if (conn is not NpgsqlConnection || session.Server is null || !CatchesCancel().IsMatch(sql)) return null;
+        var other = Ending(conn, cs, 5)!;
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds(5));
+            await other.OpenAsync(limit.Token);
+            return other;
+        }
+        catch (Exception ex)
+        {
+            await other.DisposeAsync();
+            ct.ThrowIfCancellationRequested();
+            Console.Error.WriteLine($"Opening the connection to stop a query failed: {ex.Message}");
+            return null;
+        }
+    }
+
     // ───────────────────────────── connection options ─────────────────────────────
 
     /// <summary>The saved connection string, without what would keep a script of the console from being stopped.</summary>
@@ -145,7 +176,8 @@ public sealed partial class DbService
     /// waits on the token, and MySQL answers an interrupted "sleep" without an error and goes on. So MySQL and
     /// PostgreSQL have the whole session ended, from a connection of its own, and SQL Server is cancelled repeatedly.
     /// </summary>
-    static async Task HaltWhenCancelled(DbConnection conn, DbCommand cmd, string cs, ServerSession session, CancellationToken stop, CancellationToken done)
+    static async Task HaltWhenCancelled(DbConnection conn, DbCommand cmd, string cs, ServerSession session, DbConnection? ready,
+        CancellationToken stop, CancellationToken done)
     {
         if (conn is not (NpgsqlConnection or MySqlConnection or SqlConnection)) return;
         using (var either = CancellationTokenSource.CreateLinkedTokenSource(stop, done))
@@ -157,6 +189,7 @@ public sealed partial class DbService
         if (conn is NpgsqlConnection postgres) NpgsqlConnection.ClearPool(postgres);
         else if (conn is MySqlConnection mysql) await MySqlConnection.ClearPoolAsync(mysql);
         else SqlConnection.ClearPool((SqlConnection)conn);
+        if (ready is not null && await EndSession(conn, cs, session, ready: ready)) return;
         for (var wait = 10; ; wait = Math.Min(wait * 2, 500))
         {
             if (await EndSession(conn, cs, session)) return;
@@ -212,24 +245,16 @@ public sealed partial class DbService
     }
 
     /// <summary>False when the session could not be ended, and a cancel is all there is.</summary>
-    internal static async Task<bool> EndSession(DbConnection conn, string cs, ServerSession session, int seconds = 5)
+    internal static async Task<bool> EndSession(DbConnection conn, string cs, ServerSession session, int seconds = 5, DbConnection? ready = null)
     {
         if (session.Server is null) return false;
-        // Not from the pool, which may have no room for another. The driver's own time limits are set too: waiting for
-        // a server to answer a new connection, Npgsql does not heed the token.
-        await using DbConnection? other = conn switch
-        {
-            NpgsqlConnection => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs)
-                { Pooling = false, Timeout = seconds, CommandTimeout = seconds }.ConnectionString),
-            MySqlConnection => new MySqlConnection(new MySqlConnectionStringBuilder(cs)
-                { Pooling = false, ConnectionTimeout = (uint)seconds, DefaultCommandTimeout = (uint)seconds }.ConnectionString),
-            _ => null,
-        };
+        await using var opened = ready is null ? Ending(conn, cs, seconds) : null;
+        var other = ready ?? opened;
         if (other is null) return false;
         try
         {
             using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
-            await other.OpenAsync(limit.Token);
+            if (other.State != ConnectionState.Open) await other.OpenAsync(limit.Token);
             await using var cmd = other.CreateCommand();
             if (conn is MySqlConnection)
             {
@@ -259,6 +284,17 @@ public sealed partial class DbService
             return false;
         }
     }
+
+    // Not from the pool, which may have no room for another. The driver's own time limits are set too: waiting for
+    // a server to answer a new connection, Npgsql does not heed the token.
+    static DbConnection? Ending(DbConnection conn, string cs, int seconds) => conn switch
+    {
+        NpgsqlConnection => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs)
+            { Pooling = false, Timeout = seconds, CommandTimeout = seconds }.ConnectionString),
+        MySqlConnection => new MySqlConnection(new MySqlConnectionStringBuilder(cs)
+            { Pooling = false, ConnectionTimeout = (uint)seconds, DefaultCommandTimeout = (uint)seconds }.ConnectionString),
+        _ => null,
+    };
 
     // ───────────────────────────── values ─────────────────────────────
 

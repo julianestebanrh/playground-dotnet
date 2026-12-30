@@ -202,6 +202,7 @@ public sealed partial class DbService(ProjectService projects)
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
             StopWhenCancelled(conn, stop.Token);
             var session = await SessionOf(conn, ConsoleLimit, timeout.Token);
+            await using var ready = await ReadyToEnd(conn, reach, session, sql, timeout.Token);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = sql;
             if (cmd is SqlCommand server && !string.IsNullOrWhiteSpace(sql)) RunUntilFirstError(server, sql);
@@ -211,11 +212,12 @@ public sealed partial class DbService(ProjectService projects)
             // SQLite's is how long it waits for a lock, which no stop interrupts: it has to end inside the minute.
             cmd.CommandTimeout = conn is SqliteConnection ? 55 : (int)ConsoleLimit.TotalSeconds + 30;
             // So its cancel is left for when the connection could not be killed, and the answer still has not come.
+            // PostgreSQL's too for a script that catches it, when the session can be ended at once.
             using var abandoned = new CancellationTokenSource();
             using var late = timeout.Token.Register(() => abandoned.CancelAfter(TimeSpan.FromSeconds(5)));
-            var watched = conn is MySqlConnection ? abandoned.Token : timeout.Token;
+            var watched = conn is MySqlConnection || ready is not null ? abandoned.Token : timeout.Token;
             using var done = new CancellationTokenSource();
-            var halting = HaltWhenCancelled(conn, cmd, reach, session, timeout.Token, done.Token);
+            var halting = HaltWhenCancelled(conn, cmd, reach, session, ready, timeout.Token, done.Token);
             try
             {
                 timeout.Token.ThrowIfCancellationRequested();
