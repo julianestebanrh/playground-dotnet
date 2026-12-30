@@ -580,17 +580,30 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.NotEqual(0, swallowed);
     }
 
+    // The server can take a while to end the session: the cancel waits for it, or the script would swallow it.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_stops_a_script_that_catches_the_cancel_when_ending_it_takes_a_second()
+    {
+        var (host, port) = Address("postgres");
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            if (said.IndexOf("pg_terminate_backend"u8) >= 0) Thread.Sleep(1000);
+            return false;
+        });
+        await StopsDuring("postgres", Handled("perform pg_sleep(4)") + "; delete from {t}", false, Through("postgres", proxy));
+    }
+
     async Task CancelsWithoutTheConnectionOpenedAhead(RelayProxy proxy, string options = "")
     {
         var id = await Server("postgres");
         var runs = db.Add(t + "ahead", "postgres", Through("postgres", proxy) + options).Id;
         db.ConsoleLimit = TimeSpan.FromSeconds(2);
 
-        await Run(runs, $"select pg_sleep(4); delete from {t} -- query_canceled");
+        await Run(runs, $"select pg_sleep(6); delete from {t} -- query_canceled");
         db.ConsoleLimit = TimeSpan.FromSeconds(60);
         db.Remove(runs);
 
-        await Task.Delay(TimeSpan.FromSeconds(5));
+        await Task.Delay(TimeSpan.FromSeconds(7));
         Assert.Equal(3, await Rows(id));
     }
 

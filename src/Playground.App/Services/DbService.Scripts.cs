@@ -189,12 +189,13 @@ public sealed partial class DbService
         if (conn is NpgsqlConnection postgres) NpgsqlConnection.ClearPool(postgres);
         else if (conn is MySqlConnection mysql) await MySqlConnection.ClearPoolAsync(mysql);
         else SqlConnection.ClearPool((SqlConnection)conn);
-        // The connection opened ahead goes first, by a little. Gone or silent, it must not keep the cancel waiting.
+        // The connection opened ahead goes first, for as long as a busy server may take to end the session: a script that
+        // catches the cancel swallows one sent before that. Silent, it must not keep the cancel waiting for long.
         var ahead = Task.FromResult(false);
         if (ready is not null)
         {
             ahead = EndSession(conn, cs, session, ready: ready);
-            await Task.WhenAny(ahead, Task.Delay(250));
+            await Task.WhenAny(ahead, Task.Delay(TimeSpan.FromSeconds(2)));
             if (ahead is { IsCompleted: true, Result: true }) return;
             Cancel();
         }
