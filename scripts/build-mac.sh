@@ -41,7 +41,12 @@ codesign --force --deep --sign - "$app" >/dev/null 2>&1 || echo "  (codesign ski
 # The staging folder adds the /Applications link, so installing is one drag.
 stage="$out/dmg"; dmg="$out/PlaygroundDotNet-$rid.dmg"
 mkdir -p "$stage"; ditto "$app" "$stage/Playground .NET.app"; ln -s /Applications "$stage/Applications"
-hdiutil create -quiet -format ULMO -fs HFS+ -volname "Playground .NET" -srcfolder "$stage" "$dmg"
+# It can fail with "Resource busy" on hosted runners, so it gets three attempts (-ov replaces a partial image).
+for attempt in 1 2 3; do
+  hdiutil create -quiet -ov -format ULMO -fs HFS+ -volname "Playground .NET" -srcfolder "$stage" "$dmg" && break
+  if [ "$attempt" = 3 ]; then echo "hdiutil failed $attempt times" >&2; exit 1; fi
+  echo "  (hdiutil failed, trying again)"; sleep 5
+done
 rm -rf "$stage"
 echo "✔ $app"
 echo "✔ $dmg"
