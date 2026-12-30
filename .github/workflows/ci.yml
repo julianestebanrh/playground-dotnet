@@ -62,7 +62,7 @@ jobs:
   package:
     # Package only for a release or by hand.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: test
+    needs: [secrets, test] # a tag must not draft a release when the scan fails
     strategy:
       fail-fast: false
       matrix:
