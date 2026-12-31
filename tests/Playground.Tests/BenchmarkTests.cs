@@ -164,10 +164,11 @@ public sealed class BenchmarkTests : IDisposable
     public Task PostgreSql_keeps_what_it_measured_when_a_statement_runs_out_of_time() =>
         StatementOutOfTime("postgres", Environment.GetEnvironmentVariable("PG_TEST_POSTGRES")!, "select pg_sleep(20)");
 
+    // Every query is planned before any is measured, so the slow one has to be quick to explain: a join of
+    // information_schema is not, and takes longer with every table the server holds.
     [ServerFact("PG_TEST_MYSQL")]
     public Task MySql_keeps_what_it_measured_when_a_statement_runs_out_of_time() =>
-        StatementOutOfTime("mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!,
-            "select count(*) from information_schema.columns a, information_schema.columns b, information_schema.columns c");
+        StatementOutOfTime("mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!, "select sleep(20)");
 
     async Task StatementOutOfTime(string provider, string connectionString, string slow)
     {
