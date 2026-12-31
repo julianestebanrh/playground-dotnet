@@ -129,4 +129,59 @@ public sealed class ConsoleGapTests : IAsyncLifetime
         // Left open, the transaction is rolled back when the console lets go of the connection.
         Assert.Equal(3, await Rows(id));
     }
+
+    // ───────────────────────────── MySQL: a local file that cannot be read ─────────────────────────────
+
+    const string CannotBeRead = "cannot be read, so nothing in the script ran.";
+
+    // Refused before connecting, so no server is needed: any other script gets as far as failing to connect.
+    [Theory]
+    [InlineData("load data local infile '/nope' into table t", true)]
+    [InlineData("delete from t; LOAD XML LOW_PRIORITY LOCAL INFILE \"/nope\" INTO TABLE t", true)]
+    [InlineData("load data /* a */ concurrent -- b\n local infile _utf8mb4'/nope' into table t", true)]
+    [InlineData("/*!50100 load data local infile '/nope' into table t */", true)]
+    [InlineData("load data local infile '{folder}' into table t", true)]
+    [InlineData("select 'load data local infile \"/nope\"'", false)]
+    [InlineData("-- load data local infile '/nope'\nselect 1", false)]
+    [InlineData("load data infile '/nope' into table t", false)]
+    public async Task MySql_runs_nothing_of_a_script_with_a_local_file_that_cannot_be_read(string sql, bool refused)
+    {
+        var id = Add("mysql", "Server=127.0.0.1;Port=1;User=nobody;ConnectionTimeout=2;SslMode=VerifyCA;AllowLoadLocalInfile=true");
+
+        var result = await Run(id, sql.Replace("{folder}", folder.Replace("\\", "/")));
+
+        Assert.NotNull(result.Error);
+        Assert.Equal(refused, result.Error.Contains(CannotBeRead));
+    }
+
+    string Verified() => Add("mysql", $"{Env("PG_TEST_MYSQL")};SslMode=VerifyCA;SslCa={Env("PG_TEST_MYSQL_CA")};AllowLoadLocalInfile=true");
+
+    [ServerFact("PG_TEST_MYSQL_CA")]
+    public async Task MySql_stops_nothing_half_way_for_a_local_file_under_a_verified_certificate()
+    {
+        var id = Verified();
+        await Table(id);
+
+        var result = await Run(id, $"delete from {t} where id = 1; load data local infile '/nope' into table {t}; delete from {t}");
+
+        Assert.Equal($"The file '/nope' {CannotBeRead}", result.Error);
+        Assert.Equal(3, await Rows(id));
+    }
+
+    // The name is read as the server reads it, so a file that can be read is still loaded.
+    [ServerTheory("PG_TEST_MYSQL_CA")]
+    [InlineData("rows.csv", "rows.csv")]
+    [InlineData("it's.csv", @"it\'s.csv")]
+    [InlineData("it's.csv", "it''s.csv")]
+    public async Task MySql_loads_a_local_file_it_can_read(string name, string written)
+    {
+        var id = Verified();
+        await Table(id);
+        await File.WriteAllTextAsync(Path.Combine(folder, name), "4\n5\n");
+
+        var result = await Run(id, $"load data local infile '{folder.Replace("\\", "/")}/{written}' into table {t}");
+
+        Assert.Null(result.Error);
+        Assert.Equal(5, await Rows(id));
+    }
 }

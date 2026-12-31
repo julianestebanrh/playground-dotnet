@@ -208,6 +208,7 @@ public sealed partial class DbService(ProjectService projects)
         {
             timeout.CancelAfter(ConsoleLimit);
             cs = ForConsole(provider, cs);
+            if (provider == "mysql") RefuseUnreadableFiles(cs, sql);
             var (opened, reach) = await OpenForConsole(provider, cs, timeout.Token);
             await using var conn = opened;
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);

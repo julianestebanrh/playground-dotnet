@@ -194,6 +194,44 @@ public sealed partial class DbService
         }
     }
 
+    // Under a verified certificate the driver does send files. One it cannot read it sends as an empty one and the
+    // server goes on with the script, so every file a script names is opened before anything runs. No stored program
+    // and no prepared statement can load one, so each is written in the script.
+    static void RefuseUnreadableFiles(string cs, string sql)
+    {
+        if (!new MySqlConnectionStringBuilder(cs).AllowLoadLocalInfile) return;
+        // MySQL runs what is inside "/*!", although it looks like a comment.
+        var code = WithoutComments("mysql", sql.Replace("/*!", " ").Replace("/*M!", " "));
+        foreach (Match match in LoadLocalFile().Matches(code))
+        {
+            if (!match.Groups["file"].Success) continue;
+            var name = Unquoted(match.Groups["file"].Value);
+            try { File.OpenRead(name).Dispose(); }
+            catch (Exception) { throw new ApiException(400, $"The file '{name}' cannot be read, so nothing in the script ran."); }
+        }
+    }
+
+    // A string is matched whole, so that what it says is not taken for a statement.
+    [GeneratedRegex(@"'(?:\\.|[^'\\])*'|""(?:\\.|[^""\\])*""|`[^`]*`|\bload\s+(?:data|xml)\s+(?:(?:low_priority|concurrent)\s+)?local\s+infile\s+(?:_\w+\s*)?(?<file>'(?:\\.|''|[^'\\])*'|""(?:\\.|""""|[^""\\])*"")", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex LoadLocalFile();
+
+    // The name as the server reads it, which is what it asks the client for.
+    static string Unquoted(string literal)
+    {
+        var quote = literal[0].ToString();
+        return Regex.Replace(literal[1..^1], $@"\\(.)|{quote}{quote}", escape => escape.Groups[1].Value switch
+        {
+            "" => quote,
+            "0" => "\0",
+            "b" => "\b",
+            "n" => "\n",
+            "r" => "\r",
+            "t" => "\t",
+            "Z" => "\u001a",
+            var other => other,
+        }, RegexOptions.Singleline);
+    }
+
     // ───────────────────────────── connect ─────────────────────────────
 
     /// <summary>
