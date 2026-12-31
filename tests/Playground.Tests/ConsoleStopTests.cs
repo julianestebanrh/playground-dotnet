@@ -914,6 +914,32 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.Empty(kills.All);
     }
 
+    // The ending gives up just before the answer, on a run that already lost its connection.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_says_so_however_soon_the_ending_gives_up_on_a_cut_connection()
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        for (var i = 0; i < 12; i++)
+        {
+            var asked = 0;
+            using var proxy = new RelayProxy(host, port, swallows: said =>
+            {
+                // The first to ask which server this is, is the console itself; the others reach another one, slowly.
+                if (said.IndexOf("concat_ws"u8) < 0 || Interlocked.Increment(ref asked) == 1) return false;
+                Thread.Sleep(100);
+                AskedOfAnotherServer(said);
+                return false;
+            });
+            var cut = Task.Run(async () => { await Task.Delay(TimeSpan.FromSeconds(1.6)); proxy.CutTheFirst(); });
+
+            var (result, _) = await RunsThrough(proxy, "select repeat('x', 100000); select sleep(5)");
+            await cut;
+
+            Assert.Equal(StillRunning, result.Error);
+        }
+    }
+
     // The driver's own time limit, past the console's, must give up on the connection without a "kill" too.
     [ServerFact("PG_TEST_MYSQL")]
     public async Task MySql_sends_no_kill_when_the_drivers_time_limit_passes()

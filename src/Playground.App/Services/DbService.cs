@@ -194,7 +194,9 @@ public sealed partial class DbService(ProjectService projects)
         // wait for a run that could not be stopped: it goes on, and closes its connection once the server is done.
         var unanswered = new TaskCompletionSource<QueryResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var run = RunScript(provider, cs, sql, maxRows, sw, unanswered, ct);
-        return await await Task.WhenAny(run, unanswered.Task);
+        await Task.WhenAny(run, unanswered.Task);
+        // An answer given just before the run ended is the one that knows the script may still be running.
+        return await (unanswered.Task.IsCompleted ? unanswered.Task : run);
     }
 
     async Task<QueryResult> RunScript(string provider, string cs, string sql, int maxRows, Stopwatch sw,
