@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Playground.App.Services;
 using Xunit;
 
@@ -90,6 +91,38 @@ public sealed class ConsoleGapTests : IAsyncLifetime
         Assert.Equal(4001, shown.Length);
     }
 
+    // Npgsql makes the parts of a record itself, an interval into a TimeSpan that may be another value.
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData("select row(interval '-1 mon')", "(unreadable record value)")]
+    [InlineData("select row(1, row(interval '-1 year'))", "(unreadable record value)")]
+    [InlineData("select v from (values (interval '20000000 days')) v(d)", "(unreadable record value)")]
+    [InlineData("select row(interval '-infinity')", "(unreadable record value)")]
+    [InlineData("select array[row(interval '-1 mon')]", "(unreadable record[] value)")]
+    [InlineData("select array[[row(interval '300000000 hours')]]", "(unreadable record[] value)")]
+    [InlineData("select array(select row(interval '-13 mons 1 day'))", "(unreadable record[] value)")]
+    [InlineData("select row(1, 'a', time '10:00')", null)]
+    public async Task PostgreSql_never_shows_a_wrong_interval_inside_a_record(string select, string? shown)
+    {
+        var value = Shown(await Run(Add("postgres", Env("PG_TEST_POSTGRES")), select));
+
+        if (shown is null) Assert.StartsWith("{1,a,", value);
+        else Assert.Equal(shown, value);
+    }
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_never_shows_a_wrong_interval_of_a_domain_in_an_array()
+    {
+        var first = Add("postgres", Env("PG_TEST_POSTGRES"));
+        Assert.Null((await Run(first, $"create domain {t}_d as interval")).Error);
+        cleanup.Add((first, $"drop domain {t}_d"));
+        // Npgsql reads the types of a connection string once, so another one knows the new type.
+        var second = Add("postgres", Env("PG_TEST_POSTGRES") + $";Application Name={t}");
+
+        var value = Shown(await Run(second, $"select array['-1 mon'::{t}_d]"));
+
+        Assert.DoesNotContain("00:00:00}", value);
+    }
+
     // ───────────────────────────── SQL Server: a transaction left open half way ─────────────────────────────
 
     // However "exec" is written, a transaction its batch leaves open ends the script there, which has to be said.
@@ -99,6 +132,12 @@ public sealed class ConsoleGapTests : IAsyncLifetime
     [InlineData("declare @revoke int = 1; select @revoke exec('begin tran'); delete from {t}")]
     [InlineData("select $1exec('begin tran'); delete from {t}")]
     [InlineData("select 1 exec as#{t}; delete from {t}")]
+    [InlineData("select 1e1exec('begin tran'); delete from {t}")]
+    [InlineData("select 1.e1exec('begin tran'); delete from {t}")]
+    [InlineData("select $1.5exec('begin tran'); delete from {t}")]
+    [InlineData("select -$1exec('begin tran'); delete from {t}")]
+    [InlineData("select $-1exec('begin tran'); delete from {t}")]
+    [InlineData("select £1exec('begin tran'); delete from {t}")]
     public async Task SqlServer_says_so_however_exec_is_written(string script)
     {
         var id = Add("sqlserver", Env("PG_TEST_SQLSERVER"));
@@ -111,6 +150,16 @@ public sealed class ConsoleGapTests : IAsyncLifetime
         Assert.Contains("Transaction count", result.Error);
         Assert.Equal(3, await Rows(id));
     }
+
+    // A name that only ends in "exec" runs no other batch, so the open transaction goes unsaid, as before.
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("begin tran; select 1 as last_exec")]
+    [InlineData("begin tran; select 1 as LastExecute")]
+    [InlineData("begin tran; select 1 as a1exec, 2 as a$1exec, 3 as t#exec")]
+    [InlineData("declare @noexec int = 1; begin tran; select @noexec")]
+    [InlineData("set noexec off; begin tran; select 1")]
+    public async Task SqlServer_stays_quiet_for_a_name_that_ends_in_exec(string script)
+        => Assert.Null((await Run(Add("sqlserver", Env("PG_TEST_SQLSERVER")), script)).Error);
 
     // A trigger's own open transaction does not end the script: the statements after it run.
     [ServerTheory("PG_TEST_SQLSERVER")]
@@ -141,6 +190,15 @@ public sealed class ConsoleGapTests : IAsyncLifetime
     [InlineData("load data /* a */ concurrent -- b\n local infile _utf8mb4'/nope' into table t", true)]
     [InlineData("/*!50100 load data local infile '/nope' into table t */", true)]
     [InlineData("load data local infile '{folder}' into table t", true)]
+    [InlineData("load data local infile'/nope' into table t", true)]
+    [InlineData("load xml local infile\"/nope\" into table t", true)]
+    [InlineData("load /*!50100 data */ local infile '/nope' into table t", true)]
+    [InlineData("load data /*!50100 local */ infile '/nope' into table t", true)]
+    [InlineData("load data local /*! infile */ '/nope' into table t", true)]
+    [InlineData("load data /*M!100100 local */ infile/**/'/nope' into table t", true)]
+    [InlineData("load data /*+ x */ local infile '/nope' into table t", true)]
+    [InlineData("select '/*', '*/'; load data local infile '/nope' into table t", true)]
+    [InlineData("/* load data local infile '/nope' */ select 1", false)]
     [InlineData("select 'load data local infile \"/nope\"'", false)]
     [InlineData("-- load data local infile '/nope'\nselect 1", false)]
     [InlineData("load data infile '/nope' into table t", false)]
@@ -173,6 +231,7 @@ public sealed class ConsoleGapTests : IAsyncLifetime
     [InlineData("rows.csv", "rows.csv")]
     [InlineData("it's.csv", @"it\'s.csv")]
     [InlineData("it's.csv", "it''s.csv")]
+    [InlineData("a -- #b.csv", "a -- #b.csv")]
     public async Task MySql_loads_a_local_file_it_can_read(string name, string written)
     {
         var id = Verified();
@@ -183,5 +242,26 @@ public sealed class ConsoleGapTests : IAsyncLifetime
 
         Assert.Null(result.Error);
         Assert.Equal(5, await Rows(id));
+    }
+
+    // A named pipe is read once: whatever opens it ahead of the driver takes what is written to it.
+    [ServerFact("PG_TEST_MYSQL_CA")]
+    public async Task MySql_loads_from_a_named_pipe()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        var id = Verified();
+        await Table(id);
+        var pipe = Path.Combine(folder, "pipe");
+        using (var make = Process.Start("mkfifo", [pipe])) await make.WaitForExitAsync();
+        using var writer = Process.Start("/bin/sh", ["-c", $"printf '4\\n5\\n' > '{pipe}'"]);
+        try
+        {
+            // The check runs before the first wait of the run, which needs a thread of its own to be given up on.
+            var result = await Task.Run(() => Run(id, $"load data local infile '{pipe}' into table {t}")).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Null(result.Error);
+            Assert.Equal(5, await Rows(id));
+        }
+        finally { if (!writer.HasExited) writer.Kill(); }
     }
 }

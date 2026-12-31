@@ -3,6 +3,7 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
@@ -47,18 +48,22 @@ public sealed partial class DbService
     static bool RunsNoOtherBatch(string script)
     {
         var code = WithoutComments("sqlserver", script, codeOnly: true);
-        return StartsWithAStatement().IsMatch(code) && !Execute().IsMatch(code);
+        return StartsWithAStatement().IsMatch(code) && !Execute().IsMatch(Number().Replace(code, " "));
     }
 
     // A keyword, which "save#1" is not, a "(" or a label.
     [GeneratedRegex(@"^[\s;]*(?:\(|\w+:(?!:)|(?:alter|backup|begin|checkpoint|commit|create|dbcc|declare|delete|deny|drop|exec(?:ute)?(?=\s+as\b)|grant|if|insert|merge|print|raiserror|revert|revoke|rollback|save|select|set|truncate|update|use|waitfor|while|with)(?![\w#$@]))", RegexOptions.IgnoreCase)]
     private static partial Regex StartsWithAStatement();
 
-    // Not "execute as", which changes the user, nor the permission "execute". Nothing is asked of what comes before
-    // "exec", which money can touch ("$1exec"), and "@deny" is not "deny". Taken for one when it is not,
-    // the only cost is an error said for a transaction that was left open.
-    [GeneratedRegex(@"(?<!(?<![\w@#$])(?:grant|revoke|deny)\s+)exec(?:ute)?(?![\w#$@])(?!\s+as(?![\w#$@]))", RegexOptions.IgnoreCase)]
+    // Not "execute as", which changes the user, nor the permission "execute", which "@deny" does not grant, nor the end
+    // of a name ("last_exec", "a$exec").
+    [GeneratedRegex(@"(?<!(?<![\w@#$])(?:grant|revoke|deny)\s+)(?<![\w@#])(?<![\w@#]\$)exec(?:ute)?(?![\w#$@])(?!\s+as(?![\w#$@]))", RegexOptions.IgnoreCase)]
     private static partial Regex Execute();
+
+    // "$1exec" and "1e1exec" are a number and "exec": the number is taken out first. The digits of a name stay. Money
+    // has no exponent, so the "e" after it is not part of it.
+    [GeneratedRegex(@"(?<![\w@#])(?<![\w@#]\$)(?:\p{Sc}\s*[+-]?\s*(?:\d+(?:\.\d*)?|\.\d+)|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d*)?)", RegexOptions.IgnoreCase)]
+    private static partial Regex Number();
 
     // ───────────────────────────── PostgreSQL: copy to the client ─────────────────────────────
 
@@ -199,20 +204,37 @@ public sealed partial class DbService
     static void RefuseUnreadableFiles(string cs, string sql)
     {
         if (!new MySqlConnectionStringBuilder(cs).AllowLoadLocalInfile) return;
-        // MySQL runs what is inside "/*!", although it looks like a comment.
-        var code = WithoutComments("mysql", sql.Replace("/*!", " ").Replace("/*M!", " "));
+        var code = CommentOrString().Replace(sql, part => part.Groups["string"].Success ? part.Value : " ");
         foreach (Match match in LoadLocalFile().Matches(code))
         {
             if (!match.Groups["file"].Success) continue;
             var name = Unquoted(match.Groups["file"].Value);
-            try { File.OpenRead(name).Dispose(); }
-            catch (Exception) { throw new ApiException(400, $"The file '{name}' cannot be read, so nothing in the script ran."); }
+            if (!CanRead(name)) throw new ApiException(400, $"The file '{name}' cannot be read, so nothing in the script ran.");
         }
     }
 
+    // What "/*!" opens MySQL runs: only its marks go, the closing one too. Every other comment goes whole.
+    [GeneratedRegex(@"(?<string>'(?:\\.|[^'\\])*'|""(?:\\.|[^""\\])*""|`[^`]*`)|--(?=\s|$)[^\n]*|#[^\n]*|/\*M?!\d*|/\*.*?(?:\*/|$)|\*/", RegexOptions.Singleline)]
+    private static partial Regex CommentOrString();
+
     // A string is matched whole, so that what it says is not taken for a statement.
-    [GeneratedRegex(@"'(?:\\.|[^'\\])*'|""(?:\\.|[^""\\])*""|`[^`]*`|\bload\s+(?:data|xml)\s+(?:(?:low_priority|concurrent)\s+)?local\s+infile\s+(?:_\w+\s*)?(?<file>'(?:\\.|''|[^'\\])*'|""(?:\\.|""""|[^""\\])*"")", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    [GeneratedRegex(@"'(?:\\.|[^'\\])*'|""(?:\\.|[^""\\])*""|`[^`]*`|\bload\s+(?:data|xml)\s+(?:(?:low_priority|concurrent)\s+)?local\s+infile\s*(?:_\w+\s*)?(?<file>'(?:\\.|''|[^'\\])*'|""(?:\\.|""""|[^""\\])*"")", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex LoadLocalFile();
+
+    // On macOS it is asked and not opened: a named pipe opened here would take what is written to it. Windows keeps
+    // no pipes among its files.
+    static bool CanRead(string name)
+    {
+        if (name.Contains('\0')) return false;
+        if (OperatingSystem.IsMacOS()) return !Directory.Exists(name) && access(name, ReadAccess) == 0;
+        try { File.OpenRead(name).Dispose(); return true; }
+        catch (Exception) { return false; }
+    }
+
+    const int ReadAccess = 4;
+
+    [DllImport("libc")]
+    static extern int access([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int mode);
 
     // The name as the server reads it, which is what it asks the client for.
     static string Unquoted(string literal)
@@ -517,13 +539,19 @@ public sealed partial class DbService
         if (type == "interval") return Interval(reader.GetFieldValue<NpgsqlInterval>(i));
         if (type == "interval[]")
             return reader.GetFieldValue<NpgsqlInterval?[]>(i).Select(v => v is { } one ? Interval(one) : null).ToArray();
-        try { return reader.GetValue(i); }
+        object value;
+        try { value = reader.GetValue(i); }
         catch (Exception)
         {
             if (WithNulls(reader, i, type) is { } array) return array;
             throw;
         }
+        // Inside a record or another array, an interval is already the TimeSpan that may be another value.
+        return value is Array parts && HoldsTimeSpan(parts) ? throw new InvalidCastException() : value;
     }
+
+    static bool HoldsTimeSpan(Array array) =>
+        array.Cast<object?>().Any(part => part is TimeSpan || part is Array inner && HoldsTimeSpan(inner));
 
     // An array with a NULL among its values is only read as one of nullable values, asked for by name.
     // "ArrayNullabilityMode" would do it for all of them, but then Npgsql 10 reads no array of timestamps.
