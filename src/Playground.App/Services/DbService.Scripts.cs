@@ -62,7 +62,7 @@ public sealed partial class DbService
 
     // "$1exec" and "1e1exec" are a number and "exec": the number is taken out first. The digits of a name stay. Money
     // has no exponent, so the "e" after it is not part of it.
-    [GeneratedRegex(@"(?<![\w@#])(?<![\w@#]\$)(?:\p{Sc}\s*[+-]?\s*(?:\d+(?:\.\d*)?|\.\d+)|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d*)?)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?:(?:[\p{Sc}-[$]]|(?<![\w@#]\$?)\$)\s*[+-]?\s*(?:\d+(?:\.\d*)?|\.\d+)|(?<![\w@#])(?<![\w@#]\$)(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d*)?)", RegexOptions.IgnoreCase)]
     private static partial Regex Number();
 
     // ───────────────────────────── PostgreSQL: copy to the client ─────────────────────────────
@@ -204,30 +204,60 @@ public sealed partial class DbService
     static void RefuseUnreadableFiles(string cs, string sql)
     {
         if (!new MySqlConnectionStringBuilder(cs).AllowLoadLocalInfile) return;
-        var code = CommentOrString().Replace(sql, part => part.Groups["string"].Success ? part.Value : " ");
-        foreach (Match match in LoadLocalFile().Matches(code))
-        {
-            if (!match.Groups["file"].Success) continue;
-            var name = Unquoted(match.Groups["file"].Value);
-            if (!CanRead(name)) throw new ApiException(400, $"The file '{name}' cannot be read, so nothing in the script ran.");
-        }
+        // A version comment for a later server is skipped whole, and which server this is is not known yet.
+        foreach (var runs in (bool[])[true, false])
+            foreach (Match match in LoadLocalFile().Matches(WithoutMySqlComments(sql, runs)))
+            {
+                if (!match.Groups["file"].Success) continue;
+                var name = Unquoted(match.Groups["file"].Value);
+                if (!CanRead(name)) throw new ApiException(400, $"The file '{name}' cannot be read, so nothing in the script ran.");
+            }
     }
 
-    // What "/*!" opens MySQL runs: only its marks go, the closing one too. Every other comment goes whole.
-    [GeneratedRegex(@"(?<string>'(?:\\.|[^'\\])*'|""(?:\\.|[^""\\])*""|`[^`]*`)|--(?=\s|$)[^\n]*|#[^\n]*|/\*M?!\d*|/\*.*?(?:\*/|$)|\*/", RegexOptions.Singleline)]
+    // With <paramref name="runs"/>, what "/*!" opens is SQL, and only its marks are blanks.
+    static string WithoutMySqlComments(string sql, bool runs)
+    {
+        var code = new StringBuilder(sql.Length);
+        var (at, open) = (0, false);
+        while (CommentOrString().Match(sql, at) is { Success: true } part)
+        {
+            // Outside of "/*!", it is a "*" with a comment or a "/" after it.
+            if (part.Value == "*/" && !open)
+            {
+                code.Append(sql, at, part.Index + 1 - at);
+                at = part.Index + 1;
+                continue;
+            }
+            code.Append(sql, at, part.Index - at).Append(part.Groups["string"].Success ? part.Value : " ");
+            at = part.Index + part.Length;
+            if (part.Value == "*/") open = false;
+            if (!part.Groups["opens"].Success) continue;
+            if (runs) open = true;
+            else at = sql.IndexOf("*/", at, StringComparison.Ordinal) is var end and >= 0 ? end + 2 : sql.Length;
+        }
+        return code.Append(sql, at, sql.Length - at).ToString();
+    }
+
+    [GeneratedRegex(@"(?<string>'(?:\\.|[^'\\])*'|""(?:\\.|[^""\\])*""|`[^`]*`)|--(?=[\x00-\x20]|$)[^\n]*|#[^\n]*|(?<opens>/\*M?!\d*)|/\*.*?(?:\*/|$)|\*/", RegexOptions.Singleline)]
     private static partial Regex CommentOrString();
 
     // A string is matched whole, so that what it says is not taken for a statement.
     [GeneratedRegex(@"'(?:\\.|[^'\\])*'|""(?:\\.|[^""\\])*""|`[^`]*`|\bload\s+(?:data|xml)\s+(?:(?:low_priority|concurrent)\s+)?local\s+infile\s*(?:_\w+\s*)?(?<file>'(?:\\.|''|[^'\\])*'|""(?:\\.|""""|[^""\\])*"")", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex LoadLocalFile();
 
-    // On macOS it is asked and not opened: a named pipe opened here would take what is written to it. Windows keeps
-    // no pipes among its files.
+    // A named pipe holds nothing until it is opened, and whatever opens it here takes what is written to it. So on
+    // macOS what holds nothing is only asked about. A file with something in it is opened, which also tells of a
+    // folder that is kept private. Windows keeps no pipes among its files.
     static bool CanRead(string name)
     {
         if (name.Contains('\0')) return false;
-        if (OperatingSystem.IsMacOS()) return !Directory.Exists(name) && access(name, ReadAccess) == 0;
-        try { File.OpenRead(name).Dispose(); return true; }
+        try
+        {
+            if (OperatingSystem.IsMacOS() && !Directory.Exists(name) && access(name, ReadAccess) == 0
+                && ((FileInfo)(File.ResolveLinkTarget(name, returnFinalTarget: true) ?? new FileInfo(name))).Length == 0) return true;
+            File.OpenRead(name).Dispose();
+            return true;
+        }
         catch (Exception) { return false; }
     }
 
@@ -550,8 +580,13 @@ public sealed partial class DbService
         return value is Array parts && HoldsTimeSpan(parts) ? throw new InvalidCastException() : value;
     }
 
-    static bool HoldsTimeSpan(Array array) =>
-        array.Cast<object?>().Any(part => part is TimeSpan || part is Array inner && HoldsTimeSpan(inner));
+    static bool HoldsTimeSpan(Array array)
+    {
+        // Values say by their type what they are: a long "bytea" is not walked, nor a long array of numbers.
+        var type = array.GetType().GetElementType()!;
+        if (type.IsValueType) return array.Length > 0 && (Nullable.GetUnderlyingType(type) ?? type) == typeof(TimeSpan);
+        return array.Cast<object?>().Any(part => part is TimeSpan || part is Array inner && HoldsTimeSpan(inner));
+    }
 
     // An array with a NULL among its values is only read as one of nullable values, asked for by name.
     // "ArrayNullabilityMode" would do it for all of them, but then Npgsql 10 reads no array of timestamps.

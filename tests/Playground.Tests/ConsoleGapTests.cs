@@ -123,6 +123,19 @@ public sealed class ConsoleGapTests : IAsyncLifetime
         Assert.DoesNotContain("00:00:00}", value);
     }
 
+    // Only what may hold an interval is looked into: a long "bytea" is not walked byte by byte.
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_reads_long_values_without_copying_them_over_and_over()
+    {
+        var id = Add("postgres", Env("PG_TEST_POSTGRES"));
+        var before = GC.GetTotalAllocatedBytes(true);
+
+        var result = await Run(id, "select decode(repeat('ab', 1000000), 'hex') from generate_series(1, 100)");
+
+        Assert.Null(result.Error);
+        Assert.InRange(GC.GetTotalAllocatedBytes(true) - before, 0, 1_000_000_000);
+    }
+
     // ───────────────────────────── SQL Server: a transaction left open half way ─────────────────────────────
 
     // However "exec" is written, a transaction its batch leaves open ends the script there, which has to be said.
@@ -138,6 +151,9 @@ public sealed class ConsoleGapTests : IAsyncLifetime
     [InlineData("select -$1exec('begin tran'); delete from {t}")]
     [InlineData("select $-1exec('begin tran'); delete from {t}")]
     [InlineData("select £1exec('begin tran'); delete from {t}")]
+    [InlineData("select£1exec('begin tran'); delete from {t}")]
+    [InlineData("select€12exec('begin tran'); delete from {t}")]
+    [InlineData("select£.5exec('begin tran'); delete from {t}")]
     public async Task SqlServer_says_so_however_exec_is_written(string script)
     {
         var id = Add("sqlserver", Env("PG_TEST_SQLSERVER"));
@@ -198,6 +214,12 @@ public sealed class ConsoleGapTests : IAsyncLifetime
     [InlineData("load data /*M!100100 local */ infile/**/'/nope' into table t", true)]
     [InlineData("load data /*+ x */ local infile '/nope' into table t", true)]
     [InlineData("select '/*', '*/'; load data local infile '/nope' into table t", true)]
+    [InlineData("select 2*/* it's */3; load data local infile '/nope' into table t", true)]
+    [InlineData("select 2*/* a \" b */3; load data local infile '/nope' into table t", true)]
+    [InlineData("/*! select 2 */*3; load data local infile '/nope' into table t", true)]
+    [InlineData("/*!99999 it's */ load data local infile '/nope' into table t", true)]
+    [InlineData("select 1 --\u0001'\n; load data local infile '/nope' into table t", true)]
+    [InlineData("select 2*/* load data local infile '/nope' into table t */3", false)]
     [InlineData("/* load data local infile '/nope' */ select 1", false)]
     [InlineData("select 'load data local infile \"/nope\"'", false)]
     [InlineData("-- load data local infile '/nope'\nselect 1", false)]
@@ -245,8 +267,10 @@ public sealed class ConsoleGapTests : IAsyncLifetime
     }
 
     // A named pipe is read once: whatever opens it ahead of the driver takes what is written to it.
-    [ServerFact("PG_TEST_MYSQL_CA")]
-    public async Task MySql_loads_from_a_named_pipe()
+    [ServerTheory("PG_TEST_MYSQL_CA")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MySql_loads_from_a_named_pipe(bool throughALink)
     {
         if (!OperatingSystem.IsMacOS()) return;
         var id = Verified();
@@ -254,6 +278,7 @@ public sealed class ConsoleGapTests : IAsyncLifetime
         var pipe = Path.Combine(folder, "pipe");
         using (var make = Process.Start("mkfifo", [pipe])) await make.WaitForExitAsync();
         using var writer = Process.Start("/bin/sh", ["-c", $"printf '4\\n5\\n' > '{pipe}'"]);
+        if (throughALink) pipe = File.CreateSymbolicLink(pipe + "-link", pipe).FullName;
         try
         {
             // The check runs before the first wait of the run, which needs a thread of its own to be given up on.
