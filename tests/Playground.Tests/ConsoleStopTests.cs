@@ -1346,6 +1346,122 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.Equal("Its session could not be safely ended, so the query may still be running on the server.", result.Notice);
         Assert.Empty(kills.All);
     }
+
+    // ── MySQL's schema behind the same proxies ──
+
+    const string Tables = "information_schema.tables";
+    const string Keys = "key_column_usage";
+
+    // Makes one of the schema's statements slow, in place so that its packet keeps its length.
+    static void Slow(Span<byte> said, string statement)
+    {
+        if (said.IndexOf(Encoding.ASCII.GetBytes(statement)) < 0) return;
+        var column = statement == Tables ? "table_type"u8 : "column_name"u8;
+        var slow = said.Slice(said.IndexOf(column), column.Length);
+        slow.Fill((byte)' ');
+        "sleep(9)"u8.CopyTo(slow);
+    }
+
+    /// <summary>How many sessions are in a slowed statement of the schema.</summary>
+    static async Task<long> ReadingTheSchema()
+    {
+        await using var conn = await Victim();
+        return Convert.ToInt64(await Scalar(conn,
+            "select count(*) from information_schema.processlist where info like 'select table%sleep(9)%information_schema%'"));
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_schema_lists_tables_columns_and_keys()
+    {
+        var id = await Server("mysql");
+
+        var table = Assert.Single(await db.SchemaAsync(id, CancellationToken.None), found => found.Name == t);
+
+        var column = Assert.Single(table.Columns);
+        Assert.Equal(("id", true), (column.Name, column.Pk));
+    }
+
+    // The page was left while the schema was still being read.
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(Tables)]
+    [InlineData(Keys)]
+    public async Task MySql_schema_given_up_on_ends_its_own_session(string statement)
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        await using var victim = await Victim();
+        var number = victim.ServerThread;
+        var kills = new Kills();
+        using var proxy = new RelayProxy(host, port, bytes => Renumber(bytes.Span, number),
+            swallows: said => { kills.Hear(said); Slow(said, statement); return false; });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy)).Id;
+        using var givenUp = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var untouched = Sleep(victim, 5);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.SchemaAsync(proxied, givenUp.Token));
+        db.Remove(proxied);
+
+        Assert.True(proxy.Changed, "The schema was not given the other session's number.");
+        Assert.Equal(0, await untouched);
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        Assert.Equal(0, await ReadingTheSchema());
+        Assert.DoesNotContain(kills.All, kill => kill.Contains($" {number}"));
+        Assert.StartsWith("kill ", Assert.Single(kills.All));
+    }
+
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(Tables)]
+    [InlineData(Keys)]
+    public async Task MySql_schema_ends_its_own_session_past_the_drivers_time_limit(string statement)
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        await using var victim = await Victim();
+        var number = victim.ServerThread;
+        var kills = new Kills();
+        using var proxy = new RelayProxy(host, port, bytes => Renumber(bytes.Span, number),
+            swallows: said => { kills.Hear(said); Slow(said, statement); return false; });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy) + ";Default Command Timeout=2").Id;
+        var untouched = Sleep(victim, 5);
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => db.SchemaAsync(proxied, CancellationToken.None));
+        db.Remove(proxied);
+
+        Assert.Equal(Unanswered, error.Message);
+        Assert.Equal(0, await untouched);
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        Assert.Equal(0, await ReadingTheSchema());
+        Assert.DoesNotContain(kills.All, kill => kill.Contains($" {number}"));
+        Assert.StartsWith("kill ", Assert.Single(kills.All));
+    }
+
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(Tables)]
+    [InlineData(Keys)]
+    public async Task MySql_schema_sends_no_kill_and_says_so_when_its_session_cannot_be_proven(string statement)
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        var asked = 0;
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            Slow(said, statement);
+            // The first to ask which server this is, is the schema itself.
+            if (said.IndexOf("concat_ws"u8) >= 0 && Interlocked.Increment(ref asked) > 1) AskedOfAnotherServer(said);
+            return false;
+        });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy) + ";Default Command Timeout=2").Id;
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => db.SchemaAsync(proxied, CancellationToken.None));
+        db.Remove(proxied);
+
+        Assert.Equal(Unended, error.Message);
+        // A driver sends its cancel some seconds after giving up.
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        Assert.Empty(kills.All);
+    }
 }
 
 public sealed class ServerTheoryAttribute : TheoryAttribute

@@ -339,20 +339,25 @@ public sealed partial class DbService(ProjectService projects)
 
     // ───────────────────────────── schema ─────────────────────────────
 
-    public async Task<List<TableInfo>> SchemaAsync(string id, CancellationToken ct)
+    public Task<List<TableInfo>> SchemaAsync(string id, CancellationToken ct)
     {
         var (provider, cs) = Resolve(id);
-        await using var conn = Create(provider, cs);
-        await conn.OpenAsync(ct);
+        return OnConnection(provider, cs, ConsoleLimit, (conn, driver) => ReadSchema(provider, conn, driver, ct), ct);
+    }
+
+    // The driver's token is not the one that stops the read, which is asked before each statement.
+    static async Task<List<TableInfo>> ReadSchema(string provider, DbConnection conn, CancellationToken driver, CancellationToken ct)
+    {
         var tables = new Dictionary<string, TableInfo>();
 
         async Task<List<object?[]>> Run(string sql)
         {
+            ct.ThrowIfCancellationRequested();
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = sql;
-            await using var r = await cmd.ExecuteReaderAsync(ct);
+            await using var r = await cmd.ExecuteReaderAsync(driver);
             var rows = new List<object?[]>();
-            while (await r.ReadAsync(ct))
+            while (await r.ReadAsync(driver))
             {
                 var row = new object?[r.FieldCount];
                 r.GetValues(row!);
@@ -407,7 +412,8 @@ public sealed partial class DbService(ProjectService projects)
                     if (i >= 0) ti.Columns[i] = ti.Columns[i] with { Pk = true };
                 }
         }
-        catch { /* primary keys are a nicety */ }
+        // Primary keys are a nicety. A MySQL statement stopped or out of time closes its connection: that is no nicety.
+        catch when (provider != "mysql" || conn.State == ConnectionState.Open) { }
 
         return tables.Values.ToList();
     }
