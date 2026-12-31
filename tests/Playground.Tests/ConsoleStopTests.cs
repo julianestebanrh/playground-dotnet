@@ -431,6 +431,8 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     {
         var (id, _, proxy) = Stallable();
         using var _ = proxy;
+        // Logged in already, so that the stall falls on the script and not on a slow login.
+        Assert.Null((await Run(id, "select 1")).Error);
         db.ConsoleLimit = givesUp ? TimeSpan.FromSeconds(60) : TimeSpan.FromSeconds(1);
         using var givenUp = new CancellationTokenSource();
 
