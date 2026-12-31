@@ -1605,6 +1605,26 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         await Task.Delay(TimeSpan.FromSeconds(8));
         Assert.Empty(kills.All);
     }
+
+    // Stuck before its session is named: there is nothing to end, and no "kill" is sent.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_connection_test_sends_no_kill_when_the_server_hangs_before_naming_the_session()
+    {
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            return said.IndexOf("connection_id"u8) >= 0;
+        });
+
+        var test = await db.TestRawAsync("mysql", Through("mysql", proxy), CancellationToken.None);
+
+        Assert.Equal((false, Unanswered), (test.Ok, test.Error));
+        // A driver sends its cancel some seconds after giving up.
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        Assert.Empty(kills.All);
+    }
 }
 
 public sealed class ServerTheoryAttribute : TheoryAttribute
