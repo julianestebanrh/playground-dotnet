@@ -222,12 +222,8 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
         var config = requestedConfig ?? info.Config;
         if (config is not ("Release" or "Debug")) config = "Release";
         var sdk = await sdks.RequireForProjectAsync(info.Sdk, dir);
-        var env = new Dictionary<string, string?>
-        {
-            ["DOTNET_ROOT"] = sdk.Root,
-            ["DOTNET_MULTILEVEL_LOOKUP"] = "0",
-            ["DOTNET_gcServer"] = "0",
-        };
+        var env = sdk.PinnedEnv();
+        env["DOTNET_gcServer"] = "0";
         var asm = Regex.Replace(project, @"[^A-Za-z0-9_]", "_");
         if (char.IsDigit(asm[0])) asm = "P" + asm;
         return new Plan(project, info, dir, config, sdk, env, Path.Combine(dir, ".pg", "bin", config, asm + ".dll"));

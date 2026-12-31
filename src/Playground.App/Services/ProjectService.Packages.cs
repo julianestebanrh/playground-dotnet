@@ -51,7 +51,7 @@ public sealed partial class ProjectService
                 EnsureKit(dir);
 
                 // Validate right away so a typo or an incompatible package never leaves the project broken.
-                var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
+                var env = sdk.PinnedEnv();
                 BeforeRestore?.Invoke();
                 var sw = Stopwatch.StartNew();
                 var (code, output) = await Proc.Capture(sdk.Dotnet, RestoreArgs(dir), dir, env, TimeSpan.FromMinutes(3), ct);
@@ -95,7 +95,7 @@ public sealed partial class ProjectService
     {
         lock (projectFiles) // no save or removal can land between the comparison and the write
         {
-            if (File.ReadAllBytes(source).AsSpan().SequenceEqual(written)) File.WriteAllBytes(source, before);
+            if (File.ReadAllBytes(source).AsSpan().SequenceEqual(written)) Replace(source, temp => File.WriteAllBytes(temp, before));
             else if (Packages(name).Any(p => p.Id.Equals(tried.Id, StringComparison.OrdinalIgnoreCase) && p.Version == tried.Version))
             {
                 if (previous is null) RemovePackage(name, tried.Id);

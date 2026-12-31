@@ -7,7 +7,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 hooks="$(cd "$root" && cd "$(git rev-parse --git-common-dir)" && pwd)/hooks"
 mkdir -p "$hooks"
 status=0
-for name in pre-commit pre-push; do # a hook of your own keeps only itself from being installed
+for name in pre-commit pre-push; do # a hook this script did not write is left alone, the other is still installed
   target="$hooks/$name"
   if [ -e "$target" ] && ! grep -q "scripts/install-hooks.sh" "$target"; then
     echo "✘ $target already exists and was not installed by this script; merge them by hand." >&2

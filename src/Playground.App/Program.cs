@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Drawing;
-using System.Text.Json;
 using Photino.NET;
 using Playground.App.Api;
 using Playground.App.Core;
@@ -111,6 +110,9 @@ internal static class Program
             foreach (var c in Net.Json.Converters) o.SerializerOptions.Converters.Add(c);
         });
 
+        // A request the framework cannot read is thrown to the handler below; by default it answers without a body.
+        builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
+
         builder.Services.AddSingleton<SdkService>();
         builder.Services.AddSingleton<NuGetService>();
         builder.Services.AddSingleton<ProjectService>();
@@ -130,6 +132,11 @@ internal static class Program
             catch (ApiException ex) when (!ctx.Response.HasStarted)
             {
                 ctx.Response.StatusCode = ex.Status;
+                await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
+            }
+            catch (BadHttpRequestException ex) when (!ctx.Response.HasStarted)
+            {
+                ctx.Response.StatusCode = ex.StatusCode;
                 await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
             }
             catch (Exception ex) when (!ctx.Response.HasStarted && ctx.Request.Path.StartsWithSegments("/api"))

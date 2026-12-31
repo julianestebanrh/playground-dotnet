@@ -115,6 +115,29 @@ public class CodeServiceTests : IAsyncLifetime
         Assert.All(r.Signatures, s => Assert.Equal(2, s.Params.Count));
     }
 
+    [SdkFact(SdkNeed.Any)]
+    public async Task Signature_help_gives_the_xml_docs_of_the_method_and_its_parameters_on_one_line()
+    {
+        var call = "C.Add(1, ";
+        var text = call + """
+            2);
+            class C
+            {
+                /// <summary>
+                /// Adds two
+                /// numbers.
+                /// </summary>
+                /// <param name="a">The
+                /// first one.</param>
+                public static int Add(int a, int b) => a + b;
+            }
+            """;
+        var r = await code.SignatureAsync(name, "Program.cs", text, call.Length, CancellationToken.None);
+        var sig = Assert.Single(r!.Signatures);
+        Assert.Equal("Adds two numbers.", sig.Doc);
+        Assert.Equal(["The first one.", null], sig.Params.Select(p => p.Doc));
+    }
+
     [SdkTheory(SdkNeed.Any)]
     [InlineData("Math.Max(1, ", "int Max(int val1, int val2)")]
     [InlineData("Math.Max(1.5, ", "double Max(double val1, double val2)")]

@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -134,26 +136,19 @@ public sealed partial class CodeService
         return new SignatureDto(label, Summary(m), ps);
     }
 
-    static string? Summary(ISymbol s)
-    {
-        var xml = s.GetDocumentationCommentXml();
-        if (string.IsNullOrWhiteSpace(xml)) return null;
-        try
-        {
-            var el = System.Xml.Linq.XDocument.Parse("<r>" + xml + "</r>").Descendants("summary").FirstOrDefault();
-            return el is null ? null : System.Text.RegularExpressions.Regex.Replace(el.Value, @"\s+", " ").Trim();
-        }
-        catch { return null; }
-    }
+    static string? Summary(ISymbol s) => DocText(s, "summary", _ => true);
 
-    static string? ParamDoc(ISymbol s, string name)
+    static string? ParamDoc(ISymbol s, string name) => DocText(s, "param", p => (string?)p.Attribute("name") == name);
+
+    /// <summary>The text, on one line, of the first matching element of the symbol's XML documentation.</summary>
+    static string? DocText(ISymbol s, string tag, Func<XElement, bool> match)
     {
         var xml = s.GetDocumentationCommentXml();
         if (string.IsNullOrWhiteSpace(xml)) return null;
         try
         {
-            var el = System.Xml.Linq.XDocument.Parse("<r>" + xml + "</r>").Descendants("param").FirstOrDefault(p => (string?)p.Attribute("name") == name);
-            return el is null ? null : System.Text.RegularExpressions.Regex.Replace(el.Value, @"\s+", " ").Trim();
+            var el = XDocument.Parse("<r>" + xml + "</r>").Descendants(tag).FirstOrDefault(match);
+            return el is null ? null : Regex.Replace(el.Value, @"\s+", " ").Trim();
         }
         catch { return null; }
     }

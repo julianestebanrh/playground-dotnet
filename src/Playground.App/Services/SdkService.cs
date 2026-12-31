@@ -4,7 +4,11 @@ using Playground.App.Core;
 
 namespace Playground.App.Services;
 
-public sealed record SdkInfo(string Version, int Major, string Channel, string Root, string Dotnet, bool Managed, bool Preview, bool Lts);
+public sealed record SdkInfo(string Version, int Major, string Channel, string Root, string Dotnet, bool Managed, bool Preview, bool Lts)
+{
+    /// <summary>The variables that keep <see cref="Dotnet"/> on its own SDKs and runtimes. A new copy each time: callers add to it.</summary>
+    internal Dictionary<string, string?> PinnedEnv() => new() { ["DOTNET_ROOT"] = Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
+}
 
 public sealed record ChannelInfo(string Channel, string LatestSdk, string LatestRuntime, string Support, string ReleaseType, string? Eol, bool Installed);
 

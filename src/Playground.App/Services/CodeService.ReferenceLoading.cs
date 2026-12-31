@@ -86,7 +86,7 @@ public sealed partial class CodeService
         try
         {
             projects.EnsureKit(dir);
-            var env = new Dictionary<string, string?> { ["DOTNET_ROOT"] = sdk.Root, ["DOTNET_MULTILEVEL_LOOKUP"] = "0" };
+            var env = sdk.PinnedEnv();
 
             // A cancelled process only returns a failing exit code, so the token is checked on both sides of it.
             async Task<(int Code, string Output)> Dotnet(string[] args, TimeSpan timeout)

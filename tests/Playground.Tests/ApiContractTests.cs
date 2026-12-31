@@ -132,6 +132,22 @@ public sealed class ApiContractTests : IAsyncLifetime
         Assert.Equal((status, error), await Failure(response));
     }
 
+    // The framework refuses these before the route runs; the words are its own, so only their subject is pinned.
+    [Theory]
+    [InlineData("DELETE", "/api/projects/nope/file", null, 400, "path")]
+    [InlineData("GET", "/api/projects/nope/file", null, 400, "path")]
+    [InlineData("GET", "/api/db/schema", null, 400, "id")]
+    [InlineData("POST", "/api/projects", null, 400, "body")]
+    [InlineData("POST", "/api/projects", "{", 400, "JSON")]
+    [InlineData("PUT", "/api/prefs", "[]", 400, "JSON")]
+    public async Task A_request_that_cannot_be_read_answers_its_status_and_an_error(string method, string path, string? body, int status, string about)
+    {
+        using var response = await Send(method, path, body);
+        var (answered, error) = await Failure(response);
+        Assert.Equal(status, answered);
+        Assert.Contains(about, error, StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public async Task A_conflict_answers_409_and_an_error()
     {

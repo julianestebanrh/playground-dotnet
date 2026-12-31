@@ -501,8 +501,34 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
             NewLineChars = current.Contains("\r\n") ? "\r\n" : "\n",
             Indent = true, // what XDocument.Save(path) did: only elements without whitespace of their own are indented
         };
-        using var writer = XmlWriter.Create(path, settings);
-        doc.Save(writer);
+        Replace(path, temp =>
+        {
+            using var writer = XmlWriter.Create(temp, settings);
+            doc.Save(writer);
+        });
+    }
+
+    /// <summary>
+    /// Writes a copy in .pg/ and renames it over the file, so that a write cut short leaves the old contents whole.
+    /// The file keeps its mode. It is written in place instead when it is a link, which only the system knows for
+    /// sure how to follow, or when the system refuses the rename.
+    /// </summary>
+    internal static void Replace(string path, Action<string> write)
+    {
+        if (new FileInfo(path).LinkTarget is not null) { write(path); return; }
+        // Writes nothing: a file that could not be written over in place is refused here, not renamed away.
+        new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete).Dispose();
+        var pg = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(path)!, ".pg")).FullName;
+        var temp = Path.Combine(pg, $"{Path.GetFileName(path)}.{Environment.ProcessId}.tmp");
+        try
+        {
+            write(temp);
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, File.GetUnixFileMode(path));
+            // Only the rename falls back: a copy that could not be written must leave the file alone.
+            try { File.Move(temp, path, overwrite: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { write(path); }
+        }
+        finally { File.Delete(temp); }
     }
 
     /// <summary>Leaves a reference without a version, single-file or csproj.</summary>

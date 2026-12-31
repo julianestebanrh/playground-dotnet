@@ -141,6 +141,119 @@ public sealed class AddPackageTests : IDisposable
         Assert.StartsWith("<?xml", System.Text.Encoding.UTF8.GetString(bytes.AsSpan(3)));
     }
 
+    [UnixFact("a file that is open there cannot always be renamed over")]
+    public async Task Changing_packages_replaces_the_project_file_and_never_writes_over_it()
+    {
+        var (name, file) = await New("hello");
+        var before = File.ReadAllText(file);
+        using var old = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+
+        projects.SetPackage(name, Id, "2.14.1");
+
+        Assert.Equal(before, old.ReadToEnd()); // what was there stays whole until the new file takes its place
+        Assert.Contains(Id, File.ReadAllText(file));
+        Assert.Empty(Directory.GetFiles(projects.Dir(name), "*.tmp", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task A_write_cut_short_leaves_the_project_file_whole()
+    {
+        var (name, file) = await New("hello");
+        var before = File.ReadAllText(file);
+        var written = "";
+
+        Assert.Throws<IOException>(() => ProjectService.Replace(file, copy =>
+        {
+            written = copy;
+            File.WriteAllText(copy, "<Proj");
+            throw new IOException("The disk is full.");
+        }));
+
+        Assert.Equal(before, File.ReadAllText(file));
+        Assert.False(File.Exists(written));
+        // Out of sight of the file list, export and duplicate, which all skip .pg/.
+        Assert.Equal(Path.Combine(projects.Dir(name), ".pg"), Path.GetDirectoryName(written));
+    }
+
+    [UnixFact("it has folder modes of its own")]
+    public async Task A_project_folder_that_refuses_a_rename_is_still_changed()
+    {
+        if (OperatingSystem.IsWindows()) return; // as above
+        var (name, file) = await New("hello");
+        var dir = projects.Dir(name);
+        projects.EnsureKit(dir);
+        var mode = File.GetUnixFileMode(dir);
+        File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            projects.SetPackage(name, Id, "2.14.1");
+            Assert.Contains(Id, File.ReadAllText(file));
+        }
+        finally { File.SetUnixFileMode(dir, mode); }
+    }
+
+    [UnixFact("it has links of its own")]
+    public async Task A_relative_link_in_a_linked_project_folder_is_followed_the_way_the_system_follows_it()
+    {
+        var (name, file) = await New("hello");
+        var dir = projects.Dir(name);
+        var repo = Directory.CreateTempSubdirectory("linked-repo-").FullName;
+        var real = Path.Combine(repo, "shared.xml");
+        File.Move(file, real);
+        Directory.Move(dir, Path.Combine(repo, "proj"));
+        Directory.CreateSymbolicLink(dir, Path.Combine(repo, "proj"));
+        File.CreateSymbolicLink(file, "../shared.xml");
+        var unrelated = Path.Combine(Path.GetDirectoryName(dir)!, "shared.xml"); // what "../shared.xml" reads as on paper
+        File.WriteAllText(unrelated, "unrelated");
+        try
+        {
+            projects.SetPackage(name, Id, "2.14.1");
+
+            Assert.Equal("unrelated", File.ReadAllText(unrelated));
+            Assert.Contains(Id, File.ReadAllText(real));
+        }
+        finally
+        {
+            File.Delete(unrelated);
+            Directory.Delete(dir); // the link only
+            Directory.Move(Path.Combine(repo, "proj"), dir); // where the cleanup of the test looks for it
+            Directory.Delete(repo, recursive: true);
+        }
+    }
+
+    [UnixFact("it has file modes and links of its own")]
+    public async Task Changing_packages_keeps_the_mode_of_the_project_file_and_a_link_to_it()
+    {
+        if (OperatingSystem.IsWindows()) return; // the attribute already skips it; this is for the platform analyzer
+        var (name, file) = await New("hello");
+        var target = Path.Combine(projects.Dir(name), "linked.props");
+        File.Move(file, target);
+        File.CreateSymbolicLink(file, target);
+        const UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupWrite;
+        File.SetUnixFileMode(target, mode);
+
+        projects.SetPackage(name, Id, "2.14.1");
+
+        Assert.Equal(target, new FileInfo(file).LinkTarget);
+        Assert.Contains(Id, File.ReadAllText(target));
+        Assert.Equal(mode, File.GetUnixFileMode(target));
+    }
+
+    [UnixFact("it has file modes of its own")]
+    public async Task A_read_only_project_file_is_refused_and_left_as_it_was()
+    {
+        if (OperatingSystem.IsWindows()) return; // as above
+        var (name, file) = await New("hello");
+        var before = File.ReadAllText(file);
+        File.SetUnixFileMode(file, UnixFileMode.UserRead);
+        try
+        {
+            Assert.Throws<UnauthorizedAccessException>(() => projects.SetPackage(name, Id, "2.14.1"));
+            Assert.Equal(before, File.ReadAllText(file));
+        }
+        finally { File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+    }
+
     [Theory] // NuGet reads a version as a minimum: when it does not exist, it installs the next one up
     [InlineData("hello")]
     [InlineData("single")]
