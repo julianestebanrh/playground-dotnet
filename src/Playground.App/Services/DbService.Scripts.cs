@@ -246,15 +246,17 @@ public sealed partial class DbService
     private static partial Regex LoadLocalFile();
 
     // A named pipe holds nothing until it is opened, and whatever opens it here takes what is written to it. So on
-    // macOS what holds nothing is only asked about. A file with something in it is opened, which also tells of a
-    // folder that is kept private. Windows keeps no pipes among its files.
+    // macOS what holds nothing, or is a link, is only asked about. A file with something in it is opened, which also
+    // tells of a folder that is kept private. Windows keeps no pipes among its files.
     static bool CanRead(string name)
     {
         if (name.Contains('\0')) return false;
         try
         {
-            if (OperatingSystem.IsMacOS() && !Directory.Exists(name) && access(name, ReadAccess) == 0
-                && ((FileInfo)(File.ResolveLinkTarget(name, returnFinalTarget: true) ?? new FileInfo(name))).Length == 0) return true;
+            // Asked by the full path .NET opens, which the driver does too.
+            var file = new FileInfo(name);
+            if (OperatingSystem.IsMacOS() && !Directory.Exists(name) && access(file.FullName, ReadAccess) == 0
+                && (file.LinkTarget is not null || file.Length == 0)) return true;
             File.OpenRead(name).Dispose();
             return true;
         }
@@ -638,7 +640,8 @@ public sealed partial class DbService
     // What is shown of a long value.
     static string Cut(string s) => s.Length > 4000 ? s[..4000] + "…" : s;
 
-    static string Bits(BitArray bits) => string.Concat(bits.Cast<bool>().Select(bit => bit ? '1' : '0'));
+    // One more than is shown, so that it is seen to be cut.
+    static string Bits(BitArray bits) => string.Concat(bits.Cast<bool>().Take(4001).Select(bit => bit ? '1' : '0'));
 
     // As PostgreSQL writes an array. It stops once it is longer than what is shown.
     static string ArrayText(Array array)

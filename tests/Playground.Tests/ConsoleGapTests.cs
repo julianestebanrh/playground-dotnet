@@ -124,16 +124,18 @@ public sealed class ConsoleGapTests : IAsyncLifetime
     }
 
     // Only what may hold an interval is looked into: a long "bytea" is not walked byte by byte.
-    [ServerFact("PG_TEST_POSTGRES")]
-    public async Task PostgreSql_reads_long_values_without_copying_them_over_and_over()
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData("select decode(repeat('ab', 1000000), 'hex') from generate_series(1, 100)", 1_000_000_000)]
+    [InlineData("select repeat('1', 1000000)::varbit from generate_series(1, 100)", 100_000_000)]
+    public async Task PostgreSql_reads_long_values_without_copying_them_over_and_over(string select, long most)
     {
         var id = Add("postgres", Env("PG_TEST_POSTGRES"));
         var before = GC.GetTotalAllocatedBytes(true);
 
-        var result = await Run(id, "select decode(repeat('ab', 1000000), 'hex') from generate_series(1, 100)");
+        var result = await Run(id, select);
 
         Assert.Null(result.Error);
-        Assert.InRange(GC.GetTotalAllocatedBytes(true) - before, 0, 1_000_000_000);
+        Assert.InRange(GC.GetTotalAllocatedBytes(true) - before, 0, most);
     }
 
     // ───────────────────────────── SQL Server: a transaction left open half way ─────────────────────────────
@@ -232,6 +234,23 @@ public sealed class ConsoleGapTests : IAsyncLifetime
 
         Assert.NotNull(result.Error);
         Assert.Equal(refused, result.Error.Contains(CannotBeRead));
+    }
+
+    // .NET reads where a link points from its text, which through a linked folder is not where the system goes.
+    [Fact]
+    public async Task MySql_does_not_refuse_a_file_reached_through_links()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(Path.Combine(folder, "other", "real"));
+        await File.WriteAllTextAsync(Path.Combine(folder, "other", "data.csv"), "4\n");
+        File.CreateSymbolicLink(Path.Combine(folder, "other", "real", "rows.csv"), "../data.csv");
+        Directory.CreateSymbolicLink(Path.Combine(folder, "linked"), Path.Combine(folder, "other", "real"));
+        var id = Add("mysql", "Server=127.0.0.1;Port=1;User=nobody;ConnectionTimeout=2;SslMode=VerifyCA;AllowLoadLocalInfile=true");
+
+        var result = await Run(id, $"load data local infile '{folder}/linked/rows.csv' into table t");
+
+        Assert.NotNull(result.Error);
+        Assert.DoesNotContain(CannotBeRead, result.Error);
     }
 
     string Verified() => Add("mysql", $"{Env("PG_TEST_MYSQL")};SslMode=VerifyCA;SslCa={Env("PG_TEST_MYSQL_CA")};AllowLoadLocalInfile=true");
