@@ -90,24 +90,44 @@ public sealed partial class SdkService
     /// <summary>
     /// The SDK that works on the project in <paramref name="dir"/>: the one it names or, when that one is not installed,
     /// the one dotnet picks for the folder's global.json. Null when no installed SDK satisfies that file.
-    /// Done at once for an installed SDK; otherwise dotnet runs in the folder, so await it before taking a lock.
+    /// Done at once for an installed SDK that global.json asks for too; otherwise dotnet runs in the folder, so await
+    /// it before taking a lock.
     /// </summary>
     public Task<SdkInfo?> ForProjectAsync(string? version, string dir)
     {
-        if (Find(version) is { } named) return Task.FromResult<SdkInfo?>(named);
-        var preferred = Resolve(null).Dotnet; // refuses when there is no SDK at all
+        var named = Find(version);
+        // The toolbar writes both files alike; a global.json edited by hand may ask for something else.
+        if (named is not null && PinnedIn(dir) is var pin && (pin is null || pin == named.Version)) return Task.FromResult<SdkInfo?>(named);
+        var preferred = named?.Dotnet ?? Resolve(null).Dotnet; // refuses when there is no SDK at all
         var installed = Installed();
-        var asked = $"{File.GetLastWriteTimeUtc(Path.Combine(dir, "global.json")).Ticks}|{string.Join(';', installed.Select(s => s.Dotnet + s.Version))}";
+        var asked = $"{version}|{File.GetLastWriteTimeUtc(Path.Combine(dir, "global.json")).Ticks}|{string.Join(';', installed.Select(s => s.Dotnet + s.Version))}";
         lock (picks)
         {
             if (picks.TryGetValue(dir, out var known) && known.Asked == asked
                 && (!known.Answer.IsCompleted || known.Answer is { IsCompletedSuccessfully: true, Result: not null } || DateTime.UtcNow - known.At < RefusalTime))
                 return known.Answer;
-            var answer = AskAsync(installed, preferred, dir);
+            var answer = named is null ? AskAsync(installed, preferred, dir) : AcceptedAsync(named, dir);
             picks[dir] = (asked, answer, DateTime.UtcNow);
             return answer;
         }
     }
+
+    /// <summary>The version the folder's global.json asks for, or null when it asks for none or cannot be read.</summary>
+    static string? PinnedIn(string dir)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "global.json")),
+                new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            return json.RootElement.TryGetProperty("sdk", out var sdk) && sdk.TryGetProperty("version", out var version)
+                ? version.GetString() : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { return null; }
+    }
+
+    /// <summary>The named SDK, when its dotnet accepts the folder's global.json, whichever version of its own that picks.</summary>
+    static async Task<SdkInfo?> AcceptedAsync(SdkInfo named, string dir) =>
+        (await Proc.Capture(named.Dotnet, ["--version"], dir)).Code == 0 ? named : null;
 
     static async Task<SdkInfo?> AskAsync(IReadOnlyList<SdkInfo> installed, string preferred, string dir)
     {
@@ -123,11 +143,14 @@ public sealed partial class SdkService
     }
 
     public async Task<SdkInfo> RequireForProjectAsync(string? version, string dir) =>
-        await ForProjectAsync(version, dir) ?? throw new ApiException(409, NotInstalled(version));
+        await ForProjectAsync(version, dir) ?? throw new ApiException(409, Refusal(version, dir));
 
-    public static string NotInstalled(string? version) =>
-        (version is null ? "The SDK this project's global.json asks for" : $"SDK {version}")
-        + " is not installed. Pick an installed one in the toolbar, or install one from the SDKs panel.";
+    /// <summary>Why <see cref="ForProjectAsync"/> found no SDK: the one the project names, or what its global.json asks for.</summary>
+    public string Refusal(string? version, string dir) =>
+        Find(version) is not null && PinnedIn(dir) is { } pin
+            ? $"This project's global.json asks for SDK {pin}, which is not installed. Fix that file, or install the SDK from the SDKs panel."
+            : (version is null ? "The SDK this project's global.json asks for" : $"SDK {version}")
+              + " is not installed. Pick an installed one in the toolbar, or install one from the SDKs panel.";
 
     static IEnumerable<(string Root, bool Managed)> CandidateRoots()
     {

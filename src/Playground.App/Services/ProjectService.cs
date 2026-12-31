@@ -510,25 +510,41 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
 
     /// <summary>
     /// Writes a copy in .pg/ and renames it over the file, so that a write cut short leaves the old contents whole.
-    /// The file keeps its mode. It is written in place instead when it is a link, which only the system knows for
-    /// sure how to follow, or when the system refuses the rename.
+    /// The copy starts as one of the file, which brings its mode and, on macOS, its extended attributes and access
+    /// list. The file is written in place instead when it is a link, which only the system knows for sure how to
+    /// follow, or when the system allows no copy or refuses the rename.
     /// </summary>
     internal static void Replace(string path, Action<string> write)
     {
         if (new FileInfo(path).LinkTarget is not null) { write(path); return; }
         // Writes nothing: a file that could not be written over in place is refused here, not renamed away.
         new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete).Dispose();
-        var pg = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(path)!, ".pg")).FullName;
+        var pg = Path.Combine(Path.GetDirectoryName(path)!, ".pg");
         var temp = Path.Combine(pg, $"{Path.GetFileName(path)}.{Environment.ProcessId}.tmp");
         try
         {
-            write(temp);
-            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, File.GetUnixFileMode(path));
-            // Only the rename falls back: a copy that could not be written must leave the file alone.
+            try
+            {
+                Directory.CreateDirectory(pg);
+                File.Copy(path, temp, overwrite: true);
+                // Windows refuses to rewrite a hidden or system file, so the copy drops those marks while it is written.
+                var marks = File.GetAttributes(temp);
+                if (OperatingSystem.IsWindows()) File.SetAttributes(temp, FileAttributes.Normal);
+                write(temp);
+                if (OperatingSystem.IsWindows()) File.SetAttributes(temp, marks);
+            }
+            // Only a refusal: after any other failure, such as a full disk, the file is left alone.
+            catch (UnauthorizedAccessException) { write(path); return; }
+
             try { File.Move(temp, path, overwrite: true); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { write(path); }
         }
-        finally { File.Delete(temp); }
+        // The copy carries the file's access list, which may forbid removing it: the file is saved either way.
+        finally
+        {
+            try { File.Delete(temp); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     /// <summary>Leaves a reference without a version, single-file or csproj.</summary>

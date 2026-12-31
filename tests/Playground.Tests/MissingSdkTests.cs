@@ -119,6 +119,68 @@ public sealed class MissingSdkTests : IAsyncLifetime
         Assert.Equal(Refusal, code.LoadError(name));
     }
 
+    const string HandEdited = $"This project's global.json asks for SDK {Missing}, which is not installed. Fix that file, or install the SDK from the SDKs panel.";
+
+    // global.json edited by hand: the toolbar's SDK is installed, the one the file asks for is not.
+    [SdkTheory]
+    [InlineData(FileApp.TemplateId)]
+    [InlineData("hello")]
+    public async Task A_global_json_asking_for_a_missing_SDK_is_refused_whatever_the_toolbar_says(string template)
+    {
+        var sdk = Newer();
+        var name = await Create(template, sdk);
+        Pin(name, "global.json", sdk.Version);
+        var before = Contents(name);
+
+        var events = await Run(name);
+        var error = await Assert.ThrowsAsync<ApiException>(() => projects.AddPackageAsync(name, "Humanizer.Core", "2.14.1", CancellationToken.None));
+        var code = new CodeService(projects, sdks);
+        await code.Open(name);
+
+        Assert.Equal(HandEdited + "\n", Output(events));
+        Assert.Equal((409, HandEdited), (error.Status, error.Message));
+        Assert.Equal(HandEdited, code.LoadError(name));
+        Assert.Equal(before, Contents(name));
+    }
+
+    // Asking for another version is not asking for a missing one: nothing changes for a global.json dotnet accepts.
+    [SdkFact]
+    public async Task A_global_json_edited_to_accept_another_SDK_still_runs()
+    {
+        var sdk = Newer();
+        var name = await Create("hello", sdk);
+        File.WriteAllText(Path.Combine(projects.Dir(name), "global.json"), """
+            {
+              // by hand
+              "sdk": { "version": "8.0.100", "rollForward": "latestMajor" },
+            }
+            """);
+
+        var events = await Run(name);
+
+        Assert.True(events[^1].GetProperty("ok").GetBoolean(), Output(events));
+        Assert.Equal(sdk.Version, Text(events.Single(e => Text(e, "t") == "start"), "sdk"));
+    }
+
+    // A version held by two dotnet folders is listed under the first only: what matters is that the named one accepts.
+    [SdkFact(SdkNeed.Net10AndShell)]
+    public async Task A_global_json_the_named_dotnet_accepts_keeps_working_when_another_folder_lists_that_version()
+    {
+        if (OperatingSystem.IsWindows()) return; // the attribute already skips it; this is for the platform analyzer
+        string Folder(string name, params string[] versions)
+        {
+            var root = Path.Combine(fake, name);
+            foreach (var version in versions) Directory.CreateDirectory(Path.Combine(root, "sdk", version));
+            File.WriteAllText(Path.Combine(root, "dotnet"), "#!/bin/sh\necho 10.0.997\n");
+            File.SetUnixFileMode(Path.Combine(root, "dotnet"), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            return root;
+        }
+        var two = new SdkService([Folder("first", "10.0.997"), Folder("second", "10.0.997", "10.0.998")]);
+        File.WriteAllText(Path.Combine(fake, "global.json"), """{"sdk":{"version":"10.0.997"}}""");
+
+        Assert.Equal("10.0.998", (await two.ForProjectAsync("10.0.998", fake))?.Version);
+    }
+
     // global.json accepts an installed SDK here, so dotnet builds with it: the run must go on and name that one.
     [SdkFact]
     public async Task Runs_with_the_installed_SDK_global_json_accepts_and_names_it()

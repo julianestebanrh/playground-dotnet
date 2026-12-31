@@ -136,6 +136,22 @@ public sealed class SingleFileTests : IAsyncLifetime
         finally { await code.RemoveAsync(name, () => { }); }
     }
 
+    [SdkTheory]
+    [InlineData("#:bogus thing\n", 1, "bogus")]
+    [InlineData("#:package Humanizer.Core@2.14.1\n#:package Humanizer.Core@2.8.0\n", 2, "Humanizer.Core")]
+    public async Task A_directive_dotnet_refuses_is_reported_on_its_line(string directives, int line, string about)
+    {
+        projects.Write(name, "Program.cs", directives + "Console.WriteLine(1);\n");
+
+        var events = await Run(name);
+
+        var diag = events.Single(e => Text(e, "t") == "diag");
+        Assert.Equal(("Program.cs", "error", ""), (Text(diag, "file"), Text(diag, "sev"), Text(diag, "code")));
+        Assert.Equal((line, 1), (diag.GetProperty("line").GetInt32(), diag.GetProperty("col").GetInt32()));
+        Assert.Contains(about, Text(diag, "msg"));
+        Assert.DoesNotContain(events, e => Text(e, "s")?.StartsWith("The build failed without") == true);
+    }
+
     [SdkFact]
     public async Task A_compile_error_is_reported_on_Program_cs()
     {

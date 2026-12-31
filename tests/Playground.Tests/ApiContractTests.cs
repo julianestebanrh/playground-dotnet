@@ -148,6 +148,39 @@ public sealed class ApiContractTests : IAsyncLifetime
         Assert.Contains(about, error, StringComparison.OrdinalIgnoreCase);
     }
 
+    // Routing and the body reader answer these with a status alone; the app adds the body.
+    [Theory]
+    [InlineData("GET", "/api/nothing", "application/json", 404, "Not Found")]
+    [InlineData("PATCH", "/api/prefs", "application/json", 405, "Method Not Allowed")]
+    [InlineData("POST", "/api/projects", "text/plain", 415, "Unsupported Media Type")]
+    public async Task A_request_no_route_takes_answers_its_status_and_an_error(string method, string path, string type, int status, string error)
+    {
+        using var response = await http.SendAsync(new HttpRequestMessage(new HttpMethod(method), path)
+        {
+            Content = new StringContent("{}", Encoding.UTF8, type),
+        });
+        Assert.Equal((status, error), await Failure(response));
+    }
+
+    [Fact]
+    public async Task A_body_over_the_limit_answers_413_and_an_error()
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, "/api/projects") { Content = new ByteArrayContent(new byte[31 * 1024 * 1024]) };
+        request.Content.Headers.ContentType = new("application/json");
+        request.Headers.ExpectContinue = true; // the server says no before the body is sent
+
+        using var response = await http.SendAsync(request);
+
+        Assert.Equal((413, "Payload Too Large"), await Failure(response));
+    }
+
+    [Fact]
+    public async Task A_page_that_does_not_exist_outside_the_api_still_answers_404_alone()
+    {
+        using var response = await http.GetAsync("/nothing.png");
+        Assert.Equal((404, ""), ((int)response.StatusCode, await response.Content.ReadAsStringAsync()));
+    }
+
     [Fact]
     public async Task A_conflict_answers_409_and_an_error()
     {

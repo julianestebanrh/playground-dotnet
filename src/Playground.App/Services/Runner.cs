@@ -40,6 +40,10 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
     [GeneratedRegex(@"^(?<file>.+?)\((?<l>\d+),(?<c>\d+)(?:,(?<l2>\d+),(?<c2>\d+))?\):\s+(?<sev>error|warning)\s+(?<code>[A-Za-z]+\d+):\s+(?<msg>.*?)(?:\s+\[[^\]]+\.csproj\])?\s*$")]
     private static partial Regex FileDiag();
 
+    // What the SDK says about a "#:" line of a file-based app: a line, with no column and no code.
+    [GeneratedRegex(@"^(?<file>.+?\.cs)\((?<l>\d+)\):\s+(?<sev>error|warning)\s*:\s+(?<msg>.*?)\s*$")]
+    private static partial Regex DirectiveDiag();
+
     [GeneratedRegex(@"^\s*(Build (succeeded|FAILED)\.?|\d+ (Warning|Error)\(s\)|Time Elapsed .*|Restore (complete|succeeded).*|Determining projects to restore.*|All projects are up-to-date.*)\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex NoiseRx();
 
@@ -355,19 +359,22 @@ public sealed partial class Runner(ProjectService projects, SdkService sdks, DbS
         {
             var line = raw.TrimEnd();
             if (line.Length == 0) return;
-            if (FileDiag().Match(line) is { Success: true } m)
+            var m = FileDiag().Match(line);
+            if (!m.Success && single) m = DirectiveDiag().Match(line);
+            if (m.Success)
             {
                 var rel = SafeRel(dir, m.Groups["file"].Value);
-                var key = $"{rel}:{m.Groups["l"].Value}:{m.Groups["c"].Value}:{m.Groups["code"].Value}";
+                var col = m.Groups["c"].Success ? int.Parse(m.Groups["c"].Value) : 1;
+                var key = $"{rel}:{m.Groups["l"].Value}:{col}:{m.Groups["code"].Value}";
                 if (!seen.Add(key)) return;
                 Report(new
                 {
-                    t = "diag", file = rel, line = int.Parse(m.Groups["l"].Value), col = int.Parse(m.Groups["c"].Value),
+                    t = "diag", file = rel, line = int.Parse(m.Groups["l"].Value), col,
                     endLine = m.Groups["l2"].Success ? int.Parse(m.Groups["l2"].Value) : (int?)null,
                     endCol = m.Groups["c2"].Success ? int.Parse(m.Groups["c2"].Value) : (int?)null,
                     sev = m.Groups["sev"].Value, code = m.Groups["code"].Value, msg = m.Groups["msg"].Value,
                 });
-                diagnostics.Add((rel, int.Parse(m.Groups["l"].Value), int.Parse(m.Groups["c"].Value), m.Groups["sev"].Value, m.Groups["code"].Value, m.Groups["msg"].Value));
+                diagnostics.Add((rel, int.Parse(m.Groups["l"].Value), col, m.Groups["sev"].Value, m.Groups["code"].Value, m.Groups["msg"].Value));
             }
             else if (GlobalDiag().Match(line) is { Success: true } g)
             {

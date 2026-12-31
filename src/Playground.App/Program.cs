@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Drawing;
+using Microsoft.AspNetCore.WebUtilities;
 using Photino.NET;
 using Playground.App.Api;
 using Playground.App.Core;
@@ -126,6 +127,10 @@ internal static class Program
         var app = builder.Build();
 
         app.UseLocalOnly();
+        // Routing and the body reader refuse some requests with a status alone: 404, 405, 413, 415.
+        app.UseStatusCodePages(status => status.HttpContext.Request.Path.StartsWithSegments("/api")
+            ? status.HttpContext.Response.WriteAsJsonAsync(new { error = ReasonPhrases.GetReasonPhrase(status.HttpContext.Response.StatusCode) })
+            : Task.CompletedTask);
         app.Use(async (ctx, next) =>
         {
             try { await next(); }
@@ -134,7 +139,7 @@ internal static class Program
                 ctx.Response.StatusCode = ex.Status;
                 await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
             }
-            catch (BadHttpRequestException ex) when (!ctx.Response.HasStarted)
+            catch (BadHttpRequestException ex) when (!ctx.Response.HasStarted && ctx.Request.Path.StartsWithSegments("/api"))
             {
                 ctx.Response.StatusCode = ex.StatusCode;
                 await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });

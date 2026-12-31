@@ -56,7 +56,7 @@ public sealed partial class CodeService
         var dir = projects.Dir(ctx.Name);
         if (!File.Exists(ProjectService.BuildFile(dir))) return none;
         var info = projects.Get(ctx.Name);
-        if (sdk is null) { ctx.Error = SdkService.NotInstalled(info.Sdk); return none; }
+        if (sdk is null) { ctx.Error = sdks.Refusal(info.Sdk, dir); return none; }
         // A file-based app is defined by the managed props, brought up to date with the "#:" lines here.
         // Under the lock, so that nothing is written into a project that is being deleted.
         if (ProjectService.IsSingleFile(dir)) projects.EnsureKit(dir);

@@ -178,18 +178,83 @@ public sealed class AddPackageTests : IDisposable
     [UnixFact("it has folder modes of its own")]
     public async Task A_project_folder_that_refuses_a_rename_is_still_changed()
     {
-        if (OperatingSystem.IsWindows()) return; // as above
+        if (OperatingSystem.IsWindows()) return; // the attribute already skips it; this is for the platform analyzer
         var (name, file) = await New("hello");
         var dir = projects.Dir(name);
-        projects.EnsureKit(dir);
-        var mode = File.GetUnixFileMode(dir);
-        File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        var pg = Path.Combine(dir, ".pg"); // where the copy of the file would be made
+        Directory.CreateDirectory(pg);
+        var (folder, kit) = (File.GetUnixFileMode(dir), File.GetUnixFileMode(pg));
+        const UnixFileMode readOnly = UnixFileMode.UserRead | UnixFileMode.UserExecute;
         try
         {
-            projects.SetPackage(name, Id, "2.14.1");
-            Assert.Contains(Id, File.ReadAllText(file));
+            void Changes(string version)
+            {
+                projects.SetPackage(name, Id, version);
+                Assert.Contains(version, File.ReadAllText(file));
+            }
+
+            File.SetUnixFileMode(dir, readOnly); // the copy is made, the rename refused
+            Changes("2.14.1");
+            File.SetUnixFileMode(pg, readOnly); // no copy can be made
+            Changes("2.13.26");
+            File.SetUnixFileMode(dir, folder);
+            File.SetUnixFileMode(pg, kit);
+            Directory.Delete(pg, recursive: true);
+            File.SetUnixFileMode(dir, readOnly); // nor the folder for it
+            Changes("2.11.10");
         }
-        finally { File.SetUnixFileMode(dir, mode); }
+        finally
+        {
+            File.SetUnixFileMode(dir, folder);
+            if (Directory.Exists(pg)) File.SetUnixFileMode(pg, kit);
+        }
+    }
+
+    [Fact]
+    public async Task A_hidden_project_file_is_still_changed_and_stays_hidden()
+    {
+        var (name, file) = await New("hello");
+        File.SetAttributes(file, File.GetAttributes(file) | FileAttributes.Hidden);
+        var hidden = File.GetAttributes(file) & FileAttributes.Hidden; // Linux hides by name only
+
+        projects.SetPackage(name, Id, "2.14.1");
+
+        Assert.Contains("2.14.1", File.ReadAllText(file));
+        Assert.Equal(hidden, File.GetAttributes(file) & FileAttributes.Hidden);
+    }
+
+    // The copy inherits the list, so it can be neither renamed nor removed.
+    [MacFact("access lists are set with its chmod tool")]
+    public async Task A_project_file_that_may_not_be_deleted_is_still_changed_every_time()
+    {
+        var (name, file) = await New("hello");
+        var (set, output) = await Proc.Capture("/bin/chmod", ["+a", "everyone deny delete", file]);
+        Assert.True(set == 0, output);
+        try
+        {
+            foreach (var version in (string[])["2.14.1", "2.13.26"])
+            {
+                projects.SetPackage(name, Id, version);
+                Assert.Contains(version, File.ReadAllText(file));
+            }
+        }
+        finally
+        {
+            var pg = Path.Combine(projects.Dir(name), ".pg");
+            foreach (var copy in Directory.GetFiles(pg, "*.tmp").Append(file)) await Proc.Capture("/bin/chmod", ["-N", copy]);
+        }
+    }
+
+    [MacFact("extended attributes are set with its xattr tool")]
+    public async Task Changing_packages_keeps_the_extended_attributes_of_the_project_file()
+    {
+        var (name, file) = await New("hello");
+        var (set, output) = await Proc.Capture("/usr/bin/xattr", ["-w", "user.tag", "mine", file]);
+        Assert.True(set == 0, output);
+
+        projects.SetPackage(name, Id, "2.14.1");
+
+        Assert.Equal("mine", (await Proc.Capture("/usr/bin/xattr", ["-p", "user.tag", file])).Output.Trim());
     }
 
     [UnixFact("it has links of its own")]
@@ -224,7 +289,7 @@ public sealed class AddPackageTests : IDisposable
     [UnixFact("it has file modes and links of its own")]
     public async Task Changing_packages_keeps_the_mode_of_the_project_file_and_a_link_to_it()
     {
-        if (OperatingSystem.IsWindows()) return; // the attribute already skips it; this is for the platform analyzer
+        if (OperatingSystem.IsWindows()) return; // as above
         var (name, file) = await New("hello");
         var target = Path.Combine(projects.Dir(name), "linked.props");
         File.Move(file, target);
