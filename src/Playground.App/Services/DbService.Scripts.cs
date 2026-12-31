@@ -55,8 +55,10 @@ public sealed partial class DbService
     [GeneratedRegex(@"^[\s;]*(?:\(|\w+:(?!:)|(?:alter|backup|begin|checkpoint|commit|create|dbcc|declare|delete|deny|drop|exec(?:ute)?(?=\s+as\b)|grant|if|insert|merge|print|raiserror|revert|revoke|rollback|save|select|set|truncate|update|use|waitfor|while|with)(?![\w#$@]))", RegexOptions.IgnoreCase)]
     private static partial Regex StartsWithAStatement();
 
-    // Not "execute as", which changes the user, nor the permission "execute".
-    [GeneratedRegex(@"(?<!\b(?:grant|revoke|deny)\s+)\bexec(?:ute)?\b(?!\s+as\b)", RegexOptions.IgnoreCase)]
+    // Not "execute as", which changes the user, nor the permission "execute". Nothing is asked of what comes before
+    // "exec", which money can touch ("$1exec"), and "@deny" is not "deny". Taken for one when it is not,
+    // the only cost is an error said for a transaction that was left open.
+    [GeneratedRegex(@"(?<!(?<![\w@#$])(?:grant|revoke|deny)\s+)exec(?:ute)?(?![\w#$@])(?!\s+as(?![\w#$@]))", RegexOptions.IgnoreCase)]
     private static partial Regex Execute();
 
     // ───────────────────────────── PostgreSQL: copy to the client ─────────────────────────────

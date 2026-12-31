@@ -89,4 +89,44 @@ public sealed class ConsoleGapTests : IAsyncLifetime
         Assert.EndsWith("…", shown);
         Assert.Equal(4001, shown.Length);
     }
+
+    // ───────────────────────────── SQL Server: a transaction left open half way ─────────────────────────────
+
+    // However "exec" is written, a transaction its batch leaves open ends the script there, which has to be said.
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("declare @deny int = 1; select @deny exec('begin tran'); delete from {t}")]
+    [InlineData("declare @grant int = 1; select @grant execute('begin tran'); delete from {t}")]
+    [InlineData("declare @revoke int = 1; select @revoke exec('begin tran'); delete from {t}")]
+    [InlineData("select $1exec('begin tran'); delete from {t}")]
+    [InlineData("select 1 exec as#{t}; delete from {t}")]
+    public async Task SqlServer_says_so_however_exec_is_written(string script)
+    {
+        var id = Add("sqlserver", Env("PG_TEST_SQLSERVER"));
+        await Table(id);
+        Assert.Null((await Run(id, $"create procedure [as#{t}] as exec('begin tran')")).Error);
+        cleanup.Add((id, $"drop procedure [as#{t}]"));
+
+        var result = await Run(id, script.Replace("{t}", t));
+
+        Assert.Contains("Transaction count", result.Error);
+        Assert.Equal(3, await Rows(id));
+    }
+
+    // A trigger's own open transaction does not end the script: the statements after it run.
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("begin tran")]
+    [InlineData("exec('begin tran')")]
+    [InlineData("exec sp_executesql N'begin tran'")]
+    public async Task SqlServer_goes_on_after_a_trigger_leaves_a_transaction_open(string body)
+    {
+        var id = Add("sqlserver", Env("PG_TEST_SQLSERVER"));
+        await Table(id);
+        Assert.Null((await Run(id, $"create trigger {t}_on on {t} after insert as {body}")).Error);
+
+        var result = await Run(id, $"insert into {t} values (4); select 'reached'");
+
+        Assert.Equal("reached", Shown(result));
+        // Left open, the transaction is rolled back when the console lets go of the connection.
+        Assert.Equal(3, await Rows(id));
+    }
 }
