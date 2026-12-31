@@ -2,7 +2,6 @@ using System.Collections;
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
-using System.Globalization;
 using System.Numerics;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -604,7 +603,7 @@ public sealed partial class DbService
         {
             if (value is null) return "NULL";
             if (value is bool b) return b ? "t" : "f";
-            var shown = Convert.ToString(Cell(value), CultureInfo.InvariantCulture) ?? "";
+            var shown = Convert.ToString(Cell(value), System.Globalization.CultureInfo.InvariantCulture) ?? "";
             var plain = shown.Length > 0 && !shown.Equals("NULL", StringComparison.OrdinalIgnoreCase)
                 && !shown.Any(c => c is '{' or '}' or ',' or '"' or '\\' || char.IsWhiteSpace(c));
             // An array inside another keeps its braces.
