@@ -3,14 +3,13 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
-using MySqlConnector;
 using Playground.App.Core;
 
 namespace Playground.App.Services;
 
 /// <summary>With no runs, the figures are those of the first run; with none of those either, it was not measured.</summary>
 public sealed record BenchmarkQuery(string Sql, int? Rows, int Runs, double? MinMs, double? MedianMs, double? P95Ms, List<string> Warnings, string Plan);
-public sealed record BenchmarkResult(List<BenchmarkQuery> Queries, double Ms, bool TimedOut);
+public sealed record BenchmarkResult(List<BenchmarkQuery> Queries, double Ms, bool TimedOut, string? Notice = null);
 
 /// <summary>Times the SELECTs of the SQL console. A benchmark repeats them many times, so nothing but reading is allowed.</summary>
 public sealed partial class DbService
@@ -58,6 +57,7 @@ public sealed partial class DbService
         if (provider == "sqlite") cs = new SqliteConnectionStringBuilder(cs) { Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ConnectionString;
         var measured = new Measured(queries);
         var timedOut = false;
+        string? notice = null;
         var sw = Stopwatch.StartNew();
         try
         {
@@ -68,8 +68,11 @@ public sealed partial class DbService
             }, ct);
         }
         // Out of time, by the benchmark's limit or the driver's: what was measured is still worth showing.
-        catch (ApiException e) when (e.Message == TooSlow && measured.Any) { timedOut = true; }
-        return new BenchmarkResult(measured.Report(provider), sw.Elapsed.TotalMilliseconds, timedOut);
+        catch (ApiException e) when (e.Message is TooSlow or Unended && measured.Any)
+        {
+            (timedOut, notice) = (true, e.Message == Unended ? MayStillRun : null);
+        }
+        return new BenchmarkResult(measured.Report(provider), sw.Elapsed.TotalMilliseconds, timedOut, notice);
     }
 
     /// <summary>
@@ -182,36 +185,33 @@ public sealed partial class DbService
         // Plans first: a query the database rejects is refused before anything is timed.
         for (var i = 0; i < queries.Count; i++) measured.Planned(i, await Plan(provider, cs, queries[i], [], ct));
 
-        await using var conn = Create(provider, cs);
-        await conn.OpenAsync(ct);
-        if (provider != "sqlite")
-            await Exec(conn, provider == "postgres" ? "BEGIN READ ONLY" : "START TRANSACTION READ ONLY", ct);
-        try
+        await OnConnection(provider, cs, BenchmarkLimit, async (conn, driver) =>
         {
-            // A first run of each only fills the database's caches. The timed ones take turns, starting with a
-            // different query each round, so that none has the better moment to itself.
-            for (var i = 0; i < queries.Count; i++)
+            if (provider != "sqlite")
+                await Exec(conn, provider == "postgres" ? "BEGIN READ ONLY" : "START TRANSACTION READ ONLY", driver);
+            try
             {
-                BeforeFirstRun?.Invoke(i);
-                measured.FirstRun(i, await Timed(conn, queries[i], ct));
-            }
-            var watch = Stopwatch.StartNew();
-            for (var round = 0; round < MaxRuns && (round == 0 || watch.Elapsed < BenchmarkTime); round++)
-                for (var n = 0; n < queries.Count; n++)
+                // A first run of each only fills the database's caches. The timed ones take turns, starting with a
+                // different query each round, so that none has the better moment to itself.
+                for (var i = 0; i < queries.Count; i++)
                 {
-                    var i = (round + n) % queries.Count;
-                    measured.TimedRun(i, (await Timed(conn, queries[i], ct)).Ms);
+                    BeforeFirstRun?.Invoke(i);
+                    measured.FirstRun(i, await Timed(conn, queries[i], driver, ct));
                 }
-        }
-        // MySqlConnector words this one itself; here it has to read as running out of time, as the others do.
-        catch (MySqlException e) when (e.ErrorCode == MySqlErrorCode.CommandTimeoutExpired)
-        {
-            throw new ApiException(400, TooSlow);
-        }
-        finally
-        {
-            if (provider != "sqlite") await Rollback(conn);
-        }
+                var watch = Stopwatch.StartNew();
+                for (var round = 0; round < MaxRuns && (round == 0 || watch.Elapsed < BenchmarkTime); round++)
+                    for (var n = 0; n < queries.Count; n++)
+                    {
+                        var i = (round + n) % queries.Count;
+                        measured.TimedRun(i, (await Timed(conn, queries[i], driver, ct)).Ms);
+                    }
+                return true;
+            }
+            finally
+            {
+                if (provider != "sqlite") await Rollback(conn);
+            }
+        }, ct);
     }
 
     /// <summary>What has been measured so far. The limit gives up on work that may still be adding to it, hence the lock.</summary>
@@ -246,7 +246,8 @@ public sealed partial class DbService
         }
     }
 
-    async Task<(int Rows, double Ms)> Timed(DbConnection conn, string sql, CancellationToken ct)
+    // The driver's token is not the one that stops the benchmark, which is asked before each run.
+    async Task<(int Rows, double Ms)> Timed(DbConnection conn, string sql, CancellationToken driver, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         StopWhenCancelled(conn, ct);
@@ -257,10 +258,10 @@ public sealed partial class DbService
         var watch = Stopwatch.StartNew();
         try
         {
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            await using var reader = await cmd.ExecuteReaderAsync(driver);
             // Every value is read: a query that brings more than it needs has to pay for it.
             var values = new object[reader.FieldCount];
-            while (await reader.ReadAsync(ct)) { reader.GetValues(values); rows++; }
+            while (await reader.ReadAsync(driver)) { reader.GetValues(values); rows++; }
         }
         // The stop above can surface before the limit's own wait does: it is the limit all the same.
         catch (SqliteException) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }

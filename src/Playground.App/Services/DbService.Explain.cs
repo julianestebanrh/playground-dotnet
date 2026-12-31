@@ -77,12 +77,16 @@ public sealed partial class DbService
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(limit);
+        // A MySQL statement is ended from outside, and its answer says whether it was: it is waited for a little longer.
+        using var patience = new CancellationTokenSource();
+        using var late = timeout.Token.Register(() => patience.CancelAfter(TimeSpan.FromSeconds(15)));
         try
         {
             // Not every driver watches the token while it connects, so the wait has its own limit, and so does the
             // connect: given up on, it would otherwise go on until the limit of the saved connection.
             var bounded = ConnectingWithin(provider, cs, limit);
-            return await Task.Run(() => work(bounded, timeout.Token)).WaitAsync(timeout.Token);
+            return await Task.Run(() => work(bounded, timeout.Token))
+                .WaitAsync(provider == "mysql" ? patience.Token : timeout.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -119,34 +123,36 @@ public sealed partial class DbService
         }
     }
 
-    async Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct)
+    Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct)
     {
         if (provider == "sqlite") cs = ReadOnlyIfThere(cs);
-        await using var conn = Create(provider, cs);
-        await conn.OpenAsync(ct);
         // EXPLAIN never runs the statement. The transaction is a second lock, and SQLite is opened read-only instead.
         // MySQL refuses to explain a write in a read-only transaction, so for writes it is only rolled back.
         var writes = !sql.StartsWith("select", StringComparison.OrdinalIgnoreCase)
             && (!sql.StartsWith("with", StringComparison.OrdinalIgnoreCase) || UpdateOrDelete().IsMatch(sql));
-        if (provider != "sqlite")
-            await Exec(conn, provider == "postgres" ? "BEGIN READ ONLY" : writes ? "START TRANSACTION" : "START TRANSACTION READ ONLY", ct);
-        try
+        return OnConnection(provider, cs, PlanTimeout, async (conn, driver) =>
         {
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = (provider == "sqlite" ? "EXPLAIN QUERY PLAN " : "EXPLAIN ") + sql;
-            cmd.CommandTimeout = 25;
-            foreach (var arg in args) cmd.Parameters.Add(Parameter(cmd, arg));
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            var columns = Enumerable.Range(0, reader.FieldCount).Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
-            var rows = new List<object?[]>();
-            while (rows.Count < 500 && await reader.ReadAsync(ct))
-                rows.Add([.. Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader.IsDBNull(i) ? null : reader.GetValue(i)))]);
-            return provider == "sqlite" ? Tree(rows) : new ResultSet(columns, rows, false, -1);
-        }
-        finally
-        {
-            if (provider != "sqlite") await Rollback(conn);
-        }
+            if (provider != "sqlite")
+                await Exec(conn, provider == "postgres" ? "BEGIN READ ONLY" : writes ? "START TRANSACTION" : "START TRANSACTION READ ONLY", driver);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = (provider == "sqlite" ? "EXPLAIN QUERY PLAN " : "EXPLAIN ") + sql;
+                cmd.CommandTimeout = 25;
+                foreach (var arg in args) cmd.Parameters.Add(Parameter(cmd, arg));
+                await using var reader = await cmd.ExecuteReaderAsync(driver);
+                var columns = Enumerable.Range(0, reader.FieldCount).Select(i => new Col(reader.GetName(i), TypeName(reader, i))).ToList();
+                var rows = new List<object?[]>();
+                while (rows.Count < 500 && await reader.ReadAsync(driver))
+                    rows.Add([.. Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader.IsDBNull(i) ? null : reader.GetValue(i)))]);
+                return provider == "sqlite" ? Tree(rows) : new ResultSet(columns, rows, false, -1);
+            }
+            finally
+            {
+                if (provider != "sqlite") await Rollback(conn);
+            }
+        }, ct);
     }
 
     /// <summary>

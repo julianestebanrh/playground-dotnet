@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
+using Playground.App.Core;
 using Playground.App.Services;
 using Xunit;
 
@@ -1142,6 +1143,164 @@ public sealed class ConsoleStopTests : IAsyncLifetime
 
     [ServerFact("PG_TEST_SQLSERVER")]
     public Task SqlServer_stops_a_script_given_up_on_at_once() => StopsFromTheStart("sqlserver", "waitfor delay '00:00:01'; delete from {t}");
+
+    // ── MySQL's Explain and Benchmark behind the same proxies ──
+
+    const string Unended = Unanswered + " Its session could not be safely ended, so the query may still be running on the server.";
+
+    static async Task<object?> Scalar(MySqlConnector.MySqlConnection conn, string sql)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return await cmd.ExecuteScalarAsync();
+    }
+
+    // An EXPLAIN waits behind a write lock on its table, for as long as this connection is open.
+    async Task<MySqlConnector.MySqlConnection> Locked()
+    {
+        var holder = await Victim();
+        await Scalar(holder, $"lock tables {t} write");
+        return holder;
+    }
+
+    /// <summary>How many sessions are in an EXPLAIN of the table.</summary>
+    async Task<long> Explaining()
+    {
+        await using var conn = await Victim();
+        return Convert.ToInt64(await Scalar(conn, $"select count(*) from information_schema.processlist where info like 'EXPLAIN%{t}%'"));
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_explain_still_ends_on_a_direct_server()
+    {
+        var id = await Server("mysql");
+        await using var holder = await Locked();
+        db.PlanTimeout = TimeSpan.FromSeconds(1);
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => db.ExplainConsoleAsync(id, $"select * from {t}", CancellationToken.None));
+
+        Assert.Equal(Unanswered, error.Message);
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        Assert.Equal(0, await Explaining());
+    }
+
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MySql_explain_ends_its_own_session_behind_a_proxy_that_renumbers(bool givesUp)
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        await using var holder = await Locked();
+        await using var victim = await Victim();
+        var number = victim.ServerThread;
+        var kills = new Kills();
+        using var proxy = new RelayProxy(host, port, bytes => Renumber(bytes.Span, number), swallows: said => { kills.Hear(said); return false; });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy)).Id;
+        if (!givesUp) db.PlanTimeout = TimeSpan.FromSeconds(2);
+        using var givenUp = new CancellationTokenSource();
+        if (givesUp) givenUp.CancelAfter(TimeSpan.FromSeconds(2));
+        var untouched = Sleep(victim, 5);
+
+        var explains = db.ExplainConsoleAsync(proxied, $"select * from {t}", givenUp.Token);
+        if (givesUp) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => explains);
+        else Assert.Equal(Unanswered, (await Assert.ThrowsAsync<ApiException>(() => explains)).Message);
+        db.Remove(proxied);
+
+        Assert.True(proxy.Changed, "Explain was not given the other session's number.");
+        Assert.Equal(0, await untouched);
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        Assert.Equal(0, await Explaining());
+        Assert.DoesNotContain(kills.All, kill => kill.Contains($" {number}"));
+        Assert.NotEmpty(kills.All);
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_explain_sends_no_kill_and_says_so_when_its_session_cannot_be_proven()
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        await using var holder = await Locked();
+        var kills = new Kills();
+        var asked = 0;
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            // The first to ask which server this is, is Explain itself.
+            if (said.IndexOf("concat_ws"u8) >= 0 && Interlocked.Increment(ref asked) > 1) AskedOfAnotherServer(said);
+            return false;
+        });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy)).Id;
+        db.PlanTimeout = TimeSpan.FromSeconds(1);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => db.ExplainConsoleAsync(proxied, $"select * from {t}", CancellationToken.None));
+
+        Assert.Equal(Unended, error.Message);
+        Assert.InRange(clock.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+        db.Remove(proxied);
+        // A driver sends its cancel some seconds after the stop.
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        Assert.Empty(kills.All);
+    }
+
+    // Out of the benchmark's time, or one statement out of its own.
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(2, 55)]
+    [InlineData(60, 2)]
+    public async Task MySql_benchmark_ends_its_own_session_behind_a_proxy_that_renumbers(int limit, int statement)
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        await using var victim = await Victim();
+        var number = victim.ServerThread;
+        var kills = new Kills();
+        using var proxy = new RelayProxy(host, port, bytes => Renumber(bytes.Span, number), swallows: said => { kills.Hear(said); return false; });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy)).Id;
+        (db.BenchmarkLimit, db.BenchmarkStatementTimeout) = (TimeSpan.FromSeconds(limit), TimeSpan.FromSeconds(statement));
+        var untouched = Sleep(victim, 5);
+
+        var result = await db.BenchmarkAsync(proxied, "select 1; select sleep(4)", CancellationToken.None);
+        db.Remove(proxied);
+
+        Assert.True(proxy.Changed, "Benchmark was not given the other session's number.");
+        Assert.True(result.TimedOut);
+        Assert.Null(result.Notice);
+        Assert.Equal(1, result.Queries[0].Rows);
+        Assert.Equal(0, await untouched);
+        Assert.DoesNotContain(kills.All, kill => kill.Contains($" {number}"));
+        Assert.StartsWith("kill ", Assert.Single(kills.All));
+    }
+
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(2, 55)]
+    [InlineData(60, 2)]
+    public async Task MySql_benchmark_sends_no_kill_and_says_so_when_its_session_cannot_be_proven(int limit, int statement)
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        var running = 0;
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            // Once the slow query is being run, not only explained, no connection reaches the same server again.
+            if (said.IndexOf("READ ONLY"u8) >= 0) Interlocked.Increment(ref running);
+            if (said.IndexOf("concat_ws"u8) >= 0 && Volatile.Read(ref running) >= 3) AskedOfAnotherServer(said);
+            return false;
+        });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy)).Id;
+        (db.BenchmarkLimit, db.BenchmarkStatementTimeout) = (TimeSpan.FromSeconds(limit), TimeSpan.FromSeconds(statement));
+
+        var result = await db.BenchmarkAsync(proxied, "select 1; select sleep(9)", CancellationToken.None);
+        db.Remove(proxied);
+
+        Assert.True(result.TimedOut);
+        Assert.Equal("Its session could not be safely ended, so the query may still be running on the server.", result.Notice);
+        Assert.Equal(1, result.Queries[0].Rows);
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        Assert.Empty(kills.All);
+    }
 }
 
 public sealed class ServerTheoryAttribute : TheoryAttribute

@@ -7,6 +7,7 @@ using Microsoft.Data.SqlClient;
 using MySqlConnector;
 using Npgsql;
 using NpgsqlTypes;
+using Playground.App.Core;
 
 namespace Playground.App.Services;
 
@@ -101,7 +102,7 @@ public sealed partial class DbService
     /// <summary>The saved connection string, without what would keep a script of the console from being stopped.</summary>
     static string ForConsole(string provider, string cs)
     {
-        if (provider == "mysql") return ForMySqlConsole(cs);
+        if (provider == "mysql") return ForMySqlRun(cs);
         if (provider != "postgres") return cs;
         // Multiplexed, a connection has no session of its own: there would be nothing to end.
         var options = new NpgsqlConnectionStringBuilder(cs);
@@ -115,11 +116,77 @@ public sealed partial class DbService
     // The driver sends a file a script names only under a verified certificate, and otherwise gives up on it once the
     // server has the whole script, which goes on. Told that the client takes no files, the server stops there itself.
     // A command that runs past the driver's time limit closes its connection instead of sending a "kill".
-    static string ForMySqlConsole(string cs)
+    static string ForMySqlRun(string cs)
     {
         var options = new MySqlConnectionStringBuilder(cs) { CancellationTimeout = -1 };
         if (options.SslMode is not (MySqlSslMode.VerifyCA or MySqlSslMode.VerifyFull)) options.AllowLoadLocalInfile = false;
         return options.ConnectionString;
+    }
+
+    // ───────────────────────────── Explain and Benchmark ─────────────────────────────
+
+    const string MayStillRun = "Its session could not be safely ended, so the query may still be running on the server.";
+    const string Unended = TooSlow + " " + MayStillRun;
+
+    /// <summary>
+    /// Opens a connection for Explain or Benchmark and runs their statements on it. <paramref name="work"/> is given
+    /// the token its driver may watch: none for MySQL, whose cancel is a "kill" sent without knowing which server gets
+    /// it. A MySQL run that is stopped, or whose statement ran past the driver's time limit, has its session ended as
+    /// the console's is; when that cannot be done, it is answered without, with <see cref="Unended"/>.
+    /// </summary>
+    static async Task<T> OnConnection<T>(string provider, string cs, TimeSpan limit,
+        Func<DbConnection, CancellationToken, Task<T>> work, CancellationToken stop)
+    {
+        if (provider != "mysql")
+        {
+            await using var conn = Create(provider, cs);
+            await conn.OpenAsync(stop);
+            return await work(conn, stop);
+        }
+
+        var unanswered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = Run();
+        await Task.WhenAny(run, unanswered.Task);
+        // An answer given just before the run ended is the one that knows the query may still be running.
+        if (unanswered.Task.IsCompleted)
+        {
+            if (!await unanswered.Task) throw new ApiException(400, Unended);
+            stop.ThrowIfCancellationRequested();
+            throw new ApiException(400, TooSlow);
+        }
+        try { return await run; }
+        // Past the stop, what the driver says is only how the run was stopped.
+        catch (Exception e) when (stop.IsCancellationRequested && e is not (ApiException or OperationCanceledException))
+        {
+            throw new OperationCanceledException(stop);
+        }
+
+        async Task<T> Run()
+        {
+            var (opened, reach) = await OpenForConsole(provider, ForMySqlRun(cs), stop);
+            await using var conn = opened;
+            var session = await SessionOf(conn, limit, stop);
+            using var halt = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            using var done = new CancellationTokenSource();
+            var halting = HaltWhenCancelled(conn, null, reach, session, null, halt.Token, done.Token,
+                ended => unanswered.TrySetResult(ended));
+            try
+            {
+                stop.ThrowIfCancellationRequested();
+                return await work(conn, CancellationToken.None);
+            }
+            // The driver gave up on the statement, not the server: past its time limit the connection is only closed.
+            catch (MySqlException e) when (e.ErrorCode == MySqlErrorCode.CommandTimeoutExpired)
+            {
+                halt.Cancel();
+                throw new ApiException(400, TooSlow);
+            }
+            finally
+            {
+                done.Cancel();
+                await halting;
+            }
+        }
     }
 
     // ───────────────────────────── connect ─────────────────────────────
@@ -180,7 +247,7 @@ public sealed partial class DbService
     /// MySQL is never cancelled: a run that does not return is answered without it, by <paramref name="answer"/>,
     /// which is told whether the session was ended.
     /// </summary>
-    static async Task HaltWhenCancelled(DbConnection conn, DbCommand cmd, string cs, ServerSession session, DbConnection? ready,
+    static async Task HaltWhenCancelled(DbConnection conn, DbCommand? cmd, string cs, ServerSession session, DbConnection? ready,
         CancellationToken stop, CancellationToken done, Action<bool> answer)
     {
         if (conn is not (NpgsqlConnection or MySqlConnection or SqlConnection)) return;
@@ -232,7 +299,7 @@ public sealed partial class DbService
 
         void Cancel()
         {
-            try { cmd.Cancel(); }
+            try { cmd?.Cancel(); }
             catch (Exception ex) { Console.Error.WriteLine($"Stopping a query failed: {ex.Message}"); }
         }
     }

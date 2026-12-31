@@ -19,6 +19,7 @@ function Benchmark({ result }) {
   const { sameRows, queries } = compare(result.queries);
   return html`<div style="display:flex;flex-direction:column;gap:10px">
     ${result.timedOut && Warning('The benchmark ran out of time, so these timings are incomplete. A query with only its first run is not ranked.')}
+    ${result.notice && Warning(result.notice)}
     ${!sameRows && Warning('These queries return different numbers of rows, so only those that return the same number are compared.')}
     <div class="grid-wrap"><table class="dgrid">
       <thead><tr><th>#</th><th>Query</th><th>Median</th><th></th><th>Rows</th><th>Min</th><th>95%</th><th>Runs</th></tr></thead>
