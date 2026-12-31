@@ -245,9 +245,9 @@ public sealed partial class DbService
     [GeneratedRegex(@"'(?:\\.|[^'\\])*'|""(?:\\.|[^""\\])*""|`[^`]*`|\bload\s+(?:data|xml)\s+(?:(?:low_priority|concurrent)\s+)?local\s+infile\s*(?:_\w+\s*)?(?<file>'(?:\\.|''|[^'\\])*'|""(?:\\.|""""|[^""\\])*"")", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex LoadLocalFile();
 
-    // A named pipe holds nothing until it is opened, and whatever opens it here takes what is written to it. So on
-    // macOS what holds nothing, or is a link, is only asked about. A file with something in it is opened, which also
-    // tells of a folder that is kept private. Windows keeps no pipes among its files.
+    // A named pipe holds nothing until it is opened, and whatever opens it here takes what is written to it. So outside
+    // Windows, which keeps no pipes among its files, what holds nothing, or is a link, is only asked about. A file with
+    // something in it is opened, which also tells of a folder that is kept private.
     static bool CanRead(string name)
     {
         if (name.Contains('\0')) return false;
@@ -255,7 +255,7 @@ public sealed partial class DbService
         {
             // Asked by the full path .NET opens, which the driver does too.
             var file = new FileInfo(name);
-            if (OperatingSystem.IsMacOS() && !Directory.Exists(name) && access(file.FullName, ReadAccess) == 0
+            if (!OperatingSystem.IsWindows() && !Directory.Exists(name) && access(file.FullName, ReadAccess) == 0
                 && (file.LinkTarget is not null || file.Length == 0)) return true;
             File.OpenRead(name).Dispose();
             return true;

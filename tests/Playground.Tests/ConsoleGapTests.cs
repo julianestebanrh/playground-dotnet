@@ -291,7 +291,7 @@ public sealed class ConsoleGapTests : IAsyncLifetime
     [InlineData(true)]
     public async Task MySql_loads_from_a_named_pipe(bool throughALink)
     {
-        if (!OperatingSystem.IsMacOS()) return;
+        if (OperatingSystem.IsWindows()) return;
         var id = Verified();
         await Table(id);
         var pipe = Path.Combine(folder, "pipe");
