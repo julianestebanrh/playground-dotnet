@@ -1518,6 +1518,93 @@ public sealed class ConsoleStopTests : IAsyncLifetime
 
         Assert.False(Assert.Single(table.Columns).Pk);
     }
+
+    // ── MySQL's connection test behind the same proxies ──
+
+    // The server never gets the test's statement, so its answer never comes.
+    static bool Unheard(Span<byte> said) => said.EndsWith("select 1"u8);
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_connection_test_answers_with_the_version_or_why_not()
+    {
+        var cs = Environment.GetEnvironmentVariable(Variable("mysql"))!;
+        var wrong = new MySqlConnector.MySqlConnectionStringBuilder(cs) { Password = "not-the-password" }.ConnectionString;
+
+        var right = await db.TestRawAsync("mysql", cs, CancellationToken.None);
+        var refused = await db.TestRawAsync("mysql", wrong, CancellationToken.None);
+
+        Assert.True(right.Ok, right.Error);
+        Assert.False(string.IsNullOrEmpty(right.Version));
+        Assert.False(refused.Ok);
+        Assert.Contains("Access denied", refused.Error);
+    }
+
+    // The page was left, or the test ran out of its own time.
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MySql_connection_test_given_up_on_ends_its_own_session(bool left)
+    {
+        var (host, port) = Address("mysql");
+        await using var victim = await Victim();
+        var number = victim.ServerThread;
+        var kills = new Kills();
+        using var proxy = new RelayProxy(host, port, bytes => Renumber(bytes.Span, number),
+            swallows: said => { kills.Hear(said); return Unheard(said); });
+        using var givenUp = new CancellationTokenSource();
+        if (left) givenUp.CancelAfter(TimeSpan.FromSeconds(2));
+        var untouched = Sleep(victim, left ? 5 : 15);
+
+        var test = await db.TestRawAsync("mysql", Through("mysql", proxy), givenUp.Token);
+
+        Assert.True(proxy.Changed, "The test was not given the other session's number.");
+        Assert.False(test.Ok);
+        if (!left) Assert.Equal(Unanswered, test.Error);
+        Assert.Equal(0, await untouched);
+        Assert.DoesNotContain(kills.All, kill => kill.Contains($" {number}"));
+        Assert.StartsWith("kill ", Assert.Single(kills.All));
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_connection_test_ends_its_own_session_past_the_drivers_time_limit()
+    {
+        var (host, port) = Address("mysql");
+        await using var victim = await Victim();
+        var number = victim.ServerThread;
+        var kills = new Kills();
+        using var proxy = new RelayProxy(host, port, bytes => Renumber(bytes.Span, number),
+            swallows: said => { kills.Hear(said); return Unheard(said); });
+        var untouched = Sleep(victim, 5);
+
+        var test = await db.TestRawAsync("mysql", Through("mysql", proxy) + ";Default Command Timeout=2", CancellationToken.None);
+
+        Assert.Equal((false, Unanswered), (test.Ok, test.Error));
+        Assert.Equal(0, await untouched);
+        Assert.DoesNotContain(kills.All, kill => kill.Contains($" {number}"));
+        Assert.StartsWith("kill ", Assert.Single(kills.All));
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_connection_test_sends_no_kill_and_says_so_when_its_session_cannot_be_proven()
+    {
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        var asked = 0;
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            // The first to ask which server this is, is the test itself.
+            if (said.IndexOf("concat_ws"u8) >= 0 && Interlocked.Increment(ref asked) > 1) AskedOfAnotherServer(said);
+            return Unheard(said);
+        });
+
+        var test = await db.TestRawAsync("mysql", Through("mysql", proxy) + ";Default Command Timeout=2", CancellationToken.None);
+
+        Assert.Equal((false, Unended), (test.Ok, test.Error));
+        // A driver sends its cancel some seconds after giving up.
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        Assert.Empty(kills.All);
+    }
 }
 
 public sealed class ServerTheoryAttribute : TheoryAttribute

@@ -132,13 +132,13 @@ public sealed partial class DbService
         return options.ConnectionString;
     }
 
-    // ───────────────────────────── Explain, Benchmark and the schema ─────────────────────────────
+    // ───────────────────────────── Explain, Benchmark, the schema and the test ─────────────────────────────
 
     const string MayStillRun = "Its session could not be safely ended, so the query may still be running on the server.";
     const string Unended = TooSlow + " " + MayStillRun;
 
     /// <summary>
-    /// Opens a connection for Explain, Benchmark or the schema and runs their statements on it. <paramref name="work"/> is given
+    /// Opens a connection for Explain, Benchmark, the schema or the connection test and runs their statements on it. <paramref name="work"/> is given
     /// the token its driver may watch: none for MySQL, whose cancel is a "kill" sent without knowing which server gets
     /// it. A MySQL run that is stopped, or whose statement ran past the driver's time limit, has its session ended as
     /// the console's is; when that cannot be done, it is answered without, with <see cref="Unended"/>.

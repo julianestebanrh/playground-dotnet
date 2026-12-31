@@ -149,18 +149,23 @@ public sealed partial class DbService(ProjectService projects)
         var sw = Stopwatch.StartNew();
         try
         {
+            var limit = TimeSpan.FromSeconds(12);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(12));
-            await using var conn = Create(provider, cs);
-            await conn.OpenAsync(timeout.Token);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "select 1";
-            await cmd.ExecuteScalarAsync(timeout.Token);
-            return new TestResult(true, sw.Elapsed.TotalMilliseconds, conn.ServerVersion, null);
+            timeout.CancelAfter(limit);
+            var version = await OnConnection(provider, cs, limit, async (conn, driver) =>
+            {
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = "select 1";
+                await cmd.ExecuteScalarAsync(driver);
+                return conn.ServerVersion;
+            }, timeout.Token);
+            return new TestResult(true, sw.Elapsed.TotalMilliseconds, version, null);
         }
         catch (Exception ex)
         {
-            return new TestResult(false, sw.Elapsed.TotalMilliseconds, null, Reason(ex).Split('\n')[0]);
+            // A MySQL test past its limit is stopped from outside: what that throws does not say why.
+            var late = provider == "mysql" && ex is OperationCanceledException && !ct.IsCancellationRequested;
+            return new TestResult(false, sw.Elapsed.TotalMilliseconds, null, late ? TooSlow : Reason(ex).Split('\n')[0]);
         }
     }
 
