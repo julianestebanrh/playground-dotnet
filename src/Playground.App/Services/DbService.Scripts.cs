@@ -200,7 +200,8 @@ public sealed partial class DbService
             var ended = ending is { IsCompleted: true, Result: true };
             // A connection that stopped answering would keep the answer waiting for a session that is gone.
             if (ended) await Task.Delay(TimeSpan.FromSeconds(5), done).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            if (!done.IsCancellationRequested) answer(ended);
+            // A run that lost its connection is over here, not on the server.
+            if (!done.IsCancellationRequested || (!ended && conn.State != ConnectionState.Open)) answer(ended);
             if (session.Server is not null && !await ending) _ = EndLater(conn, cs, session);
             return;
         }
@@ -330,6 +331,7 @@ public sealed partial class DbService
         var elsewhere = new List<DbConnection>();
         var clock = Stopwatch.StartNew();
         var failure = "no new connection reached its server";
+        var pause = 100;
         try
         {
             while (elsewhere.Count < 20 && clock.Elapsed.TotalSeconds < seconds)
@@ -360,7 +362,9 @@ public sealed partial class DbService
                 {
                     await other.DisposeAsync();
                     failure = ex.Message;
-                    await Task.Delay(100);
+                    // A server with no room for a connection is not to be flooded with them.
+                    await Task.Delay(pause);
+                    pause = Math.Min(pause * 2, 1000);
                 }
             }
             Console.Error.WriteLine($"Ending a query's session failed: {failure}");

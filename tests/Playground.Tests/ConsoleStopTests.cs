@@ -852,7 +852,7 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         var id = await Server("mysql");
         var (host, port) = Address("mysql");
         var refused = 0;
-        using var proxy = new RelayProxy(host, port, refuses: () => Interlocked.Increment(ref refused) <= 30);
+        using var proxy = new RelayProxy(host, port, refuses: () => Interlocked.Increment(ref refused) <= 5);
 
         var (result, _) = await RunsThrough(proxy, "select sleep(5); delete from {t}");
 
@@ -888,6 +888,29 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.InRange(took, TimeSpan.Zero, TimeSpan.FromSeconds(10));
         // A driver sends its cancel some seconds after the stop.
         await Task.Delay(TimeSpan.FromSeconds(8));
+        Assert.Empty(kills.All);
+    }
+
+    // The console's own connection is cut just after the limit, while its session is still not proven.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_says_the_script_may_still_run_when_its_connection_is_cut_after_the_stop()
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        var asked = 0;
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            // The first to ask which server this is, is the console itself; the others get no answer.
+            return said.IndexOf("concat_ws"u8) >= 0 && Interlocked.Increment(ref asked) > 1;
+        });
+        var cut = Task.Run(async () => { await Task.Delay(TimeSpan.FromSeconds(2.5)); proxy.CutTheFirst(); });
+
+        var (result, _) = await RunsThrough(proxy, "select sleep(12); delete from {t}");
+        await cut;
+
+        Assert.Equal(StillRunning, result.Error);
         Assert.Empty(kills.All);
     }
 
@@ -1140,6 +1163,9 @@ sealed class RelayProxy : IDisposable
     public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
 
     int busy;
+    TcpClient? theFirst;
+
+    public void CutTheFirst() => theFirst?.Dispose();
 
     /// <summary>How many connections after the first a client has open.</summary>
     public int Busy => Volatile.Read(ref busy);
@@ -1153,6 +1179,7 @@ sealed class RelayProxy : IDisposable
         {
             var client = await listener.AcceptTcpClientAsync();
             clients.Add(client);
+            if (number == 0) theFirst = client;
             _ = Open(client, host, port, first: number == 0);
         }
     }
