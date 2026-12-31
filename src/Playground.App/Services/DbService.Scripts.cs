@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
@@ -596,15 +597,31 @@ public sealed partial class DbService
 
     // ───────────────────────────── values ─────────────────────────────
 
+    // Npgsql loads a database's types once for a connection string, so the value of one made later cannot be read.
+    // They are loaded again before the run that follows a script that makes one, or a value that could not be read.
+    readonly ConcurrentDictionary<string, bool> staleTypes = new();
+
+    async Task ReloadTypes(DbConnection conn, string cs, string sql, CancellationToken ct)
+    {
+        if (conn is not NpgsqlConnection postgres) return;
+        // Forgotten first: a server that will not answer this must not fail every run after it.
+        if (staleTypes.TryRemove(cs, out _)) await postgres.ReloadTypesAsync(ct);
+        if (Regex.IsMatch(sql, @"\bcreate\s+(type|domain|extension)\b", RegexOptions.IgnoreCase)) staleTypes[cs] = true;
+    }
+
     /// <summary>
     /// A server has run the whole script before its values are read, so one that cannot be read must not look like a
     /// failure that stopped it: what comes after has run. It is shown as well as it can be instead.
     /// </summary>
-    static object? Value(DbDataReader reader, int i)
+    static object? Value(DbDataReader reader, int i, ref bool unreadable)
     {
         if (reader.IsDBNull(i)) return null;
         try { return reader is NpgsqlDataReader postgres ? PostgresValue(postgres, i) : reader.GetValue(i); }
-        catch (Exception) when (reader is NpgsqlDataReader or MySqlDataReader or SqlDataReader) { return Unreadable(reader, i); }
+        catch (Exception) when (reader is NpgsqlDataReader or MySqlDataReader or SqlDataReader)
+        {
+            unreadable = true;
+            return Unreadable(reader, i);
+        }
     }
 
     // Npgsql reads an interval as a TimeSpan, which drops negative months and wraps around when it is too long.
@@ -717,7 +734,22 @@ public sealed partial class DbService
                 && !shown.Any(c => c is '{' or '}' or ',' or '"' or '\\' || char.IsWhiteSpace(c));
             // An array inside another keeps its braces.
             if (plain || value is Array and not byte[]) return shown;
-            return $"\"{shown.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"";
+            return Quoted(shown);
         }
     }
+
+    // As PostgreSQL writes an "hstore", which stops once it is longer than what is shown too.
+    static string HstoreText(Dictionary<string, string?> pairs)
+    {
+        var text = new StringBuilder();
+        foreach (var (key, value) in pairs)
+        {
+            if (text.Length > 4000) break;
+            if (text.Length > 0) text.Append(", ");
+            text.Append(Quoted(key)).Append("=>").Append(value is null ? "NULL" : Quoted(value));
+        }
+        return text.ToString();
+    }
+
+    static string Quoted(string s) => $"\"{s.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"";
 }

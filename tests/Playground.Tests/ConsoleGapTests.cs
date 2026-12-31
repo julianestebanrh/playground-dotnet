@@ -91,6 +91,76 @@ public sealed class ConsoleGapTests : IAsyncLifetime
         Assert.Equal(4001, shown.Length);
     }
 
+    /// <summary>The console creates the extension itself, so its driver had loaded the types without it.</summary>
+    async Task<string> WithHstore()
+    {
+        var id = Add("postgres", Env("PG_TEST_POSTGRES"));
+        Assert.Null((await Run(id, "create extension if not exists hstore")).Error);
+        return id;
+    }
+
+    // As PostgreSQL writes them.
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData("""select 'a=>1, b=>NULL, c=>"NULL"'::hstore""", """
+        "a"=>"1", "b"=>NULL, "c"=>"NULL"
+        """)]
+    [InlineData("""select '"c d"=>"e\"f\\g"'::hstore""", """
+        "c d"=>"e\"f\\g"
+        """)]
+    [InlineData("select ''::hstore, null::hstore", " | NULL")]
+    [InlineData("select array['a=>1'::hstore, null, '']", """{"\"a\"=>\"1\"",NULL,""}""")]
+    [InlineData("select row(1, 'a=>NULL'::hstore)", """{1,"\"a\"=>NULL"}""")]
+    [InlineData("select row(array['a=>1'::hstore])", """{{"\"a\"=>\"1\""}}""")]
+    public async Task PostgreSql_shows_an_hstore(string select, string shown) =>
+        Assert.Equal(shown, Shown(await Run(await WithHstore(), select)));
+
+    [ServerFact("PG_TEST_POSTGRES")]
+    public async Task PostgreSql_names_and_cuts_a_long_hstore()
+    {
+        var result = await Run(await WithHstore(), "select hstore(array_agg(i::text), array_agg(repeat('x', 100))) from generate_series(1, 100) i");
+
+        Assert.Equal("hstore", result.Sets[0].Columns[0].Type);
+        var shown = Shown(result);
+        Assert.EndsWith("…", shown);
+        Assert.Equal(4001, shown.Length);
+    }
+
+    /// <summary>An enum type of the labels "happy" and "very sad", made over the connection given.</summary>
+    async Task Mood(string id)
+    {
+        Assert.Null((await Run(id, $"create type {t}_mood as enum ('happy', 'very sad')")).Error);
+        cleanup.Add((id, $"drop type {t}_mood"));
+    }
+
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData("select 'very sad'::{mood}", "very sad")]
+    [InlineData("select array['happy', 'very sad', null]::{mood}[]", """{happy,"very sad",NULL}""")]
+    [InlineData("select row('very sad'::{mood}, array['happy'::{mood}])", """{"very sad",{happy}}""")]
+    public async Task PostgreSql_shows_an_enum_the_console_has_just_created(string select, string shown)
+    {
+        var id = Add("postgres", Env("PG_TEST_POSTGRES") + $";Application Name={t}");
+        Assert.Null((await Run(id, "select 1")).Error);
+        await Mood(id);
+
+        Assert.Equal(shown, Shown(await Run(id, select.Replace("{mood}", $"{t}_mood"))));
+    }
+
+    // Nothing tells the console of a type made by someone else until it meets it: the next run shows it.
+    [ServerTheory("PG_TEST_POSTGRES")]
+    [InlineData("select 'very sad'::{mood}", "very sad")]
+    [InlineData("select array['very sad'::{mood}]", """{"very sad"}""")]
+    [InlineData("select row('very sad'::{mood})", """{"very sad"}""")]
+    public async Task PostgreSql_shows_an_enum_created_by_someone_else_on_the_next_run(string select, string shown)
+    {
+        var console = Add("postgres", Env("PG_TEST_POSTGRES") + $";Application Name={t}");
+        Assert.Null((await Run(console, "select 1")).Error);
+        await Mood(Add("postgres", Env("PG_TEST_POSTGRES")));
+        select = select.Replace("{mood}", $"{t}_mood");
+
+        Assert.StartsWith("(unreadable ", Shown(await Run(console, select)));
+        Assert.Equal(shown, Shown(await Run(console, select)));
+    }
+
     // Npgsql makes the parts of a record itself, an interval into a TimeSpan that may be another value.
     [ServerTheory("PG_TEST_POSTGRES")]
     [InlineData("select row(interval '-1 mon')", "(unreadable record value)")]

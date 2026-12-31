@@ -216,6 +216,7 @@ public sealed partial class DbService(ProjectService projects)
             if (provider == "mysql") RefuseUnreadableFiles(cs, sql);
             var (opened, reach) = await OpenForConsole(provider, cs, timeout.Token);
             await using var conn = opened;
+            await ReloadTypes(conn, cs, sql, timeout.Token);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
             StopWhenCancelled(conn, stop.Token);
             var session = await SessionOf(conn, ConsoleLimit, timeout.Token);
@@ -251,7 +252,10 @@ public sealed partial class DbService(ProjectService projects)
                         {
                             if (rows.Count >= maxRows) { truncated = true; break; }
                             var row = new object?[reader.FieldCount];
-                            for (var i = 0; i < row.Length; i++) row[i] = Cell(Value(reader, i));
+                            var unreadable = false;
+                            for (var i = 0; i < row.Length; i++) row[i] = Cell(Value(reader, i, ref unreadable));
+                            // It may be of a type made since the driver loaded them, or hold one.
+                            if (unreadable && conn is NpgsqlConnection) staleTypes[cs] = true;
                             rows.Add(row);
                         }
                         lock (sets) sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
@@ -318,7 +322,12 @@ public sealed partial class DbService(ProjectService projects)
 
     static string TypeName(DbDataReader r, int i)
     {
-        try { return r.GetFieldType(i)?.Name ?? ""; } catch { return ""; }
+        try
+        {
+            var type = r.GetFieldType(i);
+            return type == typeof(Dictionary<string, string>) ? "hstore" : type?.Name ?? "";
+        }
+        catch { return ""; }
     }
 
     static object? Cell(object? v) => v switch
@@ -338,6 +347,7 @@ public sealed partial class DbService(ProjectService projects)
         Guid g => g.ToString(),
         TimeSpan ts => ts.ToString(),
         System.Collections.BitArray bits => Cut(Bits(bits)),
+        Dictionary<string, string?> pairs => Cut(HstoreText(pairs)),
         Array array => Cut(ArrayText(array)),
         _ => v.ToString(),
     };
