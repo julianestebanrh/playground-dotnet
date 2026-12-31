@@ -1,7 +1,10 @@
+using System.Collections;
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
+using System.Globalization;
 using System.Numerics;
+using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 using MySqlConnector;
@@ -464,8 +467,50 @@ public sealed partial class DbService
     static object? Value(DbDataReader reader, int i)
     {
         if (reader.IsDBNull(i)) return null;
-        try { return reader.GetValue(i); }
+        try { return reader is NpgsqlDataReader postgres ? PostgresValue(postgres, i) : reader.GetValue(i); }
         catch (Exception) when (reader is NpgsqlDataReader or MySqlDataReader or SqlDataReader) { return Unreadable(reader, i); }
+    }
+
+    // Npgsql reads an interval as a TimeSpan, which drops negative months and wraps around when it is too long.
+    static object PostgresValue(NpgsqlDataReader reader, int i)
+    {
+        var type = reader.GetPostgresType(i).DisplayName;
+        if (type == "interval") return Interval(reader.GetFieldValue<NpgsqlInterval>(i));
+        if (type == "interval[]")
+            return reader.GetFieldValue<NpgsqlInterval?[]>(i).Select(v => v is { } one ? Interval(one) : null).ToArray();
+        try { return reader.GetValue(i); }
+        catch (Exception)
+        {
+            if (WithNulls(reader, i, type) is { } array) return array;
+            throw;
+        }
+    }
+
+    // An array with a NULL among its values is only read as one of nullable values, asked for by name.
+    // "ArrayNullabilityMode" would do it for all of them, but then Npgsql 10 reads no array of timestamps.
+    static object? WithNulls(NpgsqlDataReader reader, int i, string type) => type switch
+    {
+        "boolean[]" => reader.GetFieldValue<bool?[]>(i),
+        "smallint[]" => reader.GetFieldValue<short?[]>(i),
+        "integer[]" => reader.GetFieldValue<int?[]>(i),
+        "bigint[]" => reader.GetFieldValue<long?[]>(i),
+        "real[]" => reader.GetFieldValue<float?[]>(i),
+        "double precision[]" => reader.GetFieldValue<double?[]>(i),
+        "numeric[]" => reader.GetFieldValue<decimal?[]>(i),
+        "uuid[]" => reader.GetFieldValue<Guid?[]>(i),
+        "date[]" => reader.GetFieldValue<DateOnly?[]>(i),
+        "time without time zone[]" => reader.GetFieldValue<TimeOnly?[]>(i),
+        "timestamp without time zone[]" or "timestamp with time zone[]" => reader.GetFieldValue<DateTime?[]>(i),
+        _ => null,
+    };
+
+    // Out of range (infinity, or more hours than a TimeSpan holds) it throws rather than wrap into another value.
+    static object Interval(NpgsqlInterval v)
+    {
+        var time = checked(v.Time * TimeSpan.TicksPerMicrosecond);
+        var total = (Int128)v.Days * TimeSpan.TicksPerDay + time;
+        if (v.Months == 0 && total >= long.MinValue && total <= long.MaxValue) return new TimeSpan((long)total);
+        return $"{v.Months} mons {v.Days} days {new TimeSpan(time)}";
     }
 
     static object Unreadable(DbDataReader reader, int i)
@@ -474,10 +519,6 @@ public sealed partial class DbService
         {
             switch (reader)
             {
-                case NpgsqlDataReader pg when pg.GetDataTypeName(i) == "interval":
-                    var v = pg.GetFieldValue<NpgsqlInterval>(i);
-                    // Out of range (infinity, or more hours than a TimeSpan holds) it must not wrap into another value.
-                    return $"{v.Months} mons {v.Days} days {new TimeSpan(checked(v.Time * TimeSpan.TicksPerMicrosecond))}";
                 case NpgsqlDataReader pg:
                     return pg.GetFieldValue<BigInteger>(i).ToString();
                 case MySqlDataReader mysql:
@@ -490,5 +531,45 @@ public sealed partial class DbService
         }
         catch (Exception) { }
         return $"(unreadable {reader.GetDataTypeName(i)} value)";
+    }
+
+    // What is shown of a long value.
+    static string Cut(string s) => s.Length > 4000 ? s[..4000] + "…" : s;
+
+    static string Bits(BitArray bits) => string.Concat(bits.Cast<bool>().Select(bit => bit ? '1' : '0'));
+
+    // As PostgreSQL writes an array. It stops once it is longer than what is shown.
+    static string ArrayText(Array array)
+    {
+        var text = new StringBuilder();
+        var at = new int[array.Rank];
+        Add(0);
+        return text.ToString();
+
+        void Add(int dimension)
+        {
+            text.Append('{');
+            var first = array.GetLowerBound(dimension);
+            for (var i = first; i <= array.GetUpperBound(dimension) && text.Length <= 4000; i++)
+            {
+                if (i > first) text.Append(',');
+                at[dimension] = i;
+                if (dimension < array.Rank - 1) Add(dimension + 1);
+                else text.Append(Element(array.GetValue(at)));
+            }
+            text.Append('}');
+        }
+
+        static string Element(object? value)
+        {
+            if (value is null) return "NULL";
+            if (value is bool b) return b ? "t" : "f";
+            var shown = Convert.ToString(Cell(value), CultureInfo.InvariantCulture) ?? "";
+            var plain = shown.Length > 0 && !shown.Equals("NULL", StringComparison.OrdinalIgnoreCase)
+                && !shown.Any(c => c is '{' or '}' or ',' or '"' or '\\' || char.IsWhiteSpace(c));
+            // An array inside another keeps its braces.
+            if (plain || value is Array and not byte[]) return shown;
+            return $"\"{shown.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"";
+        }
     }
 }

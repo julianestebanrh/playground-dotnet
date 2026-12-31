@@ -318,7 +318,7 @@ public sealed partial class DbService(ProjectService projects)
     static object? Cell(object? v) => v switch
     {
         null => null,
-        string s => s.Length > 4000 ? s[..4000] + "…" : s,
+        string s => Cut(s),
         bool or int or short or byte or sbyte or ushort or uint => v,
         // Not Math.Abs, which throws on the smallest one.
         long l => l is > 9_007_199_254_740_991L or < -9_007_199_254_740_991L ? l.ToString() : l,
@@ -331,6 +331,8 @@ public sealed partial class DbService(ProjectService projects)
         byte[] bytes => "0x" + Convert.ToHexString(bytes.AsSpan(0, Math.Min(bytes.Length, 32))) + (bytes.Length > 32 ? "…" : ""),
         Guid g => g.ToString(),
         TimeSpan ts => ts.ToString(),
+        System.Collections.BitArray bits => Cut(Bits(bits)),
+        Array array => Cut(ArrayText(array)),
         _ => v.ToString(),
     };
 
