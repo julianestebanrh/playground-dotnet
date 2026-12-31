@@ -1301,6 +1301,51 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         await Task.Delay(TimeSpan.FromSeconds(8));
         Assert.Empty(kills.All);
     }
+
+    // A statement the stop ended has no time of its own to report.
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(2, 55)]
+    [InlineData(60, 2)]
+    public async Task MySql_benchmark_does_not_time_the_statement_it_stopped(int limit, int statement)
+    {
+        var id = await Server("mysql");
+        (db.BenchmarkLimit, db.BenchmarkStatementTimeout) = (TimeSpan.FromSeconds(limit), TimeSpan.FromSeconds(statement));
+
+        var result = await db.BenchmarkAsync(id, "select 1; select sleep(9)", CancellationToken.None);
+
+        Assert.True(result.TimedOut);
+        Assert.Null(result.Notice);
+        Assert.Equal(0, result.Queries[1].Runs);
+        Assert.Null(result.Queries[1].Rows);
+    }
+
+    // The driver's time limit can pass while rows are being read, not only before the first one.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_benchmark_says_so_when_a_statement_times_out_between_its_rows()
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        var away = false;
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            // Once the query is run, not only explained, no new connection reaches the same server.
+            if (Volatile.Read(ref away)) AskedOfAnotherServer(said);
+            if (said.IndexOf("sleep"u8) >= 0 && said.IndexOf("EXPLAIN"u8) < 0) Volatile.Write(ref away, true);
+            return false;
+        });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy)).Id;
+        db.BenchmarkStatementTimeout = TimeSpan.FromSeconds(2);
+
+        var result = await db.BenchmarkAsync(proxied,
+            "select 1; select repeat('x', 60000), sleep(if(n = 1, 0, 8)) from (select 1 n union all select 2) x", CancellationToken.None);
+        db.Remove(proxied);
+
+        Assert.True(result.TimedOut);
+        Assert.Equal("Its session could not be safely ended, so the query may still be running on the server.", result.Notice);
+        Assert.Empty(kills.All);
+    }
 }
 
 public sealed class ServerTheoryAttribute : TheoryAttribute
