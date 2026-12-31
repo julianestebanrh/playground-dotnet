@@ -146,6 +146,7 @@ public sealed partial class DbService
     static async Task<T> OnConnection<T>(string provider, string cs, TimeSpan limit,
         Func<DbConnection, CancellationToken, Task<T>> work, CancellationToken stop)
     {
+        if (provider == "sqlserver") return await OnSqlServer(cs, limit, work, stop);
         if (provider != "mysql")
         {
             await using var conn = Create(provider, cs);
@@ -195,6 +196,36 @@ public sealed partial class DbService
                 done.Cancel();
                 await halting;
             }
+        }
+    }
+
+    /// <summary>
+    /// The same for SQL Server, within <paramref name="limit"/>. Its driver is given the token, which it answers with a
+    /// cancel: <see cref="HaltWhenCancelled"/> ends the wait for a server that does not confirm it.
+    /// </summary>
+    static async Task<T> OnSqlServer<T>(string cs, TimeSpan limit, Func<DbConnection, CancellationToken, Task<T>> work,
+        CancellationToken stop)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        timeout.CancelAfter(limit);
+        await using var conn = new SqlConnection(cs);
+        using var done = new CancellationTokenSource();
+        var halting = HaltWhenCancelled(conn, null, cs, default, null, timeout.Token, done.Token, _ => { });
+        try
+        {
+            await conn.OpenAsync(timeout.Token);
+            return await work(conn, timeout.Token);
+        }
+        // Past the limit, what the driver says is only how it was stopped. -2 is its own time limit.
+        catch (Exception e) when (e is SqlException { Number: -2 } || timeout.IsCancellationRequested && e is not ApiException)
+        {
+            stop.ThrowIfCancellationRequested();
+            throw new ApiException(400, TooSlow);
+        }
+        finally
+        {
+            done.Cancel();
+            await halting;
         }
     }
 
@@ -340,8 +371,8 @@ public sealed partial class DbService
     /// A cancel is lost when it is sent before the server has the statement, between two statements or while nothing
     /// waits on the token, and MySQL answers an interrupted "sleep" without an error and goes on. So MySQL and
     /// PostgreSQL have the whole session ended, from a connection of its own, and SQL Server is cancelled repeatedly.
-    /// MySQL is never cancelled: a run that does not return is answered without it, by <paramref name="answer"/>,
-    /// which is told whether the session was ended.
+    /// MySQL is never cancelled, and a SQL Server may not confirm a cancel: a run that does not return is answered
+    /// without it, by <paramref name="answer"/>, which is told whether the session was ended.
     /// </summary>
     static async Task HaltWhenCancelled(DbConnection conn, DbCommand? cmd, string cs, ServerSession session, DbConnection? ready,
         CancellationToken stop, CancellationToken done, Action<bool> answer)
@@ -378,6 +409,7 @@ public sealed partial class DbService
             if (ahead is { IsCompleted: true, Result: true }) return;
             Cancel();
         }
+        var silent = conn is SqlConnection sql ? CloseIfUnconfirmed(sql, done, answer) : Task.CompletedTask;
         try
         {
             for (var wait = 10; ; wait = Math.Min(wait * 2, 500))
@@ -391,13 +423,24 @@ public sealed partial class DbService
             if (session.Server is not null && !await ahead) _ = EndLater(conn, cs, session);
         }
         // Its connection is disposed of once this returns.
-        finally { await ahead; }
+        finally { await Task.WhenAll(ahead, silent); }
 
         void Cancel()
         {
             try { cmd?.Cancel(); }
             catch (Exception ex) { Console.Error.WriteLine($"Stopping a query failed: {ex.Message}"); }
         }
+    }
+
+    // SqlClient waits for a server to confirm a cancel with no time limit of its own, not even the command's: closing
+    // the connection is what ends the wait. It is the console's own connection, and nothing else is asked to end.
+    static async Task CloseIfUnconfirmed(SqlConnection conn, CancellationToken done, Action<bool> answer)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(5), done).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (done.IsCancellationRequested) return;
+        answer(false);
+        try { conn.Close(); }
+        catch (Exception ex) { Console.Error.WriteLine($"Closing a connection that stopped answering failed: {ex.Message}"); }
     }
 
     // A server too slow to end a session in the time given is given longer, without keeping the answer back.
@@ -416,7 +459,7 @@ public sealed partial class DbService
     /// </summary>
     internal readonly record struct ServerSession(long Number, string? Server);
 
-    // What the user is told when a MySQL script is left as it is.
+    // What the user is told when a script is left as it is.
     const string StillRunning = "The console could not safely end its session, so the script may still be running on the server.";
 
     // The same for every session of one server, and for no other server.

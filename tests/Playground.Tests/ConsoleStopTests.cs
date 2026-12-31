@@ -406,6 +406,115 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.NotNull(result.Error);
     }
 
+    // ── A SQL Server that stops answering ──
+
+    const string Late = "The database did not answer in time.";
+    const string Left = " The console could not safely end its session, so the script may still be running on the server.";
+
+    /// <summary>A saved SQL Server connection that goes through a proxy, which can stop passing on what is said.</summary>
+    (string Id, string Cs, StallingProxy Proxy) Stallable()
+    {
+        var cs = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_SQLSERVER")!);
+        var server = cs.DataSource.Split(',');
+        var proxy = new StallingProxy(server[0], server.Length > 1 ? int.Parse(server[1]) : 1433);
+        cs.DataSource = $"127.0.0.1,{proxy.Port}";
+        var id = db.Add(t + "proxy", "sqlserver", cs.ConnectionString).Id;
+        saved.Add(("sqlserver", id));
+        return (id, cs.ConnectionString, proxy);
+    }
+
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("waitfor delay '00:00:08'", false)]
+    [InlineData("select 1; waitfor delay '00:00:08'", false)]
+    [InlineData("waitfor delay '00:00:08'", true)]
+    public async Task SqlServer_returns_when_the_server_stops_answering_a_run(string script, bool givesUp)
+    {
+        var (id, _, proxy) = Stallable();
+        using var _ = proxy;
+        db.ConsoleLimit = givesUp ? TimeSpan.FromSeconds(60) : TimeSpan.FromSeconds(1);
+        using var givenUp = new CancellationTokenSource();
+
+        var run = db.QueryAsync(id, script, 500, givenUp.Token);
+        await Task.Delay(TimeSpan.FromMilliseconds(500));
+        proxy.Stall();
+        if (givesUp) givenUp.Cancel();
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal((givesUp ? "The run was stopped." : Late) + Left, result.Error);
+    }
+
+    // Its connection comes from the pool, so nothing is asked of the server until the script is sent.
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SqlServer_returns_from_a_run_on_a_server_already_silent(bool pooled)
+    {
+        var (id, _, proxy) = Stallable();
+        using var _ = proxy;
+        if (pooled) Assert.Null((await Run(id, "select 1")).Error);
+        proxy.Stall();
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+
+        var result = await db.QueryAsync(id, "select 1", 500, default).WaitAsync(TimeSpan.FromSeconds(30));
+
+        // With no connection, nothing was sent.
+        Assert.Equal(pooled ? Late + Left : Late, result.Error);
+    }
+
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SqlServer_returns_from_the_schema_of_a_silent_server(bool pooled)
+    {
+        var (id, _, proxy) = Stallable();
+        using var _ = proxy;
+        if (pooled) Assert.Null((await Run(id, "select 1")).Error);
+        proxy.Stall();
+        db.ConsoleLimit = TimeSpan.FromSeconds(1);
+
+        var error = await Assert.ThrowsAsync<ApiException>(
+            () => db.SchemaAsync(id, default).WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Equal(Late, error.Message);
+    }
+
+    // Primary keys are read last, and a schema without them must not pass for the whole one.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task SqlServer_does_not_give_a_schema_without_its_keys_for_a_server_that_goes_silent()
+    {
+        var cs = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_SQLSERVER")!);
+        var server = cs.DataSource.Split(',');
+        var silent = false;
+        // Encrypted only to log in, so that the proxy reads the queries, which are sent as UTF-16.
+        using var proxy = new RelayProxy(server[0], server.Length > 1 ? int.Parse(server[1]) : 1433,
+            swallows: said => silent |= said.IndexOf(Encoding.Unicode.GetBytes("'PRIMARY KEY'")) >= 0);
+        (cs.DataSource, cs.Encrypt) = ($"127.0.0.1,{proxy.Port}", false);
+        var id = db.Add(t + "proxy", "sqlserver", cs.ConnectionString).Id;
+        saved.Add(("sqlserver", id));
+        db.ConsoleLimit = TimeSpan.FromSeconds(3);
+
+        var error = await Assert.ThrowsAsync<ApiException>(
+            () => db.SchemaAsync(id, default).WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.True(silent);
+        Assert.Equal(Late, error.Message);
+    }
+
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SqlServer_returns_from_the_test_of_a_silent_server(bool pooled)
+    {
+        var (id, cs, proxy) = Stallable();
+        using var _ = proxy;
+        if (pooled) Assert.Null((await Run(id, "select 1")).Error);
+        proxy.Stall();
+
+        var test = await db.TestRawAsync("sqlserver", cs, default).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal((false, Late), (test.Ok, test.Error));
+    }
+
     // Between two statements a server has nothing to cancel.
     [ServerTheory("PG_TEST_POSTGRES")]
     [InlineData(false)]

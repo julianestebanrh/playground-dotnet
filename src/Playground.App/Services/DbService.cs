@@ -163,8 +163,8 @@ public sealed partial class DbService(ProjectService projects)
         }
         catch (Exception ex)
         {
-            // A MySQL test past its limit is stopped from outside: what that throws does not say why.
-            var late = provider == "mysql" && ex is OperationCanceledException && !ct.IsCancellationRequested;
+            // A MySQL or SQL Server test past its limit is stopped by the console: what that throws does not say why.
+            var late = provider is "mysql" or "sqlserver" && ex is OperationCanceledException && !ct.IsCancellationRequested;
             return new TestResult(false, sw.Elapsed.TotalMilliseconds, null, late ? TooSlow : Reason(ex).Split('\n')[0]);
         }
     }
@@ -417,9 +417,11 @@ public sealed partial class DbService(ProjectService projects)
                     if (i >= 0) ti.Columns[i] = ti.Columns[i] with { Pk = true };
                 }
         }
-        // Primary keys are a nicety, but a MySQL read stopped or out of time must not pass for a schema without keys.
-        catch (Exception e) when (provider != "mysql"
-            || !ct.IsCancellationRequested && e is not MySqlException { ErrorCode: MySqlErrorCode.CommandTimeoutExpired }) { }
+        // Primary keys are a nicety, but a read stopped or out of time must not pass for a schema without keys.
+        // For SQL Server, the limit is in the driver's token.
+        catch (Exception e) when (provider is "sqlite" or "postgres"
+            || !ct.IsCancellationRequested && !driver.IsCancellationRequested
+            && e is not (MySqlException { ErrorCode: MySqlErrorCode.CommandTimeoutExpired } or SqlException { Number: -2 })) { }
 
         return tables.Values.ToList();
     }
