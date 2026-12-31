@@ -1,5 +1,6 @@
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Numerics;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
@@ -100,7 +101,7 @@ public sealed partial class DbService
     /// <summary>The saved connection string, without what would keep a script of the console from being stopped.</summary>
     static string ForConsole(string provider, string cs)
     {
-        if (provider == "mysql") return WithoutLocalFiles(cs);
+        if (provider == "mysql") return ForMySqlConsole(cs);
         if (provider != "postgres") return cs;
         // Multiplexed, a connection has no session of its own: there would be nothing to end.
         var options = new NpgsqlConnectionStringBuilder(cs);
@@ -109,13 +110,14 @@ public sealed partial class DbService
         return options.ConnectionString;
     }
 
-    // ───────────────────────────── MySQL: files of the client ─────────────────────────────
+    // ───────────────────────────── MySQL ─────────────────────────────
 
     // The driver sends a file a script names only under a verified certificate, and otherwise gives up on it once the
     // server has the whole script, which goes on. Told that the client takes no files, the server stops there itself.
-    static string WithoutLocalFiles(string cs)
+    // A command that runs past the driver's time limit closes its connection instead of sending a "kill".
+    static string ForMySqlConsole(string cs)
     {
-        var options = new MySqlConnectionStringBuilder(cs);
+        var options = new MySqlConnectionStringBuilder(cs) { CancellationTimeout = -1 };
         if (options.SslMode is not (MySqlSslMode.VerifyCA or MySqlSslMode.VerifyFull)) options.AllowLoadLocalInfile = false;
         return options.ConnectionString;
     }
@@ -175,9 +177,11 @@ public sealed partial class DbService
     /// A cancel is lost when it is sent before the server has the statement, between two statements or while nothing
     /// waits on the token, and MySQL answers an interrupted "sleep" without an error and goes on. So MySQL and
     /// PostgreSQL have the whole session ended, from a connection of its own, and SQL Server is cancelled repeatedly.
+    /// MySQL is never cancelled: a run that does not return is answered without it, by <paramref name="answer"/>,
+    /// which is told whether the session was ended.
     /// </summary>
     static async Task HaltWhenCancelled(DbConnection conn, DbCommand cmd, string cs, ServerSession session, DbConnection? ready,
-        CancellationToken stop, CancellationToken done)
+        CancellationToken stop, CancellationToken done, Action<bool> answer)
     {
         if (conn is not (NpgsqlConnection or MySqlConnection or SqlConnection)) return;
         using (var either = CancellationTokenSource.CreateLinkedTokenSource(stop, done))
@@ -189,6 +193,17 @@ public sealed partial class DbService
         if (conn is NpgsqlConnection postgres) NpgsqlConnection.ClearPool(postgres);
         else if (conn is MySqlConnection mysql) await MySqlConnection.ClearPoolAsync(mysql);
         else SqlConnection.ClearPool((SqlConnection)conn);
+        if (conn is MySqlConnection)
+        {
+            var ending = EndSession(conn, cs, session);
+            await Task.WhenAny(ending, Task.Delay(TimeSpan.FromSeconds(5)));
+            var ended = ending is { IsCompleted: true, Result: true };
+            // A connection that stopped answering would keep the answer waiting for a session that is gone.
+            if (ended) await Task.Delay(TimeSpan.FromSeconds(5), done).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (!done.IsCancellationRequested) answer(ended);
+            if (session.Server is not null && !await ending) _ = EndLater(conn, cs, session);
+            return;
+        }
         // The connection opened ahead goes first, for as long as a busy server may take to end the session: a script that
         // catches the cancel swallows one sent before that. Silent, it must not keep the cancel waiting for long.
         var ahead = Task.FromResult(false);
@@ -235,7 +250,10 @@ public sealed partial class DbService
     /// The number the server knows a connection by, and what tells that server from others. Without the second, the
     /// number is not proven to be this connection's there, and no session is ended by it.
     /// </summary>
-    internal readonly record struct ServerSession(int Number, string? Server);
+    internal readonly record struct ServerSession(long Number, string? Server);
+
+    // What the user is told when a MySQL script is left as it is.
+    const string StillRunning = "The console could not safely end its session, so the script may still be running on the server.";
 
     // The same for every session of one server, and for no other server.
     const string PostgresServer = "extract(epoch from pg_postmaster_start_time())::text";
@@ -244,29 +262,39 @@ public sealed partial class DbService
 
     /// <summary>
     /// Asked over the connection itself, before its script. A proxy or a pooler can give a client a number of its own,
-    /// which on the server is another session's or nobody's: then nothing answers.
+    /// which on the server is another session's or nobody's: PostgreSQL then answers nothing, and MySQL is asked for
+    /// the number it goes by instead of the one in the greeting.
     /// </summary>
     internal static async Task<ServerSession> SessionOf(DbConnection conn, TimeSpan limit, CancellationToken ct)
     {
-        var (number, query) = conn switch
-        {
-            NpgsqlConnection postgres => (postgres.ProcessID, $"select {PostgresServer} where pg_backend_pid() = {postgres.ProcessID}"),
-            MySqlConnection mysql => (mysql.ServerThread, $"select {MySqlServer} from dual where connection_id() = {mysql.ServerThread}"),
-            _ => (0, null),
-        };
-        if (query is null) return default;
+        if (conn is not (NpgsqlConnection or MySqlConnection)) return default;
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = query;
-        cmd.CommandTimeout = (int)limit.TotalSeconds + 30;
-        try { return new(number, await cmd.ExecuteScalarAsync(ct) as string); }
+        try
+        {
+            if (conn is NpgsqlConnection postgres)
+            {
+                cmd.CommandText = $"select {PostgresServer} where pg_backend_pid() = {postgres.ProcessID}";
+                cmd.CommandTimeout = (int)limit.TotalSeconds + 30;
+                return new(postgres.ProcessID, await cmd.ExecuteScalarAsync(ct) as string);
+            }
+            // No token here either (see the script's): past its time limit the driver closes the connection.
+            cmd.CommandTimeout = (int)Math.Ceiling(limit.TotalSeconds);
+            // In these words, or ProxySQL answers with a number that is not the one its "kill" goes by.
+            cmd.CommandText = "select connection_id()";
+            var number = Convert.ToInt64(await cmd.ExecuteScalarAsync());
+            ct.ThrowIfCancellationRequested();
+            cmd.CommandText = $"select {MySqlServer}";
+            return new(number, await cmd.ExecuteScalarAsync() as string);
+        }
         // A server that cannot answer it proves nothing, and the script still runs. A connection it broke says why.
-        catch (DbException) when (!ct.IsCancellationRequested && conn.State == ConnectionState.Open) { return new(number, null); }
+        catch (DbException) when (!ct.IsCancellationRequested && conn.State == ConnectionState.Open) { return default; }
     }
 
-    /// <summary>False when the session could not be ended, and a cancel is all there is.</summary>
+    /// <summary>False when the session could not be ended: PostgreSQL has a cancel left, MySQL nothing.</summary>
     internal static async Task<bool> EndSession(DbConnection conn, string cs, ServerSession session, int seconds = 5, DbConnection? ready = null)
     {
         if (session.Server is null) return false;
+        if (conn is MySqlConnection) return await EndMySqlSession(conn, cs, session, seconds);
         await using var opened = ready is null ? Ending(conn, cs, seconds) : null;
         var other = ready ?? opened;
         if (other is null) return false;
@@ -275,15 +303,6 @@ public sealed partial class DbService
             using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
             if (other.State != ConnectionState.Open) await other.OpenAsync(limit.Token);
             await using var cmd = other.CreateCommand();
-            if (conn is MySqlConnection)
-            {
-                // Behind a balancer this can be another server, where the number is someone else's.
-                cmd.CommandText = $"select {MySqlServer}";
-                if (await cmd.ExecuteScalarAsync(limit.Token) as string != session.Server) return false;
-                cmd.CommandText = $"kill {session.Number}";
-                await cmd.ExecuteNonQueryAsync(limit.Token);
-                return true;
-            }
             // "set role none": a login given another role by default may only end its own sessions as itself. For the
             // transaction alone, as a pooler lends the server connection on. Another server has another start time.
             await using var transaction = await other.BeginTransactionAsync(limit.Token);
@@ -294,13 +313,62 @@ public sealed partial class DbService
             await transaction.CommitAsync(limit.Token);
             return ended;
         }
-        // It ended by itself in the meantime.
-        catch (MySqlException ex) when (ex.ErrorCode == MySqlErrorCode.NoSuchThread) { return true; }
-        // Whatever else went wrong, running out of time included, a cancel is what is left.
+        // Whatever went wrong, running out of time included, a cancel is what is left.
         catch (Exception ex)
         {
             Console.Error.WriteLine($"Ending a query's session failed: {ex.Message}");
             return false;
+        }
+    }
+
+    // Behind a balancer a new connection can reach another server, where the number is someone else's: it is tried
+    // again until it reaches the server of the session. Its commands take no token, so that none of them has the driver
+    // send a "kill" of its own.
+    static async Task<bool> EndMySqlSession(DbConnection conn, string cs, ServerSession session, int seconds)
+    {
+        // Kept open until the end: a balancer that picks the least busy server would give the same one again.
+        var elsewhere = new List<DbConnection>();
+        var clock = Stopwatch.StartNew();
+        var failure = "no new connection reached its server";
+        try
+        {
+            while (elsewhere.Count < 20 && clock.Elapsed.TotalSeconds < seconds)
+            {
+                var other = Ending(conn, cs, seconds)!;
+                try
+                {
+                    await other.OpenAsync();
+                    await using var cmd = other.CreateCommand();
+                    cmd.CommandText = $"select {MySqlServer}";
+                    if (await cmd.ExecuteScalarAsync() as string != session.Server)
+                    {
+                        elsewhere.Add(other);
+                        continue;
+                    }
+                    cmd.CommandText = $"kill {session.Number}";
+                    await cmd.ExecuteNonQueryAsync();
+                    await other.DisposeAsync();
+                    return true;
+                }
+                // It ended by itself in the meantime.
+                catch (MySqlException ex) when (ex.ErrorCode == MySqlErrorCode.NoSuchThread)
+                {
+                    await other.DisposeAsync();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    await other.DisposeAsync();
+                    failure = ex.Message;
+                    await Task.Delay(100);
+                }
+            }
+            Console.Error.WriteLine($"Ending a query's session failed: {failure}");
+            return false;
+        }
+        finally
+        {
+            foreach (var other in elsewhere) await other.DisposeAsync();
         }
     }
 
@@ -311,7 +379,8 @@ public sealed partial class DbService
         NpgsqlConnection => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(cs)
             { Pooling = false, Timeout = seconds, CommandTimeout = seconds }.ConnectionString),
         MySqlConnection => new MySqlConnection(new MySqlConnectionStringBuilder(cs)
-            { Pooling = false, ConnectionTimeout = (uint)seconds, DefaultCommandTimeout = (uint)seconds }.ConnectionString),
+            { Pooling = false, ConnectionTimeout = (uint)seconds, DefaultCommandTimeout = (uint)seconds, CancellationTimeout = -1 }
+            .ConnectionString),
         _ => null,
     };
 

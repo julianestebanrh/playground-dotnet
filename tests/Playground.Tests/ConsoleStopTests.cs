@@ -642,8 +642,10 @@ public sealed class ConsoleStopTests : IAsyncLifetime
     static string Through(string provider, RelayProxy proxy, string? user = null, string? password = null)
     {
         var cs = Environment.GetEnvironmentVariable(Variable(provider))!;
+        // Without encryption, so that the proxy reads what is said.
         if (provider == "mysql")
-            return new MySqlConnector.MySqlConnectionStringBuilder(cs) { Server = "127.0.0.1", Port = (uint)proxy.Port }.ConnectionString;
+            return new MySqlConnector.MySqlConnectionStringBuilder(cs)
+            { Server = "127.0.0.1", Port = (uint)proxy.Port, SslMode = MySqlConnector.MySqlSslMode.None, AllowPublicKeyRetrieval = true }.ConnectionString;
         var postgres = new Npgsql.NpgsqlConnectionStringBuilder(cs) { Host = "127.0.0.1", Port = proxy.Port, SslMode = Npgsql.SslMode.Disable };
         if (user is not null) (postgres.Username, postgres.Password) = (user, password);
         return postgres.ConnectionString;
@@ -702,14 +704,255 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         await victim.OpenAsync();
         var number = victim.ServerThread;
 
-        await SparesOnAStop("mysql", victim, bytes =>
+        await SparesOnAStop("mysql", victim, bytes => Renumber(bytes.Span, number), "select sleep(3)");
+    }
+
+    // The greeting: a header of 4 bytes, the protocol 10, the version up to a zero, then the thread id.
+    static bool Renumber(Span<byte> said, int number)
+    {
+        if (said[4] != 10) return false;
+        var at = 5 + said[5..].IndexOf((byte)0) + 1;
+        BinaryPrimitives.WriteInt32LittleEndian(said[at..], number);
+        return true;
+    }
+
+    // ── MySQL behind a proxy or a balancer ──
+
+    const string Unanswered = "The database did not answer in time.";
+    const string StillRunning = Unanswered + " The console could not safely end its session, so the script may still be running on the server.";
+
+    /// <summary>The <c>kill</c> statements said through a proxy, the driver's <c>KILL QUERY</c> among them.</summary>
+    sealed class Kills
+    {
+        readonly ConcurrentQueue<string> said = new();
+
+        public void Hear(ReadOnlySpan<byte> packet)
         {
-            // The greeting: a header of 4 bytes, the protocol 10, the version up to a zero, then the thread id.
-            if (bytes.Span[4] != 10) return false;
-            var at = 5 + bytes.Span[5..].IndexOf((byte)0) + 1;
-            BinaryPrimitives.WriteInt32LittleEndian(bytes.Span[at..], number);
-            return true;
-        }, "select sleep(3)");
+            var text = Encoding.Latin1.GetString(packet);
+            if (text.IndexOf("kill ", StringComparison.OrdinalIgnoreCase) is var at and >= 0) said.Enqueue(text[at..]);
+        }
+
+        public string[] All => [.. said];
+    }
+
+    // Changed by one character, the question is answered as another server would answer it.
+    static bool AskedOfAnotherServer(Span<byte> said)
+    {
+        var at = said.IndexOf("concat_ws(':'"u8);
+        if (at >= 0) said[at + "concat_ws('"u8.Length] = (byte)';';
+        return at >= 0;
+    }
+
+    static async Task<MySqlConnector.MySqlConnection> Victim()
+    {
+        var victim = new MySqlConnector.MySqlConnection(Environment.GetEnvironmentVariable("PG_TEST_MYSQL") + ";Pooling=false");
+        await victim.OpenAsync();
+        return victim;
+    }
+
+    // An interrupted "sleep" answers 1.
+    static async Task<int> Sleep(MySqlConnector.MySqlConnection conn, int seconds)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"select sleep({seconds})";
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync());
+    }
+
+    async Task<(QueryResult Result, TimeSpan Took)> RunsThrough(RelayProxy proxy, string script, bool givesUp = false)
+    {
+        var runs = db.Add(t + "proxied", "mysql", Through("mysql", proxy)).Id;
+        if (!givesUp) db.ConsoleLimit = TimeSpan.FromSeconds(1);
+        using var givenUp = new CancellationTokenSource();
+        if (givesUp) givenUp.CancelAfter(TimeSpan.FromSeconds(1));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        var result = await Run(runs, script.Replace("{t}", t), givenUp.Token);
+        var took = clock.Elapsed;
+        db.ConsoleLimit = TimeSpan.FromSeconds(60);
+        db.Remove(runs);
+        return (result, took);
+    }
+
+    // The number of the greeting is another session's, and the one the server gives is the console's.
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MySql_ends_its_own_session_behind_a_proxy_that_renumbers(bool givesUp)
+    {
+        var id = await Server("mysql");
+        var (host, port) = Address("mysql");
+        await using var victim = await Victim();
+        var number = victim.ServerThread;
+        var kills = new Kills();
+        using var proxy = new RelayProxy(host, port, bytes => Renumber(bytes.Span, number), swallows: said => { kills.Hear(said); return false; });
+        var untouched = Sleep(victim, 5);
+
+        var (result, _) = await RunsThrough(proxy, "select sleep(4); delete from {t}", givesUp);
+
+        Assert.True(proxy.Changed, "The console was not given the other session's number.");
+        if (givesUp) Assert.NotNull(result.Error);
+        else Assert.Equal(Unanswered, result.Error);
+        Assert.Equal(0, await untouched);
+        Assert.Equal(3, await Rows(id));
+        Assert.DoesNotContain(kills.All, kill => kill.Contains($" {number}"));
+        Assert.NotEmpty(kills.All);
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_tries_again_until_it_reaches_the_server_of_its_session()
+    {
+        var id = await Server("mysql");
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        var asked = 0;
+        // The first to ask which server this is, is the console itself. The two that follow reach another one.
+        using var balanced = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            if (said.IndexOf("concat_ws"u8) >= 0 && Interlocked.Increment(ref asked) is 2 or 3) AskedOfAnotherServer(said);
+            return false;
+        });
+
+        var (result, _) = await RunsThrough(balanced, "select sleep(4); delete from {t}");
+
+        Assert.Equal(Unanswered, result.Error);
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        Assert.Equal(3, await Rows(id));
+        Assert.StartsWith("kill ", Assert.Single(kills.All));
+    }
+
+    // A balancer that picks the least busy server gives the same other one again while nothing is kept open there.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_reaches_its_server_through_a_balancer_that_picks_the_least_busy()
+    {
+        var id = await Server("mysql");
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        var asked = 0;
+        RelayProxy? balancer = null;
+        using var proxy = balancer = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            if (said.IndexOf("concat_ws"u8) >= 0 && Interlocked.Increment(ref asked) > 1 && balancer!.Busy < 2) AskedOfAnotherServer(said);
+            return false;
+        });
+
+        var (result, _) = await RunsThrough(proxy, "select sleep(4); delete from {t}");
+
+        Assert.Equal(Unanswered, result.Error);
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        Assert.Equal(3, await Rows(id));
+        Assert.StartsWith("kill ", Assert.Single(kills.All));
+    }
+
+    // A server with no room for another connection has one again a little later.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_ends_its_session_after_many_refused_connections()
+    {
+        var id = await Server("mysql");
+        var (host, port) = Address("mysql");
+        var refused = 0;
+        using var proxy = new RelayProxy(host, port, refuses: () => Interlocked.Increment(ref refused) <= 30);
+
+        var (result, _) = await RunsThrough(proxy, "select sleep(5); delete from {t}");
+
+        Assert.Equal(Unanswered, result.Error);
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, await Rows(id));
+    }
+
+    // Behind a balancer that never gives the server of the session again, or one that stops answering there.
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task MySql_sends_no_kill_and_says_so_when_its_session_cannot_be_proven(bool silent, bool givesUp)
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        var asked = 0;
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            // The first to ask which server this is, is the console itself.
+            if (said.IndexOf("concat_ws"u8) < 0 || Interlocked.Increment(ref asked) == 1) return false;
+            AskedOfAnotherServer(said);
+            return silent;
+        });
+
+        var (result, took) = await RunsThrough(proxy, "select sleep(15); delete from {t}", givesUp);
+
+        if (givesUp) Assert.Contains("may still be running", result.Error);
+        else Assert.Equal(StillRunning, result.Error);
+        Assert.InRange(took, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+        // A driver sends its cancel some seconds after the stop.
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        Assert.Empty(kills.All);
+    }
+
+    // The driver's own time limit, past the console's, must give up on the connection without a "kill" too.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_sends_no_kill_when_the_drivers_time_limit_passes()
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        var kills = new Kills();
+        var asked = 0;
+        using var proxy = new RelayProxy(host, port, swallows: said =>
+        {
+            kills.Hear(said);
+            if (said.IndexOf("concat_ws"u8) >= 0 && Interlocked.Increment(ref asked) > 1) AskedOfAnotherServer(said);
+            return false;
+        });
+
+        await RunsThrough(proxy, "select sleep(40); delete from {t}");
+        // The limit of a second, and the half minute the driver is given past it.
+        await Task.Delay(TimeSpan.FromSeconds(34));
+
+        Assert.Empty(kills.All);
+    }
+
+    // Stopped while connecting or asking which server this is: nothing of the script has been sent, and no "kill" either.
+    [ServerTheory("PG_TEST_MYSQL")]
+    [InlineData("SET NAMES")]
+    [InlineData("concat_ws")]
+    public async Task MySql_sends_no_kill_when_stopped_before_it_knows_its_session(string slow)
+    {
+        var id = await Server("mysql");
+        var (host, port) = Address("mysql");
+        await using var victim = await Victim();
+        var number = victim.ServerThread;
+        var kills = new Kills();
+        using var proxy = new RelayProxy(host, port, bytes => Renumber(bytes.Span, number), swallows: said =>
+        {
+            kills.Hear(said);
+            if (said.IndexOf(Encoding.ASCII.GetBytes(slow)) >= 0) Thread.Sleep(3000);
+            return false;
+        });
+        var untouched = Sleep(victim, 5);
+
+        var (result, _) = await RunsThrough(proxy, "delete from {t}");
+
+        Assert.Equal(Unanswered, result.Error);
+        Assert.Equal(0, await untouched);
+        Assert.Empty(kills.All);
+        Assert.Equal(3, await Rows(id));
+    }
+
+    // ProxySQL answers this question with a number of its own, the one its "kill" goes by, only when asked in these words.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_asks_for_its_number_as_a_proxy_expects()
+    {
+        var (host, port) = Address("mysql");
+        await Server("mysql");
+        var said = new ConcurrentQueue<string>();
+        using var proxy = new RelayProxy(host, port, swallows: packet => { said.Enqueue(Encoding.Latin1.GetString(packet)); return false; });
+
+        var (result, _) = await RunsThrough(proxy, "select 1");
+
+        Assert.Null(result.Error);
+        Assert.Contains(said, text => text.EndsWith("select connection_id()", StringComparison.OrdinalIgnoreCase));
     }
 
     // Behind a balancer, the connection a stop makes can reach another server, where the number is someone else's.
@@ -865,8 +1108,8 @@ enum Opening { Passed, Lost, Unanswered }
 
 delegate Opening Opens(ReadOnlySpan<byte> first);
 
-/// <summary>Whether a proxy drops what a client says, instead of passing it on.</summary>
-delegate bool Swallows(ReadOnlySpan<byte> said);
+/// <summary>Whether a proxy drops what a client says, instead of passing it on. It can change what is passed on.</summary>
+delegate bool Swallows(Span<byte> said);
 
 /// <summary>
 /// Passes connections through to a server. It can change what the server says on the first one, and it can pool the
@@ -883,17 +1126,23 @@ sealed class RelayProxy : IDisposable
     readonly Func<Memory<byte>, bool>? change;
     readonly Opens? opening;
     readonly Swallows? swallows;
+    readonly Func<bool>? refuses;
     readonly bool pools;
 
     public RelayProxy(string host, int port, Func<Memory<byte>, bool>? change = null, bool pools = false, Opens? opening = null,
-        Swallows? swallows = null)
+        Swallows? swallows = null, Func<bool>? refuses = null)
     {
-        (this.change, this.pools, this.opening, this.swallows) = (change, pools, opening, swallows);
+        (this.change, this.pools, this.opening, this.swallows, this.refuses) = (change, pools, opening, swallows, refuses);
         listener.Start();
         _ = Accept(host, port);
     }
 
     public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+    int busy;
+
+    /// <summary>How many connections after the first a client has open.</summary>
+    public int Busy => Volatile.Read(ref busy);
 
     /// <summary>Whether what the server said has been changed.</summary>
     public bool Changed { get; private set; }
@@ -911,6 +1160,7 @@ sealed class RelayProxy : IDisposable
     // A client of the first connection waits for the server to speak first (MySQL), so only later ones are asked.
     async Task Open(TcpClient client, string host, int port, bool first)
     {
+        if (!first && refuses?.Invoke() == true) { client.Close(); return; }
         var said = Array.Empty<byte>();
         if (opening is not null && !first)
         {
@@ -934,6 +1184,7 @@ sealed class RelayProxy : IDisposable
         async Task Up()
         {
             var buffer = new byte[8192];
+            if (!first) Interlocked.Increment(ref busy);
             while (await client.ReadAsync(buffer) is var read and > 0)
             {
                 if (pools && !first && buffer.AsSpan(0, read).EndsWith(Goodbye))
@@ -942,8 +1193,9 @@ sealed class RelayProxy : IDisposable
                     await server.WriteAsync(buffer.AsMemory(0, read - Goodbye.Length));
                     left.TrySetResult(server);
                 }
-                else if (first || swallows?.Invoke(buffer.AsSpan(0, read)) != true) await server.WriteAsync(buffer.AsMemory(0, read));
+                else if (swallows?.Invoke(buffer.AsSpan(0, read)) != true) await server.WriteAsync(buffer.AsMemory(0, read));
             }
+            if (!first) Interlocked.Decrement(ref busy);
             if (!lent) server.Socket.Shutdown(SocketShutdown.Send);
         }
         async Task Down()

@@ -189,8 +189,18 @@ public sealed partial class DbService(ProjectService projects)
     {
         var (provider, cs) = Resolve(id);
         var sw = Stopwatch.StartNew();
+        if (provider == "postgres" && CopiesToClient(sql)) return new QueryResult([], sw.Elapsed.TotalMilliseconds, NoCopyOut);
+        // A MySQL driver cannot be told to give up on a run without sending a "kill" of its own. So an answer does not
+        // wait for a run that could not be stopped: it goes on, and closes its connection once the server is done.
+        var unanswered = new TaskCompletionSource<QueryResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = RunScript(provider, cs, sql, maxRows, sw, unanswered, ct);
+        return await await Task.WhenAny(run, unanswered.Task);
+    }
+
+    async Task<QueryResult> RunScript(string provider, string cs, string sql, int maxRows, Stopwatch sw,
+        TaskCompletionSource<QueryResult> unanswered, CancellationToken ct)
+    {
         var sets = new List<ResultSet>();
-        if (provider == "postgres" && CopiesToClient(sql)) return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, NoCopyOut);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
@@ -210,13 +220,13 @@ public sealed partial class DbService(ProjectService projects)
             // is left when the server stops answering.
             // SQLite's is how long it waits for a lock, which no stop interrupts: it has to end inside the minute.
             cmd.CommandTimeout = conn is SqliteConnection ? 55 : (int)ConsoleLimit.TotalSeconds + 30;
-            // So its cancel is left for when the connection could not be killed, and the answer still has not come.
-            // PostgreSQL's too for a script that catches it, when the session can be ended at once.
+            // MySqlConnector is given no token: cancelled, it sends a "kill" without knowing which server gets it. Npgsql's
+            // cancel waits, for a script that catches it, so that the session can be ended first.
             using var abandoned = new CancellationTokenSource();
             using var late = timeout.Token.Register(() => abandoned.CancelAfter(TimeSpan.FromSeconds(5)));
-            var watched = conn is MySqlConnection || ready is not null ? abandoned.Token : timeout.Token;
+            var watched = conn is MySqlConnection ? CancellationToken.None : ready is not null ? abandoned.Token : timeout.Token;
             using var done = new CancellationTokenSource();
-            var halting = HaltWhenCancelled(conn, cmd, reach, session, ready, timeout.Token, done.Token);
+            var halting = HaltWhenCancelled(conn, cmd, reach, session, ready, timeout.Token, done.Token, AnswerWithoutTheRun);
             try
             {
                 timeout.Token.ThrowIfCancellationRequested();
@@ -236,7 +246,7 @@ public sealed partial class DbService(ProjectService projects)
                             for (var i = 0; i < row.Length; i++) row[i] = Cell(Value(reader, i));
                             rows.Add(row);
                         }
-                        sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
+                        lock (sets) sets.Add(new ResultSet(cols, rows, truncated, reader.RecordsAffected));
                         if (truncated) while (await reader.ReadAsync(watched)) { }
                     } while (sets.Count < 8 && await reader.NextResultAsync(watched));
                     // Statements after the last result shown still run here, inside the time limit. Their rows are read
@@ -246,10 +256,11 @@ public sealed partial class DbService(ProjectService projects)
                     // A statement that returns no rows has no result of its own when another one does (a delete after a
                     // select), so the rows the whole script changed are told first, above any rows. -1 means it only read.
                     if (reader.RecordsAffected >= 0)
-                    {
-                        sets.RemoveAll(s => s.Columns.Count == 0);
-                        sets.Insert(0, new ResultSet([], [], false, reader.RecordsAffected));
-                    }
+                        lock (sets)
+                        {
+                            sets.RemoveAll(s => s.Columns.Count == 0);
+                            sets.Insert(0, new ResultSet([], [], false, reader.RecordsAffected));
+                        }
                     return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, null);
                 }
                 catch
@@ -270,6 +281,13 @@ public sealed partial class DbService(ProjectService projects)
             // Past the limit, what the driver says is only how it was stopped.
             var outOfTime = timeout.IsCancellationRequested && !ct.IsCancellationRequested;
             return new QueryResult(sets, sw.Elapsed.TotalMilliseconds, outOfTime ? TooSlow : Reason(ex));
+        }
+
+        // Called once the run is stopped and its driver still has not returned.
+        void AnswerWithoutTheRun(bool ended)
+        {
+            var why = ct.IsCancellationRequested ? "The run was stopped." : TooSlow;
+            lock (sets) unanswered.TrySetResult(new([.. sets], sw.Elapsed.TotalMilliseconds, ended ? why : $"{why} {StillRunning}"));
         }
     }
 
