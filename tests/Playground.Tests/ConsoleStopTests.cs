@@ -1461,6 +1461,62 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         // A driver sends its cancel some seconds after giving up.
         await Task.Delay(TimeSpan.FromSeconds(8));
         Assert.Empty(kills.All);
+        await EndSchemaReads(); // what is left running here would be counted by the next test
+    }
+
+    static async Task EndSchemaReads()
+    {
+        await using var conn = await Victim();
+        var left = new List<long>();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "select id from information_schema.processlist where info like 'select table%sleep(9)%information_schema%'";
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync()) left.Add(Convert.ToInt64(reader.GetValue(0)));
+        }
+        foreach (var session in left) await Scalar(conn, $"kill {session}");
+    }
+
+    // Given up on between two statements, while the connection is still open.
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_schema_given_up_on_before_its_keys_is_not_returned_without_them()
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        using var givenUp = new CancellationTokenSource();
+        using var proxy = new RelayProxy(host, port, bytes =>
+        {
+            // The answer that lists the columns.
+            if (bytes.Span.IndexOf("IS_NULLABLE"u8) < 0) return false;
+            givenUp.Cancel();
+            return true;
+        });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy)).Id;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.SchemaAsync(proxied, givenUp.Token));
+        db.Remove(proxied);
+
+        Assert.True(proxy.Changed);
+    }
+
+    [ServerFact("PG_TEST_MYSQL")]
+    public async Task MySql_schema_is_listed_when_its_connection_is_lost_at_the_keys()
+    {
+        await Server("mysql");
+        var (host, port) = Address("mysql");
+        RelayProxy? cutter = null;
+        using var proxy = cutter = new RelayProxy(host, port, swallows: said =>
+        {
+            if (said.IndexOf("key_column_usage"u8) < 0) return false;
+            cutter!.CutTheFirst();
+            return true;
+        });
+        var proxied = db.Add(t + "proxied", "mysql", Through("mysql", proxy)).Id;
+
+        var table = Assert.Single(await db.SchemaAsync(proxied, CancellationToken.None), found => found.Name == t);
+        db.Remove(proxied);
+
+        Assert.False(Assert.Single(table.Columns).Pk);
     }
 }
 

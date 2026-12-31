@@ -412,8 +412,9 @@ public sealed partial class DbService(ProjectService projects)
                     if (i >= 0) ti.Columns[i] = ti.Columns[i] with { Pk = true };
                 }
         }
-        // Primary keys are a nicety. A MySQL statement stopped or out of time closes its connection: that is no nicety.
-        catch when (provider != "mysql" || conn.State == ConnectionState.Open) { }
+        // Primary keys are a nicety, but a MySQL read stopped or out of time must not pass for a schema without keys.
+        catch (Exception e) when (provider != "mysql"
+            || !ct.IsCancellationRequested && e is not MySqlException { ErrorCode: MySqlErrorCode.CommandTimeoutExpired }) { }
 
         return tables.Values.ToList();
     }
