@@ -361,6 +361,76 @@ public sealed class ExplainTests : IAsyncLifetime
         finally { db.Remove(saved.Id); }
     }
 
+    [Fact]
+    public async Task A_SqlServer_connection_that_names_no_database_matches_where_its_queries_ran()
+    {
+        var saved = db.Add("nodb-" + name, "sqlserver", "Server=127.0.0.1,1;User ID=u;Password=p;Connect Timeout=1");
+        try
+        {
+            var error = await Assert.ThrowsAsync<ApiException>(() => Explain(AtSqlServer("127.0.0.1,1", "master")));
+
+            Assert.DoesNotContain("Databases panel", error.Message);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Fact]
+    public async Task A_SqlServer_command_with_a_parameter_the_driver_rejects_is_still_listed()
+    {
+        var queries = await Capture("Microsoft.Data.SqlClient", "8.0.0", """
+            using var conn = new Microsoft.Data.SqlClient.SqlConnection("Server=127.0.0.1,1;Database=shop;User ID=u;Password=p;Connect Timeout=1").Profile();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "select @u";
+            cmd.Parameters.Add(new Microsoft.Data.SqlClient.SqlParameter("@u", 1u));
+            try { cmd.ExecuteScalar(); } catch (System.Exception) { }
+            """);
+
+        Assert.Equal("select @u", Assert.Single(queries).GetProperty("text").GetString());
+    }
+
+    // Without a database in it, a connection string lands on the login's own, which is what the query then says.
+    // One that does name it goes first: here the other one's password is wrong.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task A_SqlServer_connection_that_names_no_database_is_asked_on_the_one_the_query_ran_on()
+    {
+        var builder = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_SQLSERVER")!);
+        var database = "plan_db_" + Guid.NewGuid().ToString("N")[..8];
+        await using var conn = new Microsoft.Data.SqlClient.SqlConnection(builder.ConnectionString);
+        await conn.OpenAsync();
+        async Task Server(string text)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = text;
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await Server($"create database {database}");
+        var saved = new List<string>();
+        try
+        {
+            await Server($"create table {database}.dbo.item(id int primary key)");
+            var target = new QueryTarget("sqlserver", builder.DataSource, null, database, null);
+            var request = new ExplainRequest("select * from item", target, [], 0);
+            builder.Remove("Initial Catalog");
+            saved.Add(db.Add("nodb-" + name, "sqlserver", builder.ConnectionString).Id);
+
+            Assert.Contains("on item", Text(await Explain(request)));
+
+            db.Remove(saved[0]);
+            saved.Clear();
+            var wrong = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(builder.ConnectionString) { Password = "x" };
+            saved.Add(db.Add("wrong-" + name, "sqlserver", wrong.ConnectionString).Id);
+            builder.InitialCatalog = database;
+            saved.Add(db.Add("named-" + name, "sqlserver", builder.ConnectionString).Id);
+
+            Assert.Contains("on item", Text(await Explain(request)));
+        }
+        finally
+        {
+            foreach (var id in saved) db.Remove(id);
+            await Server($"drop database {database}");
+        }
+    }
+
     static ExplainRequest AtSqlServer(string server, string database) =>
         new("select 1", new QueryTarget("sqlserver", server, null, database, null), [], 0);
 

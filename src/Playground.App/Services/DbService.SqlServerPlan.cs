@@ -78,10 +78,27 @@ public sealed partial class DbService
         return $"DECLARE {string.Join(", ", declared)};\n";
     }
 
-    static bool MatchesSqlServer(string connectionString, QueryTarget target)
+    /// <summary>
+    /// The saved connection that points where the query ran. One that names no database lands on its login's own,
+    /// which the query then reported (or another, after "use"): it is asked on the one the query ran on. One that
+    /// names that database goes first.
+    /// </summary>
+    string? SavedSqlServer(QueryTarget target)
     {
-        var saved = new SqlConnectionStringBuilder(connectionString);
-        return Address(saved.DataSource) == Address(target.Server ?? "") && saved.InitialCatalog == target.Database;
+        var server = Address(target.Server ?? "");
+        var here = All().Where(c => c.Provider == "sqlserver").Select(c => Readable(c.ConnectionString))
+            .OfType<SqlConnectionStringBuilder>().Where(c => Address(c.DataSource) == server).ToList();
+        if (here.Find(c => c.InitialCatalog == target.Database) is { } named) return named.ConnectionString;
+        if (here.Find(c => c.InitialCatalog.Length == 0) is not { } any) return null;
+        any.InitialCatalog = target.Database ?? "";
+        return any.ConnectionString;
+
+        // SqlClient words a bad value its own ways. A connection that cannot be read matches nothing.
+        static SqlConnectionStringBuilder? Readable(string connectionString)
+        {
+            try { return new SqlConnectionStringBuilder(connectionString); }
+            catch (Exception e) when (e is ArgumentException or FormatException or OverflowException) { return null; }
+        }
     }
 
     // "tcp:host, 1433" is ("HOST", "1433"). The usual port may be left out, but not of a named instance ("host\name"),

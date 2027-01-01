@@ -399,7 +399,9 @@ public static class Pg
                 default: return null;
             }
             if ((length += text?.Length ?? 0) > 8000) return null;
-            args.Add(new { name = p.ParameterName, type = text is null ? null : value!.GetType().Name, dbType = p.DbType.ToString(), value = text });
+            // SqlClient throws from DbType for a value it cannot send (a uint): that command failed, and is still listed.
+            try { args.Add(new { name = p.ParameterName, type = text is null ? null : value!.GetType().Name, dbType = p.DbType.ToString(), value = text }); }
+            catch (ArgumentException) { return null; }
         }
         return args;
     }

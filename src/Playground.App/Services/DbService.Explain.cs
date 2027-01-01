@@ -232,14 +232,14 @@ public sealed partial class DbService
 
     /// <summary>The saved connection that points where the query ran. The program's own credentials never leave it.</summary>
     string SavedConnection(QueryTarget target) =>
-        All().FirstOrDefault(c => c.Provider == target.Provider && Matches(c, target))?.ConnectionString
+        (target.Provider == "sqlserver" ? SavedSqlServer(target)
+            : All().FirstOrDefault(c => c.Provider == target.Provider && Matches(c, target))?.ConnectionString)
         ?? throw new ApiException(400, "This query ran against a database that is not in the Databases panel. Add its connection there.");
 
     static bool Matches(ConnectionInfo connection, QueryTarget target)
     {
         try
         {
-            if (connection.Provider == "sqlserver") return MatchesSqlServer(connection.ConnectionString, target);
             var cs = new DbConnectionStringBuilder { ConnectionString = connection.ConnectionString };
             string Get(params string[] keys) => keys.Select(k => cs.TryGetValue(k, out var v) ? v?.ToString() : null).FirstOrDefault(v => !string.IsNullOrEmpty(v)) ?? "";
             var defaultPort = connection.Provider == "postgres" ? "5432" : "3306";
@@ -249,8 +249,7 @@ public sealed partial class DbService
                 && Port(Get("Port")) == Port(target.Port)
                 && probe.Database == target.Database;
         }
-        // A saved connection that cannot be read matches nothing. SqlClient words a bad value its own ways.
-        catch (Exception e) when (e is ArgumentException or FormatException or OverflowException) { return false; }
+        catch (ArgumentException) { return false; }
     }
 
     static async Task Exec(DbConnection conn, string sql, CancellationToken ct)
