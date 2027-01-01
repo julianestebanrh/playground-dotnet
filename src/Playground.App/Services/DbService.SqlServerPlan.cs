@@ -15,8 +15,8 @@ namespace Playground.App.Services;
 public sealed partial class DbService
 {
     const string CouldChange =
-        "Benchmark does not run a query that uses a sequence, a linked server or a function that calls a procedure: "
-        + "repeating it could change data, and a rollback would not undo it.";
+        "Benchmark does not run a query that uses a sequence, a linked server, CLR code, an encrypted function or a "
+        + "function that calls a procedure: repeating it could change data, and a rollback would not undo it.";
 
     // Reserved words that start or belong to something other than a query: none can name a column or a table unless
     // quoted. "use" also starts a query hint. "next value for" moves a sequence for good.
@@ -63,7 +63,7 @@ public sealed partial class DbService
     }
 
     /// <summary>The plan of the one statement in the server's answer, which is refused when it is not what may be shown or run.</summary>
-    static ResultSet ShownPlan(List<XDocument> documents, bool readsOnly)
+    internal static ResultSet ShownPlan(List<XDocument> documents, bool readsOnly)
     {
         var statements = documents.SelectMany(d => d.Descendants())
             .Where(e => e.Name.LocalName == "Statements" && e.Parent?.Name.LocalName == "Batch")
@@ -72,17 +72,40 @@ public sealed partial class DbService
         var select = type is "SELECT" or "SELECT WITHOUT QUERY" or "XML SELECT" or "JSON SELECT";
         if (readsOnly ? !select : !(select || type is "SELECT INTO" or "INSERT" or "UPDATE" or "DELETE"))
             throw new ApiException(400, readsOnly ? OnlyReads : NoSingleStatement);
-        // The whole answer, which also holds what the functions of the query do.
-        if (readsOnly && documents.SelectMany(d => d.Descendants()).Any(e =>
-                e.Name.LocalName.StartsWith("Remote", StringComparison.Ordinal)
-                || (string?)e.Attribute("FunctionName") == "GetSequenceNext"
-                || ((string?)e.Attribute("StatementType"))?.StartsWith("EXECUTE", StringComparison.Ordinal) == true))
-            throw new ApiException(400, CouldChange);
+        if (readsOnly && CannotTellItOnlyReads(documents)) throw new ApiException(400, CouldChange);
 
         var lines = new List<object?[]>();
         foreach (var plan in statements[0].Elements().Where(e => e.Name.LocalName == "QueryPlan")) AddPlanLines(plan, 0, lines);
         if (lines.Count == 0) lines.Add(["SQL Server reports no steps for this statement."]);
         return new ResultSet([new Col("QUERY PLAN", "String")], lines, false, -1);
+    }
+
+    // The whole answer is read, which also holds what the functions of the query do. It does not hold what an
+    // encrypted function or CLR code does, so a query that uses one of them is not known to only read.
+    static bool CannotTellItOnlyReads(List<XDocument> documents)
+    {
+        var all = documents.SelectMany(d => d.Descendants()).ToList();
+        // The functions whose statements the answer lists. An encrypted one has none, and neither has the call of a
+        // recursive function to itself, which the outer call shows.
+        var shown = all.Where(e => e.Name.LocalName == "UDF"
+                && e.Elements().Any(s => s.Name.LocalName == "Statements" && s.HasElements))
+            .Select(e => (string?)e.Attribute("ProcName")).ToHashSet(StringComparer.Ordinal);
+
+        return all.Any(e => e.Name.LocalName switch
+        {
+            var name when name.StartsWith("Remote", StringComparison.Ordinal) => true,
+            "UDF" => !shown.Contains((string?)e.Attribute("ProcName")),
+            // A table function of a database, not of the server itself. A CLR one has no UDF of its own.
+            "TableValuedFunction" => e.Elements().Any(o => o.Name.LocalName == "Object" && o.Attribute("Database") is not null
+                && !shown.Contains($"{(string?)o.Attribute("Database")}.{(string?)o.Attribute("Schema")}.{(string?)o.Attribute("Table")}")),
+            // Scalar functions and methods of types: the server's own types are CLR too.
+            "CLRFunction" => (string?)e.Attribute("Assembly") != "Microsoft.SqlServer.Types",
+            // An aggregate of a database is CLR. The server names its own in one of these two ways.
+            "UDAggObject" => (string?)e.Attribute("Schema") != "sys"
+                && !(e.Attribute("Schema") is null && ((string?)e.Attribute("Table"))?.StartsWith("sys.", StringComparison.Ordinal) == true),
+            _ => (string?)e.Attribute("FunctionName") == "GetSequenceNext"
+                || ((string?)e.Attribute("StatementType"))?.StartsWith("EXECUTE", StringComparison.Ordinal) == true,
+        });
     }
 
     /// <summary>Each operator under <paramref name="element"/> as a line, its inputs indented under it.</summary>

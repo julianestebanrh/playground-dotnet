@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using Microsoft.Data.SqlClient;
 using Playground.App.Core;
 using Playground.App.Services;
@@ -314,6 +315,70 @@ public sealed class SqlServerPlanTests : IAsyncLifetime
         foreach (var sql in (string[])[$"select * from {t}_view", $"select top 1 * from {t}_other"])
             Assert.StartsWith(CouldChange, (await Assert.ThrowsAsync<ApiException>(() => Bench(id, sql))).Message);
     }
+
+    // The plan lists an encrypted function with no statements, so what it calls cannot be seen: it is not run.
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("returns int with encryption as begin declare @r int; exec @r = master.dbo.xp_msver; return @r end", "select dbo.{f}()")]
+    [InlineData("returns @o table(a int) with encryption as begin declare @r int; exec @r = master.dbo.xp_msver; insert @o values(@r); return end",
+        "select * from dbo.{f}()")]
+    public async Task Benchmark_runs_no_function_whose_body_the_plan_does_not_show(string body, string sql)
+    {
+        var id = await Real();
+        await Make($"create function {t}_hidden() {body}", $"drop function {t}_hidden");
+        var ran = false;
+        db.BeforeFirstRun = _ => ran = true;
+
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench(id, sql.Replace("{f}", $"{t}_hidden")));
+
+        Assert.StartsWith(CouldChange, refused.Message);
+        Assert.False(ran);
+    }
+
+    // The plan lists the inner call of a recursive function as empty too: its body is shown by the outer one.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task Benchmark_runs_the_functions_whose_plans_only_read()
+    {
+        var id = await Real();
+        await Make($"create function {t}_rec(@n int) returns int with inline = off as begin declare @r int = 0; if @n > 0 set @r = dbo.{t}_rec(@n - 1); return @r end",
+            $"drop function {t}_rec");
+        await Make($"create function {t}_rows() returns @o table(a int) as begin insert @o select id from {t}; return end", $"drop function {t}_rows");
+
+        var result = await Bench(id, $"""
+            select dbo.{t}_rec(3); select * from dbo.{t}_rows() a cross join dbo.{t}_rows() b;
+            select * from sys.fn_listextendedproperty(null, null, null, null, null, null, null);
+            select geometry::Point(1, 1, 0).STAsText(), string_agg(name, ',') from {t}
+            """);
+
+        Assert.Equal([1, 9, 0, 1], result.Queries.Select(q => q.Rows!.Value));
+    }
+
+    // CLR code needs an assembly on the server, so these are plans as SQL Server 2022 writes them for it.
+    [Theory]
+    [InlineData("""<UserDefinedFunction FunctionName="[d].[dbo].[f]" IsClrFunction="1"><CLRFunction Assembly="mine" Class="F" Method="One" /></UserDefinedFunction>""")]
+    [InlineData("""<UDTMethod><CLRFunction Assembly="mine" Class="Pt" Method="Twice" /></UDTMethod>""")]
+    [InlineData("""<UserDefinedAggregate Distinct="0"><UDAggObject Schema="dbo" Table="clr_last" /></UserDefinedAggregate>""")]
+    [InlineData("""<RelOp PhysicalOp="Table-valued function"><TableValuedFunction><Object Database="[d]" Schema="[dbo]" Table="[clr_rows]" /></TableValuedFunction></RelOp>""")]
+    public void Benchmark_refuses_a_plan_that_runs_CLR_code(string plan)
+    {
+        var refused = Assert.Throws<ApiException>(() => DbService.ShownPlan([Plan(plan)], readsOnly: true));
+
+        Assert.StartsWith(CouldChange, refused.Message);
+        Assert.NotNull(DbService.ShownPlan([Plan(plan)], readsOnly: false)); // Explain runs nothing
+    }
+
+    // The server's own CLR types, aggregates and table functions.
+    [Theory]
+    [InlineData("""<UDTMethod><CLRFunction Assembly="Microsoft.SqlServer.Types" Class="Microsoft.SqlServer.Types.SqlGeometry" Method="STAsText" /></UDTMethod>""")]
+    [InlineData("""<UserDefinedAggregate Distinct="0"><UDAggObject Schema="sys" Table="GeometryUnionAggregate" /></UserDefinedAggregate><UserDefinedAggregate><UDAggObject Table="sys.GeometryUnionAggregate" /></UserDefinedAggregate>""")]
+    [InlineData("""<RelOp PhysicalOp="Table-valued function"><TableValuedFunction><Object Table="[GENERATE_SERIES]" /></TableValuedFunction></RelOp>""")]
+    public void Benchmark_accepts_a_plan_with_the_server_s_own(string plan) =>
+        Assert.NotNull(DbService.ShownPlan([Plan(plan)], readsOnly: true));
+
+    static XDocument Plan(string inside) => XDocument.Parse($"""
+        <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence><Batch><Statements>
+        <StmtSimple StatementType="SELECT"><QueryPlan>{inside}</QueryPlan></StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>
+        """);
 
     [ServerFact("PG_TEST_SQLSERVER")]
     public async Task A_query_the_server_rejects_says_why()
