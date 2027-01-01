@@ -23,6 +23,7 @@ export const S = {
   theme: prefs.get('pg.theme', matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
   dialog: null, palette: false, toasts: [],
   connections: [], docker: null, containers: [], dockerKinds: [],
+  schemaRev: 0, // bumped to make the open table lists load again
 };
 
 const subs = new Set();
@@ -432,6 +433,11 @@ export async function refreshSdks() {
 
 // ───────────── databases ─────────────
 export async function refreshConnections() { try { set({ connections: await api.get('/api/db/connections') }); } catch { /* optional */ } }
+/** The Refresh button: what can change from outside the app, open table lists included. */
+export function reloadDatabases() {
+  set({ schemaRev: S.schemaRev + 1 });
+  return refreshDatabases();
+}
 export async function refreshDatabases() {
   refreshConnections();
   try {

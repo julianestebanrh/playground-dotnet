@@ -507,3 +507,17 @@ test('opening a project with a problem says it, and another project starts witho
   await openProject('fine');
   assert.equal(S.problem, null);
 });
+
+test('Refresh in the Databases view asks the open table lists to load again', async () => {
+  const requested = [];
+  globalThis.fetch = async (path) => {
+    requested.push(path);
+    return new Response(JSON.stringify(path === '/api/docker/status' ? { running: false } : []));
+  };
+  const { S, reloadDatabases } = await import(new URL('js/store.js', root));
+  const before = S.schemaRev;
+
+  await reloadDatabases();
+  assert.notEqual(S.schemaRev, before);
+  assert.ok(requested.includes('/api/db/connections') && requested.includes('/api/docker/status'), `requested only ${requested.join(', ')}`);
+});

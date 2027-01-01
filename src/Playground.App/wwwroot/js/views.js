@@ -3,7 +3,7 @@ import { html, icon, cx, useState, useEffect, useRef, fileIcon, timeAgo } from '
 import { api, enc } from './api.js';
 import {
   S, set, notify, toast, openFile, openSql, newFile, deleteFile, renameFile, openProject, deleteProject, renameProject, duplicateProject, exportProject, importProject,
-  revealProject, cleanProject, updateSettings, addPackage, removePackage, refreshDatabases, refreshConnections, toggleLink, refreshSdks, setSdk, confirmDialog,
+  revealProject, cleanProject, updateSettings, addPackage, removePackage, refreshDatabases, reloadDatabases, refreshConnections, toggleLink, refreshSdks, setSdk, confirmDialog,
 } from './store.js';
 import { Dropdown, Switch, Empty } from './widgets.js';
 
@@ -168,7 +168,7 @@ function SchemaTree({ connId }) {
     let live = true;
     api.get(`/api/db/schema?id=${enc(connId)}`).then((t) => live && setState({ loading: false, tables: t, error: null })).catch((e) => live && setState({ loading: false, tables: [], error: e.message }));
     return () => { live = false; };
-  }, [connId, S.run.status === 'done' ? S.run.seq : 0]);
+  }, [connId, S.schemaRev, S.run.status === 'done' ? S.run.seq : 0]);
   if (state.loading) return html`<div class="skeleton" style="margin:6px 10px;width:70%"></div>`;
   if (state.error) return html`<div class="muted" style="padding:4px 12px;font-size:11.5px">${state.error}</div>`;
   if (state.tables.length === 0) return html`<div class="muted" style="padding:4px 12px;font-size:11.5px">No tables yet. Run a project that creates some.</div>`;
@@ -224,7 +224,7 @@ export function DatabasesView() {
   const [sqliteOpen, setSqliteOpen] = useState(false);
   const d = S.docker;
   return html`<${Head} title="Databases">
-      <${IconBtn} icn="refresh" title="Refresh" onClick=${refreshDatabases} />
+      <${IconBtn} icn="refresh" title="Refresh" onClick=${reloadDatabases} />
       <${IconBtn} icn="plus" title="Add connection" onClick=${() => set({ dialog: { type: 'addConnection' } })} />
     <//>
     <div class="side-body">
