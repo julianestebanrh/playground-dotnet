@@ -11,7 +11,7 @@ public sealed record AddedPackage(string Id, string Version, long RestoreMs, Lis
 /// <summary>Adding a package from nuget.org: the restore is validated at once, and undone when it fails.</summary>
 public sealed partial class ProjectService
 {
-    static readonly string[] AlignedPrefixes = ["Microsoft.EntityFrameworkCore", "Microsoft.Extensions.", "Microsoft.AspNetCore.", "Npgsql.EntityFrameworkCore", "Microsoft.Data.Sqlite", "System."];
+    static readonly string[] AlignedPrefixes = ["Microsoft.EntityFrameworkCore", "Microsoft.Extensions.", "Microsoft.AspNetCore.", "Npgsql.EntityFrameworkCore", "Microting.EntityFrameworkCore", "Microsoft.Data.Sqlite", "System."];
 
     // Adds to one project wait their turn: a restore sees, and judges, only its own package.
     readonly ConcurrentDictionary<string, SemaphoreSlim> adding = new(StringComparer.OrdinalIgnoreCase);

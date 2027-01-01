@@ -123,6 +123,7 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         var sdk = sdks.Resolve(sdkVersion);
         var single = template.Id == FileApp.TemplateId;
         if (single) RequireFileApps(sdk);
+        if (sdk.Major < template.MinSdk) throw new ApiException(400, $"{template.Name} needs the .NET {template.MinSdk} SDK or later.");
 
         name = string.IsNullOrWhiteSpace(name) ? template.Name : name.Trim();
         name = Regex.Replace(name, @"[^A-Za-z0-9 _.\-]", "").Trim().Trim('.');

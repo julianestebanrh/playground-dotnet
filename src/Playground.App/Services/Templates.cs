@@ -5,7 +5,7 @@ public sealed record PackageSpec(string Id, bool Aligned);
 
 public sealed record Template(
     string Id, string Name, string Description, string Icon, string[] Tags,
-    IReadOnlyDictionary<string, string> Files, PackageSpec[] Packages, string? Db = null);
+    IReadOnlyDictionary<string, string> Files, PackageSpec[] Packages, string? Db = null, int MinSdk = 0);
 
 public static class Templates
 {
@@ -39,6 +39,11 @@ public static class Templates
         new("postgres", "PostgreSQL (Docker)", "EF Core + Npgsql against a container you create in the Databases panel.", "elephant", ["ef core", "postgres", "docker"],
             new Dictionary<string, string> { ["Program.cs"] = EfServerProgram("PostgreSQL"), ["Models.cs"] = EfModels, ["ShopContext.cs"] = EfContext("options.UseNpgsql(Pg.Connection())") },
             [new("Npgsql.EntityFrameworkCore.PostgreSQL", true)], "postgres"),
+
+        // Pomelo stops at EF Core 9. Microting's fork of it has a version for 9, 10 and 11, over the same MySqlConnector the console uses.
+        new("mysql", "MySQL (Docker)", "EF Core + MySQL against a container you create in the Databases panel.", "database", ["ef core", "mysql", "docker"],
+            new Dictionary<string, string> { ["Program.cs"] = EfServerProgram("MySQL"), ["Models.cs"] = EfModels, ["ShopContext.cs"] = EfContext("options.UseMySql(Pg.Connection(), ServerVersion.AutoDetect(Pg.Connection()))") },
+            [new("Microting.EntityFrameworkCore.MySql", true)], "mysql", MinSdk: 9),
 
         new("sqlserver", "SQL Server (Docker)", "EF Core + SQL Server against a container you create in the Databases panel.", "server", ["ef core", "sql server", "docker"],
             new Dictionary<string, string> { ["Program.cs"] = EfServerProgram("SQL Server"), ["Models.cs"] = EfModels, ["ShopContext.cs"] = EfContext("options.UseSqlServer(Pg.Connection())") },
