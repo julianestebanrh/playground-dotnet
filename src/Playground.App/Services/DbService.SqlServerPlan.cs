@@ -194,6 +194,11 @@ public sealed partial class DbService
         }, ct);
     }
 
+    const int PlanLines = 500;
+
+    // Written in the plan itself, which is all that some of the places showing it read.
+    static readonly string PlanCut = $"… The plan is cut here: only its first {PlanLines} lines are shown.";
+
     /// <summary>
     /// The plans in the server's answer, which is refused when it is not what may be shown or run: one statement, or
     /// for the writes of a SaveChanges any number of writes.
@@ -213,7 +218,8 @@ public sealed partial class DbService
         if (readsOnly && CannotTellItOnlyReads(documents)) throw new ApiException(400, CouldChange);
 
         var lines = new List<object?[]>();
-        for (var i = 0; i < statements.Count && lines.Count < 500; i++)
+        // One line more than is shown is written, so that the plan is seen to be cut.
+        for (var i = 0; i < statements.Count && lines.Count <= PlanLines; i++)
         {
             var several = statements.Count > 1;
             if (several) lines.Add([$"{types[i]} (statement {i + 1} of {statements.Count})"]);
@@ -221,7 +227,13 @@ public sealed partial class DbService
                 AddPlanLines(plan, several ? 1 : 0, lines);
         }
         if (lines.Count == 0) lines.Add(["SQL Server reports no steps for this statement."]);
-        return new ResultSet([new Col("QUERY PLAN", "String")], lines, false, -1);
+        var cut = lines.Count > PlanLines;
+        if (cut)
+        {
+            lines.RemoveRange(PlanLines, lines.Count - PlanLines);
+            lines.Add([PlanCut]);
+        }
+        return new ResultSet([new Col("QUERY PLAN", "String")], lines, cut, -1);
     }
 
     // The whole answer is read, which also holds what the functions of the query do. An encrypted function is listed
@@ -246,7 +258,7 @@ public sealed partial class DbService
     {
         foreach (var child in element.Elements())
         {
-            if (lines.Count >= 500) return;
+            if (lines.Count > PlanLines) return;
             if (child.Name.LocalName != "RelOp")
             {
                 AddPlanLines(child, depth, lines);

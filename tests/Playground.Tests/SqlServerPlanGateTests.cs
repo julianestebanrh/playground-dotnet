@@ -429,4 +429,77 @@ public sealed class SqlServerPlanGateTests
         Assert.Equal("   where [item].[name]='Table Scan on nothing'", Lines(plan)[1]);
         Assert.Empty(Warnings(plan));
     }
+
+    // ── a plan longer than what is shown ──
+
+    const string PlanCut = "… The plan is cut here: only its first 500 lines are shown.";
+
+    // One line for each operator.
+    static string Operators(int count) =>
+        string.Concat(Enumerable.Repeat(Scan("Index Seek", "[item]", "[ix]"), count));
+
+    [Fact]
+    public void A_plan_of_500_lines_is_shown_whole()
+    {
+        var plan = PlanOf(Operators(500));
+
+        Assert.Equal(500, plan.Rows.Count);
+        Assert.False(plan.Truncated);
+        Assert.DoesNotContain(PlanCut, Lines(plan));
+        Assert.Empty(Warnings(plan));
+    }
+
+    [Theory]
+    [InlineData(501)]
+    [InlineData(900)]
+    public void A_longer_plan_is_cut_and_says_so(int operators)
+    {
+        var plan = PlanOf(Operators(operators));
+
+        var lines = Lines(plan);
+        Assert.Equal(501, lines.Length);
+        Assert.StartsWith("Index Seek on item", lines[499]);
+        Assert.Equal(PlanCut, lines[500]);
+        Assert.True(plan.Truncated);
+        // A scan or a sort may be further down, so the plan is not said to have none.
+        Assert.StartsWith("Only the first 500 lines of the plan", Assert.Single(Warnings(plan)));
+    }
+
+    [Fact]
+    public void A_filter_that_does_not_fit_cuts_the_plan()
+    {
+        var filtered = RelOp("Index Seek",
+            $"<IndexScan>{Table("[item]")}<Predicate><ScalarOperator ScalarString=\"[x]=(1)\" /></Predicate></IndexScan>");
+
+        var plan = PlanOf(Operators(499) + filtered);
+
+        Assert.Equal(PlanCut, Lines(plan)[500]);
+        Assert.DoesNotContain(Lines(plan), l => l.Contains("where"));
+        Assert.True(plan.Truncated);
+    }
+
+    // Each write takes two lines: its header and one operator.
+    static string[] Writes(int count) =>
+        [.. Enumerable.Repeat(Statement("INSERT", Plan(Operators(1))), count)];
+
+    [Fact]
+    public void The_writes_of_a_SaveChanges_that_fit_are_shown_whole()
+    {
+        var plan = Changes(Answer(Writes(250)));
+
+        Assert.Equal(500, plan.Rows.Count);
+        Assert.False(plan.Truncated);
+    }
+
+    [Fact]
+    public void A_SaveChanges_cut_before_all_its_writes_says_so()
+    {
+        var plan = Changes(Answer(Writes(300)));
+
+        var lines = Lines(plan);
+        Assert.Equal(501, lines.Length);
+        Assert.Equal("INSERT (statement 250 of 300)", lines[498]);
+        Assert.Equal(PlanCut, lines[500]);
+        Assert.True(plan.Truncated);
+    }
 }

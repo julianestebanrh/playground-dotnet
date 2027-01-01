@@ -61,6 +61,8 @@ public sealed partial class DbService
                 else if (SqlServerSort().Match(line) is { Success: true } sort) warnings.Add(Sorted($"by {sort.Groups[1].Value}"));
                 else if (SqlServerTemporaryIndex().Match(line) is { Success: true } index) warnings.Add(Temporary(index.Groups[1].Value));
             }
+            if (plan.Truncated)
+                warnings.Add($"Only the first {PlanLines} lines of the plan were checked: a full scan or a sort further down is not pointed out.");
         }
         else if (plan.Columns.FindIndex(c => c.Name.Equals("type", StringComparison.OrdinalIgnoreCase)) is var type and >= 0)
         {
