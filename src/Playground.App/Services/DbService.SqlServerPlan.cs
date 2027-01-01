@@ -11,7 +11,7 @@ namespace Playground.App.Services;
 /// statement it found. That matters because it needs no ';' between statements, and has no read-only transaction:
 /// "select 1 delete from t" is a SELECT and a DELETE to it. The one statement that could end the mode,
 /// "SET SHOWPLAN_XML OFF", it refuses unless it is alone in its batch. A benchmark only runs what this answer shows to be one
-/// SELECT, after <see cref="CouldWrite"/> has read the words, and in a transaction that is rolled back. It runs
+/// SELECT, after <see cref="WritingRefusal"/> has read the words, and in a transaction that is rolled back. It runs
 /// nothing at all on a server where CLR code can run, because the answer does not show every call into it.
 /// </summary>
 public sealed partial class DbService
@@ -44,6 +44,9 @@ public sealed partial class DbService
     [GeneratedRegex(@"(?<![\p{L}_@#$])open(?:query|rowset|datasource)(?![\p{L}\p{Nd}_@#$])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex OtherServer();
 
+    const string SendsItsOwnText =
+        "OPENQUERY, OPENROWSET and OPENDATASOURCE send text of their own to another server, so no plan is asked for them.";
+
     // The lines EF Core's SaveChanges puts in front of its writes, as it writes them.
     [GeneratedRegex(@"\A(?:SET IMPLICIT_TRANSACTIONS OFF;\s+)?SET NOCOUNT ON;")]
     private static partial Regex SaveChangesHeader();
@@ -75,8 +78,7 @@ public sealed partial class DbService
 
     static void RefuseOtherServers(string code)
     {
-        if (OtherServer().IsMatch(code))
-            throw new ApiException(400, "OPENQUERY, OPENROWSET and OPENDATASOURCE send text of their own to another server, so no plan is asked for them.");
+        if (OtherServer().IsMatch(code)) throw new ApiException(400, SendsItsOwnText);
     }
 
     [GeneratedRegex(@"(?<![\p{L}\p{Nd}_@#$])0x[0-9a-f]*", RegexOptions.IgnoreCase)]
@@ -148,12 +150,22 @@ public sealed partial class DbService
         return (host, comma >= 0 ? text[(comma + 1)..].Trim() : host.Contains('\\') ? "" : "1433");
     }
 
-    static bool CouldWrite(string statement)
+    /// <summary>Why the words of this statement keep a benchmark from running it, or null when they only read.</summary>
+    static string? WritingRefusal(string statement)
     {
         var code = WithoutComments("sqlserver", statement, codeOnly: true);
         // "select 1delete from t" is a number and a DELETE: the numbers are taken out first.
         code = Number().Replace(HexNumber().Replace(code, " "), " ");
-        return WritingWords().IsMatch(code) || OtherServer().IsMatch(code);
+        if (OtherServer().IsMatch(code)) return SendsItsOwnText;
+        if (WritingWords().Match(code) is not { Success: true } found) return null;
+        var word = found.Value;
+        // The two of several words, whatever is written between them.
+        if (word.StartsWith("next", StringComparison.OrdinalIgnoreCase))
+            return "Benchmark only runs SELECT queries, and \"next value for\" moves a sequence for good, which a rollback would not undo.";
+        var several = word.StartsWith("end", StringComparison.OrdinalIgnoreCase);
+        if (several) word = "end conversation";
+        return $"Benchmark only runs SELECT queries, and SQL Server could read \"{word}\" here as part of another statement."
+            + (several ? "" : $" If it is a name, quote it: [{word}].");
     }
 
     Task<ResultSet> SqlServerPlan(string cs, string sql, bool readsOnly, bool changes, CancellationToken ct)

@@ -101,9 +101,6 @@ public sealed class SqlServerPlanTests : IAsyncLifetime
     [InlineData("select next value for s")]
     [InlineData("select NEXT /* x */ VALUE\n FOR s")]
     [InlineData("select next\u0001value\u0001for s")]
-    [InlineData("select * from openquery(other, 'delete from t')")]
-    [InlineData("select * from openrowset('MSOLEDBSQL', 'x', 'delete from t') a")]
-    [InlineData("select * from opendatasource('MSOLEDBSQL', 'x').d.dbo.t")]
     [InlineData("select 1 exec('delete from t')")]
     [InlineData("select 1 execute sp_who")]
     [InlineData("select 1 truncate table t")]
@@ -131,6 +128,47 @@ public sealed class SqlServerPlanTests : IAsyncLifetime
 
         Assert.Equal(400, refused.Status);
         Assert.StartsWith(OnlyReads, refused.Message);
+    }
+
+    [Theory]
+    [InlineData("select open from t", "open")]
+    [InlineData("select Use from t", "Use")]
+    [InlineData("select 1 delete from t", "delete")]
+    [InlineData("select 1 end\n conversation 'x'", "end conversation")]
+    public async Task Benchmark_names_the_word_it_refuses_a_query_for(string sql, string word)
+    {
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench(Nowhere(), sql));
+
+        Assert.Equal(400, refused.Status);
+        Assert.StartsWith($"{OnlyReads}, and SQL Server could read \"{word}\" here as part of another statement", refused.Message);
+        Assert.DoesNotContain("INTO", refused.Message);
+        // Only a single word can be quoted as a name.
+        Assert.Equal(!word.Contains(' '), refused.Message.EndsWith($"quote it: [{word}]."));
+    }
+
+    [Theory]
+    [InlineData("select next value for s")]
+    [InlineData("select NEXT /* x */ VALUE\n FOR s")]
+    public async Task Benchmark_says_that_it_does_not_move_a_sequence(string sql)
+    {
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench(Nowhere(), sql));
+
+        Assert.Equal(400, refused.Status);
+        Assert.Equal($"{OnlyReads}, and \"next value for\" moves a sequence for good, which a rollback would not undo.", refused.Message);
+    }
+
+    [Theory]
+    [InlineData("select * from openquery(other, 'delete from t')")]
+    [InlineData("select * from openrowset('MSOLEDBSQL', 'x', 'delete from t') a")]
+    [InlineData("select * from opendatasource('MSOLEDBSQL', 'x').d.dbo.t")]
+    // Said first, when a word would refuse it too.
+    [InlineData("select 1 delete from openquery(other, 'x')")]
+    public async Task Benchmark_says_why_it_refuses_what_goes_to_another_server(string sql)
+    {
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench(Nowhere(), sql));
+
+        Assert.Equal(400, refused.Status);
+        Assert.StartsWith("OPENQUERY, OPENROWSET and OPENDATASOURCE", refused.Message);
     }
 
     // Getting as far as failing to connect means the text was accepted.

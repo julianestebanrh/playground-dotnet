@@ -32,7 +32,7 @@ public sealed class SqlServerPlanGateTests
     static ResultSet Changes(params string[] documents) =>
         Private<ResultSet>("ShownPlan", documents.Select(XDocument.Parse).ToList(), false, true);
 
-    static bool CouldWrite(string statement) => Private<bool>("CouldWrite", statement);
+    static bool CouldWrite(string statement) => Private<string?>("WritingRefusal", statement) is not null;
 
     static List<string> Warnings(ResultSet plan) => Private<List<string>>("PlanWarnings", "sqlserver", plan);
 

@@ -96,7 +96,8 @@ public sealed partial class DbService
             var reads = ReadKeyword().IsMatch(statement) && !Into().IsMatch(statement)
                 && (statement.StartsWith("select", StringComparison.OrdinalIgnoreCase) || !WriteKeyword().IsMatch(statement));
             // SQL Server needs no ';' between statements, so its queries are read word by word too.
-            if (!reads || (provider == "sqlserver" && CouldWrite(statement))) throw new ApiException(400, OnlyReads);
+            if (!reads) throw new ApiException(400, OnlyReads);
+            if (provider == "sqlserver" && WritingRefusal(statement) is { } why) throw new ApiException(400, why);
             queries.Add(statement);
         }
         if (queries.Count == 0) throw new ApiException(400, "Write or select at least one SELECT to benchmark.");
