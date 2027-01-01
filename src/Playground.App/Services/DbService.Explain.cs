@@ -29,7 +29,9 @@ public sealed partial class DbService
 
     public async Task<ResultSet> ExplainAsync(string project, ExplainRequest request, CancellationToken ct)
     {
-        var sql = SingleQuery(request.Target?.Provider ?? "", request.Sql);
+        var asked = request.Target?.Provider ?? "";
+        var changes = asked == "sqlserver" ? SavedChanges(request.Sql) : null;
+        var sql = changes ?? SingleQuery(asked, request.Sql);
         var args = request.Args ?? [];
         if (args.Count != request.ParamCount || args.Any(a => a is null))
             throw new ApiException(400, "This query's parameter values were not captured, so its plan cannot be asked for.");
@@ -40,7 +42,7 @@ public sealed partial class DbService
             "postgres" or "mysql" or "sqlserver" => (target.Provider, SavedConnection(target)),
             _ => throw new ApiException(400, NoPlans),
         };
-        return await PlanWithin(provider, cs, sql, args, ct);
+        return await PlanWithin(provider, cs, sql, args, ct, changes is not null);
     }
 
     /// <summary>The SQL console's Explain: one statement, on the database the console is open on.</summary>
@@ -57,8 +59,8 @@ public sealed partial class DbService
     const string NoSingleStatement = "Only a single SELECT, INSERT, UPDATE or DELETE can be explained.";
 
     /// <summary>Asks for the plan within <see cref="PlanTimeout"/>, with any failure worded for the person.</summary>
-    Task<ResultSet> PlanWithin(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct) =>
-        Within(provider, cs, PlanTimeout, "Explain", (bounded, token) => Plan(provider, bounded, sql, args, token), ct);
+    Task<ResultSet> PlanWithin(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct, bool changes = false) =>
+        Within(provider, cs, PlanTimeout, "Explain", (bounded, token) => Plan(provider, bounded, sql, args, token, changes: changes), ct);
 
     const string TooSlow = "The database did not answer in time.";
 
@@ -129,9 +131,11 @@ public sealed partial class DbService
     }
 
     /// <param name="readsOnly">For a benchmark, which on SQL Server only runs what the plan shows to be a read.</param>
-    Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct, bool readsOnly = false)
+    /// <param name="changes">The statements of a SaveChanges on SQL Server, which may be several, all of them writes.</param>
+    Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct,
+        bool readsOnly = false, bool changes = false)
     {
-        if (provider == "sqlserver") return SqlServerPlan(cs, Declarations(args) + sql, readsOnly, ct);
+        if (provider == "sqlserver") return SqlServerPlan(cs, Declarations(args) + sql, readsOnly, changes, ct);
         if (provider == "sqlite") cs = ReadOnlyIfThere(cs);
         // EXPLAIN never runs the statement. The transaction is a second lock, and SQLite is opened read-only instead.
         // MySQL refuses to explain a write in a read-only transaction, so for writes it is only rolled back.
@@ -170,15 +174,19 @@ public sealed partial class DbService
     static string SingleQuery(string provider, string? sql)
     {
         var text = sql ?? "";
-        if (text.TrimEnd().TrimEnd(';').TrimEnd().EndsWith('…')) throw new ApiException(400, "This query was too long to be captured whole.");
+        RefuseCutShort(text);
         var statement = WithoutComments(provider, text).Trim().TrimEnd(';').TrimEnd();
         // Deliberately strict: a ';' inside a string is refused too. "/*!" is SQL that MySQL runs despite looking like a comment.
         if (statement.Contains(';') || text.Contains("/*!", StringComparison.Ordinal) || text.Contains("/*M!", StringComparison.Ordinal)
             || !Explainable().IsMatch(statement))
             throw new ApiException(400, NoSingleStatement);
-        if (provider == "sqlserver" && OtherServer().IsMatch(WithoutComments(provider, statement, codeOnly: true)))
-            throw new ApiException(400, "OPENQUERY, OPENROWSET and OPENDATASOURCE send text of their own to another server, so no plan is asked for them.");
+        if (provider == "sqlserver") RefuseOtherServers(WithoutComments(provider, statement, codeOnly: true));
         return statement;
+    }
+
+    static void RefuseCutShort(string sql)
+    {
+        if (sql.TrimEnd().TrimEnd(';').TrimEnd().EndsWith('…')) throw new ApiException(400, "This query was too long to be captured whole.");
     }
 
     string ReadOnlySqlite(string project, string? file)

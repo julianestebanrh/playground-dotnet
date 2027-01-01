@@ -17,6 +17,7 @@ public sealed class SqlServerPlanGateTests
     const string OneStatement = "Only a single SELECT, INSERT, UPDATE or DELETE can be explained.";
     const string CouldChange = "Benchmark does not run a query that uses";
     const string NoSteps = "SQL Server reports no steps for this statement.";
+    const string OnlyChanges = "After SET NOCOUNT ON";
 
     // ── the private members under test ──
 
@@ -25,7 +26,11 @@ public sealed class SqlServerPlanGateTests
             .Invoke(null, BindingFlags.DoNotWrapExceptions, null, args, null)!;
 
     static ResultSet Shown(bool readsOnly, params string[] documents) =>
-        Private<ResultSet>("ShownPlan", documents.Select(XDocument.Parse).ToList(), readsOnly);
+        Private<ResultSet>("ShownPlan", documents.Select(XDocument.Parse).ToList(), readsOnly, false);
+
+    // What is shown of the writes of a SaveChanges.
+    static ResultSet Changes(params string[] documents) =>
+        Private<ResultSet>("ShownPlan", documents.Select(XDocument.Parse).ToList(), false, true);
 
     static bool CouldWrite(string statement) => Private<bool>("CouldWrite", statement);
 
@@ -123,9 +128,13 @@ public sealed class SqlServerPlanGateTests
         Refused(OneStatement, false, answer);
     }
 
-    // Whether Explain shows one is not settled here: it only has to never run.
+    // Explain shows one only among the writes of a SaveChanges.
     [Fact]
-    public void A_merge_is_never_benchmarked() => Refused(OnlyReads, true, Answer(Statement("MERGE")));
+    public void A_merge_alone_is_neither_shown_nor_run()
+    {
+        Refused(OnlyReads, true, Answer(Statement("MERGE")));
+        Refused(OneStatement, false, Answer(Statement("MERGE")));
+    }
 
     [Theory]
     [InlineData("SELECT", "SELECT")]
@@ -157,6 +166,66 @@ public sealed class SqlServerPlanGateTests
             Refused(OnlyReads, true, documents);
             Refused(OneStatement, false, documents);
         }
+    }
+
+    // ── the writes of a SaveChanges ──
+
+    [Theory]
+    [InlineData("INSERT")]
+    [InlineData("UPDATE")]
+    [InlineData("DELETE")]
+    [InlineData("MERGE")]
+    public void One_write_of_a_SaveChanges_is_shown_without_a_heading(string type) =>
+        Assert.StartsWith("Table " + type, Assert.Single(Lines(Changes(Answer(Statement(type, Plan(RelOp("Table " + type))))))));
+
+    [Fact]
+    public void Several_writes_of_a_SaveChanges_are_shown_wherever_the_answer_lists_them()
+    {
+        var first = Statement("DELETE", Plan(RelOp("Table Delete")));
+        var second = Statement("MERGE", Plan(RelOp("Table Merge")));
+
+        foreach (var documents in (string[][])[[Answer(first, second)], [Batches(first, second)], [Answer(first), Answer(second)]])
+        {
+            var lines = Lines(Changes(documents));
+
+            Assert.Equal(4, lines.Length);
+            Assert.Equal("DELETE (statement 1 of 2)", lines[0]);
+            Assert.StartsWith("   Table Delete", lines[1]);
+            Assert.Equal("MERGE (statement 2 of 2)", lines[2]);
+            Assert.StartsWith("   Table Merge", lines[3]);
+        }
+    }
+
+    [Theory]
+    [InlineData("SELECT")]
+    [InlineData("SELECT WITHOUT QUERY")]
+    [InlineData("SELECT INTO")]
+    [InlineData("TRUNCATE TABLE")]
+    [InlineData("EXECUTE PROC")]
+    [InlineData("DROP OBJECT")]
+    [InlineData("SET ON/OFF")]
+    [InlineData("ASSIGN")]
+    [InlineData("COMMIT TRANSACTION")]
+    [InlineData("insert")]
+    [InlineData(null)]
+    public void Anything_but_a_write_among_them_refuses_them_all(string? type)
+    {
+        var write = Statement("UPDATE", Plan(RelOp("Table Update")));
+
+        foreach (var answer in (string[])[Answer(Statement(type)), Answer(Statement(type), write), Answer(write, Statement(type))])
+        {
+            var refused = Assert.Throws<ApiException>(() => Changes(answer));
+
+            Assert.Equal(400, refused.Status);
+            Assert.StartsWith(OnlyChanges, refused.Message);
+        }
+    }
+
+    [Fact]
+    public void An_answer_with_no_write_is_refused()
+    {
+        foreach (var documents in (string[][])[[], [Answer()]])
+            Assert.StartsWith(OnlyChanges, Assert.Throws<ApiException>(() => Changes(documents)).Message);
     }
 
     // ── what a single SELECT still hides ──

@@ -9,7 +9,8 @@ namespace Playground.App.Services;
 /// <summary>
 /// Plans on SQL Server. Under SHOWPLAN_XML it compiles a batch and runs none of it, and its answer names every
 /// statement it found. That matters because it needs no ';' between statements, and has no read-only transaction:
-/// "select 1 delete from t" is a SELECT and a DELETE to it. A benchmark only runs what this answer shows to be one
+/// "select 1 delete from t" is a SELECT and a DELETE to it. The one statement that could end the mode,
+/// "SET SHOWPLAN_XML OFF", it refuses unless it is alone in its batch. A benchmark only runs what this answer shows to be one
 /// SELECT, after <see cref="CouldWrite"/> has read the words, and in a transaction that is rolled back. It runs
 /// nothing at all on a server where CLR code can run, because the answer does not show every call into it.
 /// </summary>
@@ -42,6 +43,41 @@ public sealed partial class DbService
     // Each sends text of its own to another server, which may run it while only the plan is being asked for.
     [GeneratedRegex(@"(?<![\p{L}_@#$])open(?:query|rowset|datasource)(?![\p{L}\p{Nd}_@#$])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex OtherServer();
+
+    // The lines EF Core's SaveChanges puts in front of its writes, as it writes them.
+    [GeneratedRegex(@"\A(?:SET IMPLICIT_TRANSACTIONS OFF;\s+)?SET NOCOUNT ON;")]
+    private static partial Regex SaveChangesHeader();
+
+    [GeneratedRegex(@"\A(?:insert|update|delete|merge)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex Change();
+
+    const string OnlyChanges =
+        "After SET NOCOUNT ON, as EF Core's SaveChanges sends it, only INSERT, UPDATE, DELETE and MERGE can be explained: "
+        + "not a command that also reads rows back, as for a table declared with a trigger.";
+
+    /// <summary>
+    /// The writes of a SaveChanges without its header, or null when the text does not start with one. They may be
+    /// several, each ended by ';': nothing runs under SHOWPLAN however many there are, and <see cref="ShownPlan"/>
+    /// shows them only when the server says every one is a write.
+    /// </summary>
+    static string? SavedChanges(string? sql)
+    {
+        if (sql is null || SaveChangesHeader().Match(sql) is not { Success: true } header) return null;
+        RefuseCutShort(sql);
+        var changes = sql[header.Length..].Trim();
+        // Strings and quoted names are left out of what is looked at, so what they say counts for nothing.
+        var code = WithoutComments("sqlserver", changes, codeOnly: true);
+        var statements = code.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (statements.Length == 0 || !statements.All(Change().IsMatch)) throw new ApiException(400, OnlyChanges);
+        RefuseOtherServers(code);
+        return changes;
+    }
+
+    static void RefuseOtherServers(string code)
+    {
+        if (OtherServer().IsMatch(code))
+            throw new ApiException(400, "OPENQUERY, OPENROWSET and OPENDATASOURCE send text of their own to another server, so no plan is asked for them.");
+    }
 
     [GeneratedRegex(@"(?<![\p{L}\p{Nd}_@#$])0x[0-9a-f]*", RegexOptions.IgnoreCase)]
     private static partial Regex HexNumber();
@@ -120,7 +156,7 @@ public sealed partial class DbService
         return WritingWords().IsMatch(code) || OtherServer().IsMatch(code);
     }
 
-    Task<ResultSet> SqlServerPlan(string cs, string sql, bool readsOnly, CancellationToken ct)
+    Task<ResultSet> SqlServerPlan(string cs, string sql, bool readsOnly, bool changes, CancellationToken ct)
     {
         // Never from the pool nor reconnected by the driver: a connection without the setting would run the statement.
         // For the same reason there is a transaction, which closing the connection rolls back.
@@ -142,24 +178,36 @@ public sealed partial class DbService
             do
                 while (await reader.ReadAsync(driver)) documents.Add(XDocument.Parse(reader.GetString(0)));
             while (await reader.NextResultAsync(driver));
-            return ShownPlan(documents, readsOnly);
+            return ShownPlan(documents, readsOnly, changes);
         }, ct);
     }
 
-    /// <summary>The plan of the one statement in the server's answer, which is refused when it is not what may be shown or run.</summary>
-    static ResultSet ShownPlan(List<XDocument> documents, bool readsOnly)
+    /// <summary>
+    /// The plans in the server's answer, which is refused when it is not what may be shown or run: one statement, or
+    /// for the writes of a SaveChanges any number of writes.
+    /// </summary>
+    static ResultSet ShownPlan(List<XDocument> documents, bool readsOnly, bool changes)
     {
         var statements = documents.SelectMany(d => d.Descendants())
             .Where(e => e.Name.LocalName == "Statements" && e.Parent?.Name.LocalName == "Batch")
             .SelectMany(e => e.Elements()).ToList();
-        var type = statements.Count == 1 ? (string?)statements[0].Attribute("StatementType") : null;
+        var types = statements.Select(s => (string?)s.Attribute("StatementType")).ToList();
+        var type = types.Count == 1 ? types[0] : null;
         var select = type is "SELECT" or "SELECT WITHOUT QUERY" or "XML SELECT" or "JSON SELECT";
-        if (readsOnly ? !select : !(select || type is "SELECT INTO" or "INSERT" or "UPDATE" or "DELETE"))
-            throw new ApiException(400, readsOnly ? OnlyReads : NoSingleStatement);
+        var shown = changes
+            ? types.Count > 0 && types.All(t => t is "INSERT" or "UPDATE" or "DELETE" or "MERGE")
+            : readsOnly ? select : select || type is "SELECT INTO" or "INSERT" or "UPDATE" or "DELETE";
+        if (!shown) throw new ApiException(400, changes ? OnlyChanges : readsOnly ? OnlyReads : NoSingleStatement);
         if (readsOnly && CannotTellItOnlyReads(documents)) throw new ApiException(400, CouldChange);
 
         var lines = new List<object?[]>();
-        foreach (var plan in statements[0].Elements().Where(e => e.Name.LocalName == "QueryPlan")) AddPlanLines(plan, 0, lines);
+        for (var i = 0; i < statements.Count && lines.Count < 500; i++)
+        {
+            var several = statements.Count > 1;
+            if (several) lines.Add([$"{types[i]} (statement {i + 1} of {statements.Count})"]);
+            foreach (var plan in statements[i].Elements().Where(e => e.Name.LocalName == "QueryPlan"))
+                AddPlanLines(plan, several ? 1 : 0, lines);
+        }
         if (lines.Count == 0) lines.Add(["SQL Server reports no steps for this statement."]);
         return new ResultSet([new Col("QUERY PLAN", "String")], lines, false, -1);
     }

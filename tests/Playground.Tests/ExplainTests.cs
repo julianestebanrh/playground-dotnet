@@ -512,6 +512,104 @@ public sealed class ExplainTests : IAsyncLifetime
         Assert.DoesNotContain("Password", query.GetRawText());
     }
 
+    // What SaveChanges of EF Core sends to SQL Server: a header of SET lines, then one statement per change.
+    const string Header = "SET IMPLICIT_TRANSACTIONS OFF;\r\nSET NOCOUNT ON;\r\n";
+
+    const string Merge = "MERGE [item] USING (\r\nVALUES (1, 0)) AS i ([price], _Position) ON 1=0\r\n"
+        + "WHEN NOT MATCHED THEN\r\nINSERT ([price])\r\nVALUES (i.[price])\r\nOUTPUT INSERTED.[id], i._Position;";
+
+    // Nothing listens there: what fails to connect got past the checks, and what is refused was sent nowhere.
+    async Task<string> AskNowhere(string provider, string sql)
+    {
+        var saved = db.Add("changes-" + name, "sqlserver", "Server=127.0.0.1,1;Database=shop;User ID=u;Password=p;Connect Timeout=1");
+        db.PlanTimeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            var request = AtSqlServer("127.0.0.1,1", "shop") with { Sql = sql };
+            if (provider != "sqlserver") request = request with { Target = request.Target! with { Provider = provider, File = Database } };
+            return (await Assert.ThrowsAsync<ApiException>(() => Explain(request))).Message;
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Theory]
+    [InlineData(Header + "INSERT INTO [item] ([price])\r\nOUTPUT INSERTED.[id]\r\nVALUES (1);")]
+    [InlineData(Header + Merge)]
+    [InlineData("SET NOCOUNT ON;\nUPDATE [item] SET [price] = 1\nOUTPUT 1\nWHERE [id] = 1;\nDELETE FROM [item]\nOUTPUT 1\nWHERE [id] = 2;\n")]
+    [InlineData("SET NOCOUNT ON;\nUPDATE [a;b] SET [c] = N'x; exec y' WHERE [id] = 1;")]
+    public async Task What_SaveChanges_sends_to_SqlServer_is_asked_for(string sql)
+    {
+        var error = await AskNowhere("sqlserver", sql);
+
+        Assert.DoesNotContain("can be explained", error);
+        Assert.DoesNotContain("Databases panel", error);
+    }
+
+    [Theory]
+    [InlineData("sqlserver", Header)]
+    [InlineData("sqlserver", Header + "SELECT @@ROWCOUNT;")]
+    [InlineData("sqlserver", Header + "exec sp_who;")]
+    [InlineData("sqlserver", Header + "DECLARE @inserted0 TABLE ([id] int);\r\n" + Merge)]
+    [InlineData("sqlserver", Header + "UPDATE [item] SET [price] = 1; set showplan_xml off; delete from [item];")]
+    [InlineData("sqlserver", Header + "DELETE FROM [item]; drop table [item];")]
+    [InlineData("sqlserver", "SET NOCOUNT ON; SET SHOWPLAN_XML OFF; delete from [item]")]
+    [InlineData("sqlserver", "SET NOCOUNT OFF;\ndelete from [item]")]
+    [InlineData("sqlserver", "set ansi_nulls on; delete from [item]")]
+    [InlineData("sqlserver", Merge)] // only as SaveChanges sends it
+    [InlineData("sqlite", Header + "delete from item;")]
+    [InlineData("postgres", Header + "delete from item;")]
+    [InlineData("mysql", Header + "delete from item;")]
+    public async Task What_is_not_a_change_of_SaveChanges_stays_refused(string provider, string sql)
+    {
+        Assert.Contains("can be explained", await AskNowhere(provider, sql));
+    }
+
+    [Fact]
+    public async Task A_change_that_reaches_another_server_or_was_cut_short_stays_refused()
+    {
+        var other = await AskNowhere("sqlserver", Header + "DELETE FROM openquery(other, 'select 1');");
+        var cut = await AskNowhere("sqlserver", Header + "INSERT INTO [item] ([price]) VALUES (@p0), (@p…");
+
+        Assert.StartsWith("OPENQUERY", other);
+        Assert.Contains("too long", cut);
+    }
+
+    [Fact]
+    public async Task The_console_does_not_explain_what_SaveChanges_sends()
+    {
+        var error = await Assert.ThrowsAsync<ApiException>(() => ConsoleExplain(Header + "delete from item;"));
+
+        Assert.StartsWith("Only a single", error.Message);
+    }
+
+    // SaveChanges sends a batch of inserts as one command with the values of every row. No server is needed here.
+    [Fact]
+    public async Task A_SqlServer_command_is_listed_with_the_names_and_types_of_many_parameters()
+    {
+        var query = (await Capture("Microsoft.Data.SqlClient", "8.0.0", """
+            using var conn = new Microsoft.Data.SqlClient.SqlConnection("Server=127.0.0.1,1;Database=shop;Connect Timeout=1").Profile();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "select 1";
+            void Add(string name, object value)
+            {
+                var p = cmd.CreateParameter();
+                p.ParameterName = name;
+                p.Value = value;
+                cmd.Parameters.Add(p);
+            }
+            for (var i = 0; i < 168; i++) Add("@p" + i, i);
+            Add("@long", new string('x', 9000));
+            Add("@bytes", new byte[] { 1 });
+            try { cmd.ExecuteScalar(); } catch (System.InvalidOperationException) { }
+            """)).Single();
+
+        var captured = Captured(query);
+        Assert.Equal(170, captured.Args!.Count);
+        Assert.Equal(170, captured.ParamCount);
+        Assert.Equal(new QueryArg("@p1", null, "Int32", null), captured.Args[1]);
+        Assert.Equal("Binary", captured.Args[169].DbType);
+    }
+
     [UnixFact("takes read access away with Unix file modes")]
     [UnsupportedOSPlatform("windows")]
     public async Task An_unreadable_saved_database_neither_blocks_the_others_nor_crashes()
@@ -768,6 +866,119 @@ public sealed class ExplainTests : IAsyncLifetime
     }
 
     /// <summary>Runs a real program against the server, then asks for plans of what it did and of writes.</summary>
+    // The commands EF Core really builds: a batch of inserts (a MERGE with more parameters than other databases carry),
+    // updates and deletes, alone and several in one SaveChanges.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task What_SaveChanges_sends_is_explained_and_changes_nothing()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("PG_TEST_SQLSERVER")!;
+        var t = "plan_" + Guid.NewGuid().ToString("N")[..8];
+        await using var conn = new Microsoft.Data.SqlClient.SqlConnection(connectionString);
+        await conn.OpenAsync();
+        async Task<object?> Server(string text)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = text;
+            return await cmd.ExecuteScalarAsync();
+        }
+        Task<object?> State() => Server($"select concat(count(*), ' ', sum(price), ' ', sum(stock), ' ', max(id)) from {t}");
+        await Server($"create table {t}(id int identity primary key, name nvarchar(20) not null, price int not null, stock int not null)");
+        var saved = db.Add(t, "sqlserver", connectionString);
+        try
+        {
+            var queries = await Capture("Microsoft.EntityFrameworkCore.SqlServer", "10.0.0", $$""""
+                using System.Linq;
+                using Microsoft.EntityFrameworkCore;
+
+                using var db = new Shop();
+                db.AddRange(Enumerable.Range(1, 42).Select(i => new Item { Name = "a", Price = i, Stock = i }));
+                db.SaveChanges();
+                db.Add(new Item { Name = "b", Price = 1, Stock = 1 });
+                db.SaveChanges();
+                var items = db.Items.OrderBy(i => i.Id).ToList();
+                items[0].Price++;
+                db.SaveChanges();
+                db.Remove(items[1]);
+                db.SaveChanges();
+                db.Add(new Item { Name = "c", Price = 2, Stock = 2 });
+                items[2].Stock++;
+                db.Remove(items[3]);
+                db.SaveChanges();
+
+                class Item { public int Id { get; set; } public string Name { get; set; } = ""; public int Price { get; set; } public int Stock { get; set; } }
+                class Shop : DbContext
+                {
+                    public DbSet<Item> Items => Set<Item>();
+                    protected override void OnConfiguring(DbContextOptionsBuilder o) => o.UseSqlServer("""{{connectionString}}""").UsePgProfiler();
+                    protected override void OnModelCreating(ModelBuilder b) => b.Entity<Item>().ToTable("{{t}}");
+                }
+                """");
+            var changes = queries.Where(q => q.GetProperty("text").GetString()!.Contains("SET NOCOUNT ON")).Select(Captured).ToList();
+            Assert.Equal(5, changes.Count);
+            var state = await State();
+
+            var plans = new List<string>();
+            foreach (var change in changes) plans.Add(Text(await Explain(change)));
+
+            foreach (var plan in plans) Assert.Contains(t, plan);
+            Assert.Contains("Index Merge", plans[0]);
+            Assert.Contains("Index Insert", plans[1]);
+            Assert.Contains("Update", plans[2]);
+            Assert.Contains("Delete", plans[3]);
+            foreach (var kind in (string[])["INSERT", "UPDATE", "DELETE"]) Assert.Contains(kind + " (statement ", plans[4]);
+            // What only the server can tell: more than one statement without a ";" between them.
+            var header = "SET NOCOUNT ON;\n";
+            foreach (var other in (string[])[$"update {t} set price = 0 select 1", $"delete from {t} set showplan_xml off delete from {t}",
+                $"delete from {t}; update {t} set price = 0 exec sp_who;", $"update {t} set price = 0 drop table {t};"])
+                await Assert.ThrowsAsync<ApiException>(() => Explain(changes[3] with { Sql = header + other, Args = [], ParamCount = 0 }));
+            Assert.Equal(state, await State());
+        }
+        finally
+        {
+            db.Remove(saved.Id);
+            await Server($"drop table {t}");
+        }
+    }
+
+    // Text from the browser after the header: the server is only asked for a plan, and nothing in it may run.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task Nothing_after_the_header_of_SaveChanges_runs_on_SqlServer()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("PG_TEST_SQLSERVER")!;
+        var at = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(connectionString);
+        var t = "plan_" + Guid.NewGuid().ToString("N")[..8];
+        await using var conn = new Microsoft.Data.SqlClient.SqlConnection(connectionString);
+        await conn.OpenAsync();
+        async Task<object?> Server(string text)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = text;
+            return await cmd.ExecuteScalarAsync();
+        }
+        // The rows, and the identity and the sequence, which a rollback does not give back.
+        Task<object?> State() => Server($"select concat(count(*), ' ', sum(n), ' ', ident_current('{t}'), ' ', "
+            + $"(select cast(last_used_value as int) from sys.sequences where name = '{t}_sq')) from {t}");
+        await Server($"create table {t}(id int identity primary key, n int not null); insert {t} values (1), (2); create sequence {t}_sq");
+        var saved = db.Add(t, "sqlserver", connectionString);
+        try
+        {
+            var state = await State();
+            var request = AtSqlServer(at.DataSource, at.InitialCatalog);
+            foreach (var text in (string[])[$"update {t} set n = next value for {t}_sq;", $"update {t} set n = 0; delete from {t};"])
+                Assert.NotEmpty((await Explain(request with { Sql = "SET NOCOUNT ON;\n" + text })).Rows);
+            foreach (var text in (string[])[$"delete from {t} dbcc checkident('{t}', reseed, 5000)", $"delete from {t} exec('delete from {t}')",
+                $"insert into {t}(n) exec('set showplan_xml off; delete from {t}')", $"delete from {t} commit delete from {t}",
+                $"delete from {t}; delete from {t} set showplan_xml off delete from {t}", $"delete from {t} truncate table {t}"])
+                await Assert.ThrowsAsync<ApiException>(() => Explain(request with { Sql = "SET NOCOUNT ON;\n" + text }));
+            Assert.Equal(state, await State());
+        }
+        finally
+        {
+            db.Remove(saved.Id);
+            await Server($"drop table {t}; drop sequence {t}_sq");
+        }
+    }
+
     async Task AgainstServer(string provider, string connectionString, string package, string version, string type,
         Func<string, DbConnection> open, Func<string, string[]> function)
     {

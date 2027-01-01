@@ -330,7 +330,8 @@ public static class Pg
         // carries what that takes: a loop of a thousand inserts must not send a thousand copies of its values.
         var sql = command.CommandText;
         var target = FirstWith(sql) ? Target(command.Connection) : null;
-        var args = target is null || sql.Length > 4000 ? null : Args(ps); // a shortened text cannot be explained
+        // A shortened text cannot be explained. SQL Server is only told the names and types of the parameters.
+        var args = target is null || sql.Length > 4000 ? null : Args(ps, command.Connection?.GetType().Name == "SqlConnection");
         Emit("sql", new { text = Shorten(sql, 4000), ms, kind, paramCount = ps.Count, parameters = shown, error, target, args });
     }
 
@@ -377,14 +378,15 @@ public static class Pg
     }
 
     // Null when the values cannot be sent back exactly (binary data, arrays) or are too much to carry around.
-    static List<object>? Args(List<DbParameter> parameters)
+    // Without values only their number is limited, to the most SQL Server takes: a SaveChanges sends hundreds.
+    static List<object>? Args(List<DbParameter> parameters, bool typesOnly)
     {
-        if (parameters.Count > 100) return null;
+        if (parameters.Count > (typesOnly ? 2100 : 100)) return null;
         var args = new List<object>(parameters.Count);
         var length = 0;
         foreach (var p in parameters)
         {
-            var value = p.Value is Enum e ? Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType())) : p.Value;
+            var value = typesOnly ? null : p.Value is Enum e ? Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType())) : p.Value;
             string? text = null;
             switch (value)
             {
