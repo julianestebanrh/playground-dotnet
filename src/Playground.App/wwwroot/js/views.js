@@ -152,7 +152,7 @@ export function PackagesView() {
         const have = installed.get(h.id.toLowerCase());
         return html`<div class="pkg" key=${h.id}>
           <div class="name"><span class="ellipsis grow">${h.id}</span>${h.verified && html`<span class="info" title="Verified owner">${icon('check', 13)}</span>`}
-            ${have ? html`<span class="pill ok">added</span>` : html`<button class="btn sm primary" disabled=${!!S.pkgBusy} onClick=${() => addPackage(h.id)}>${S.pkgBusy === h.id ? html`<span class="spinner"></span> Installing…` : html`${icon('plus', 13)} Add`}</button>`}</div>
+            ${have ? html`<span class="pill ok">added</span>` : html`<button class="btn sm primary" disabled=${!!S.pkgBusy} onClick=${() => addPackage(h.id)}>${S.pkgBusy === h.id ? '...' : html`${icon('plus', 13)} Add`}</button>`}</div>
           <div class="desc">${h.description || ''}</div>
           <div class="row muted" style="font-size:11px"><span class="mono">${h.version}</span><span>·</span><span>${compact(h.downloads)} downloads</span></div>
         </div>`;
