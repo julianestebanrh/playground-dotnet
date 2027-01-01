@@ -22,10 +22,21 @@ public sealed partial class DbService
     [GeneratedRegex(@"\bSort Key: (.+)\z")]
     private static partial Regex PostgresSort();
 
+    // The lines of SQL Server's plan, as AddPlanLines writes them. A clustered index scan reads the whole table.
+    [GeneratedRegex(@"\A(?:Table Scan|Clustered Index Scan) on (.+?)(?:, index .+?)?  \(about ")]
+    private static partial Regex SqlServerScan();
+
+    [GeneratedRegex(@"\A(?:Top N |Distinct )?Sort by (.+?)  \(about ")]
+    private static partial Regex SqlServerSort();
+
+    [GeneratedRegex(@"\AIndex Spool \(temporary index\) on (.+?)(?:, index .+?)?  \(about ")]
+    private static partial Regex SqlServerTemporaryIndex();
+
     static List<string> PlanWarnings(string provider, ResultSet plan)
     {
         static string Scan(string table) => $"Full scan of {table}: every row is read. If the query filters or joins on one of its columns, an index there may help.";
         static string Sorted(string how) => $"The rows are sorted {how} without an index: one in that order would avoid the sort.";
+        static string Temporary(string table) => $"A temporary index is built on {table} for this query alone: a permanent one on the joined or filtered column would avoid it.";
 
         var warnings = new List<string>();
         var lines = plan.Rows.Select(r => (r[0] as string ?? "").Trim()).ToList();
@@ -37,9 +48,18 @@ public sealed partial class DbService
                 if (SqliteScan().Match(line) is { Success: true } scan && !subqueries.Contains(scan.Groups[1].Value))
                     warnings.Add(Scan(scan.Groups[1].Value));
                 else if (SqliteTemporaryIndex().Match(line) is { Success: true } index)
-                    warnings.Add($"A temporary index is built on {index.Groups[1].Value} for this query alone: a permanent one on the joined or filtered column would avoid it.");
+                    warnings.Add(Temporary(index.Groups[1].Value));
                 else if (line.StartsWith("USE TEMP B-TREE FOR ", StringComparison.Ordinal))
                     warnings.Add(Sorted($"for {line["USE TEMP B-TREE FOR ".Length..]}"));
+            }
+        }
+        else if (provider == "sqlserver")
+        {
+            foreach (var line in lines)
+            {
+                if (SqlServerScan().Match(line) is { Success: true } scan) warnings.Add(Scan(scan.Groups[1].Value));
+                else if (SqlServerSort().Match(line) is { Success: true } sort) warnings.Add(Sorted($"by {sort.Groups[1].Value}"));
+                else if (SqlServerTemporaryIndex().Match(line) is { Success: true } index) warnings.Add(Temporary(index.Groups[1].Value));
             }
         }
         else if (plan.Columns.FindIndex(c => c.Name.Equals("type", StringComparison.OrdinalIgnoreCase)) is var type and >= 0)

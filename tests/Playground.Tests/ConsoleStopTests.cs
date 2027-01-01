@@ -480,6 +480,53 @@ public sealed class ConsoleStopTests : IAsyncLifetime
         Assert.Equal(Late, error.Message);
     }
 
+    // Silent from the moment the query is sent: first for its plan.
+    [ServerTheory("PG_TEST_SQLSERVER")]
+    [InlineData("explain")]
+    [InlineData("benchmark")]
+    public async Task SqlServer_returns_from_a_plan_of_a_silent_server(string what)
+    {
+        var (id, silent) = Silenced("sys.all_columns");
+        using var _ = silent.Proxy;
+        db.PlanTimeout = db.BenchmarkLimit = TimeSpan.FromSeconds(3);
+
+        var error = await Assert.ThrowsAsync<ApiException>(() => (what == "explain"
+            ? (Task)db.ExplainConsoleAsync(id, "select name from sys.all_columns", default)
+            : db.BenchmarkAsync(id, "select name from sys.all_columns", default)).WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.True(silent.Happened());
+        Assert.Equal(Late, error.Message);
+    }
+
+    // Silent once the first query has run: what was measured is still shown.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task SqlServer_keeps_what_it_measured_on_a_server_that_goes_silent()
+    {
+        var (id, silent) = Silenced("sys.all_columns", after: 2); // once for its plan, once to run
+        using var _ = silent.Proxy;
+        db.BenchmarkLimit = TimeSpan.FromSeconds(5);
+
+        var result = await db.BenchmarkAsync(id, "select 1; select name from sys.all_columns", default).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.True(silent.Happened() && result.TimedOut);
+        Assert.Equal(1, result.Queries[0].Rows);
+    }
+
+    /// <summary>A saved SQL Server connection that goes silent when a client says <paramref name="word"/>.</summary>
+    (string Id, (RelayProxy Proxy, Func<bool> Happened) Silent) Silenced(string word, int after = 1)
+    {
+        var cs = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PG_TEST_SQLSERVER")!);
+        var server = cs.DataSource.Split(',');
+        var said = 0;
+        // Encrypted only to log in, so that the proxy reads the queries, which are sent as UTF-16.
+        var proxy = new RelayProxy(server[0], server.Length > 1 ? int.Parse(server[1]) : 1433,
+            swallows: bytes => bytes.IndexOf(Encoding.Unicode.GetBytes(word)) >= 0 && ++said >= after || said >= after);
+        (cs.DataSource, cs.Encrypt) = ($"127.0.0.1,{proxy.Port}", false);
+        var id = db.Add(t + "proxy", "sqlserver", cs.ConnectionString).Id;
+        saved.Add(("sqlserver", id));
+        return (id, (proxy, () => said >= after));
+    }
+
     // Primary keys are read last, and a schema without them must not pass for the whole one.
     [ServerFact("PG_TEST_SQLSERVER")]
     public async Task SqlServer_does_not_give_a_schema_without_its_keys_for_a_server_that_goes_silent()

@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
 using Playground.App.Core;
 
@@ -51,7 +52,6 @@ public sealed partial class DbService
     public async Task<BenchmarkResult> BenchmarkAsync(string id, string? sql, CancellationToken ct)
     {
         var (provider, cs) = Resolve(id);
-        if (provider is not ("sqlite" or "postgres" or "mysql")) throw new ApiException(400, "Benchmarks are available for SQLite, PostgreSQL and MySQL.");
         var queries = Selects(provider, sql);
         // Read-only whatever the connection string says, which also means a missing file is not created.
         if (provider == "sqlite") cs = new SqliteConnectionStringBuilder(cs) { Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ConnectionString;
@@ -75,14 +75,15 @@ public sealed partial class DbService
         return new BenchmarkResult(measured.Report(provider), sw.Elapsed.TotalMilliseconds, timedOut, notice);
     }
 
+    const string OnlyReads = "Benchmark only runs SELECT queries: repeating anything else could change your data. "
+        + "Each ';' starts a new query, and the word INTO is refused, even inside a string.";
+
     /// <summary>
     /// The queries in the text, without their comments and split at every ';'. What is checked here is exactly what
     /// runs: with no ';' left in a piece, no database can find a second statement in it.
     /// </summary>
     static List<string> Selects(string provider, string? sql)
     {
-        const string OnlyReads = "Benchmark only runs SELECT queries: repeating anything else could change your data. "
-            + "Each ';' starts a new query, and the word INTO is refused, even inside a string.";
         sql ??= "";
         // SQL that MySQL and MariaDB run although it looks like a comment.
         if (sql.Contains("/*!", StringComparison.Ordinal) || sql.Contains("/*M!", StringComparison.Ordinal)) throw new ApiException(400, OnlyReads);
@@ -94,7 +95,8 @@ public sealed partial class DbService
             // Only a WITH can lead a write (INTO apart), so a SELECT may say "update" or "delete", as a column or a string.
             var reads = ReadKeyword().IsMatch(statement) && !Into().IsMatch(statement)
                 && (statement.StartsWith("select", StringComparison.OrdinalIgnoreCase) || !WriteKeyword().IsMatch(statement));
-            if (!reads) throw new ApiException(400, OnlyReads);
+            // SQL Server needs no ';' between statements, so its queries are read word by word too.
+            if (!reads || (provider == "sqlserver" && CouldWrite(statement))) throw new ApiException(400, OnlyReads);
             queries.Add(statement);
         }
         if (queries.Count == 0) throw new ApiException(400, "Write or select at least one SELECT to benchmark.");
@@ -142,7 +144,8 @@ public sealed partial class DbService
             }
             else if ((c == '-' && next == '-' && (!mysql || i + 2 >= sql.Length || sql[i + 2] <= ' ')) || (mysql && c == '#'))
             {
-                var line = codeOnly ? sql.AsSpan(i).IndexOfAny('\n', '\r') is var at and >= 0 ? i + at : -1 : sql.IndexOf('\n', i);
+                // On SQL Server a carriage return alone ends a comment.
+                var line = codeOnly || provider == "sqlserver" ? sql.AsSpan(i).IndexOfAny('\n', '\r') is var at and >= 0 ? i + at : -1 : sql.IndexOf('\n', i);
                 (end, comment) = (line < 0 ? sql.Length : line, true);
             }
             else if (c == '/' && next == '*')
@@ -183,12 +186,18 @@ public sealed partial class DbService
     {
         var queries = measured.Queries;
         // Plans first: a query the database rejects is refused before anything is timed.
-        for (var i = 0; i < queries.Count; i++) measured.Planned(i, await Plan(provider, cs, queries[i], [], ct));
+        for (var i = 0; i < queries.Count; i++) measured.Planned(i, await Plan(provider, cs, queries[i], [], ct, readsOnly: true));
 
         await OnConnection(provider, cs, BenchmarkLimit, async (conn, driver) =>
         {
+            // SQL Server has no read-only one: what runs there has been checked, and is rolled back all the same.
             if (provider != "sqlite")
-                await Exec(conn, provider == "postgres" ? "BEGIN READ ONLY" : "START TRANSACTION READ ONLY", driver);
+                await Exec(conn, provider switch
+                {
+                    "postgres" => "BEGIN READ ONLY",
+                    "sqlserver" => "BEGIN TRANSACTION",
+                    _ => "START TRANSACTION READ ONLY",
+                }, driver);
             try
             {
                 // A first run of each only fills the database's caches. The timed ones take turns, starting with a
@@ -261,10 +270,26 @@ public sealed partial class DbService
             await using var reader = await cmd.ExecuteReaderAsync(driver);
             // Every value is read: a query that brings more than it needs has to pay for it.
             var values = new object[reader.FieldCount];
-            while (await reader.ReadAsync(driver)) { reader.GetValues(values); rows++; }
+            var read = Reading(reader, values);
+            while (await reader.ReadAsync(driver)) { read(); rows++; }
         }
         // The stop above can surface before the limit's own wait does: it is the limit all the same.
         catch (SqliteException) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
         return (rows, watch.Elapsed.TotalMilliseconds);
+    }
+
+    /// <summary>
+    /// Reads the row the reader is on into <paramref name="values"/>. SqlClient cannot make a value of a CLR type
+    /// (hierarchyid, geometry) without its assembly, nor a .NET decimal of a long one: its own types can.
+    /// </summary>
+    static Action Reading(DbDataReader reader, object[] values)
+    {
+        if (reader is not SqlDataReader server) return () => reader.GetValues(values);
+        // A CLR type is the one named with its database and schema.
+        var clr = Enumerable.Range(0, values.Length).Select(i => server.GetDataTypeName(i).Contains('.')).ToArray();
+        return () =>
+        {
+            for (var i = 0; i < values.Length; i++) values[i] = clr[i] ? server.GetSqlBytes(i) : server.GetSqlValue(i);
+        };
     }
 }

@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
 using MySqlConnector;
 using Npgsql;
@@ -46,14 +47,14 @@ public sealed partial class DbService
     public async Task<QueryResult> ExplainConsoleAsync(string id, string? sql, CancellationToken ct)
     {
         var (provider, cs) = Resolve(id);
-        if (provider is not ("sqlite" or "postgres" or "mysql")) throw new ApiException(400, NoPlans);
         var statement = SingleQuery(provider, sql);
         var sw = Stopwatch.StartNew();
         var plan = await PlanWithin(provider, cs, statement, [], ct);
         return new QueryResult([plan], sw.Elapsed.TotalMilliseconds, null, PlanWarnings(provider, plan));
     }
 
-    const string NoPlans = "Plans are available for SQLite, PostgreSQL and MySQL.";
+    const string NoPlans = "Plans of a program's queries are available for SQLite, PostgreSQL and MySQL.";
+    const string NoSingleStatement = "Only a single SELECT, INSERT, UPDATE or DELETE can be explained.";
 
     /// <summary>Asks for the plan within <see cref="PlanTimeout"/>, with any failure worded for the person.</summary>
     Task<ResultSet> PlanWithin(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct) =>
@@ -118,13 +119,19 @@ public sealed partial class DbService
                 var mysql = new MySqlConnectionStringBuilder(cs);
                 if (mysql.ConnectionTimeout == 0 || mysql.ConnectionTimeout > seconds) mysql.ConnectionTimeout = (uint)seconds;
                 return mysql.ConnectionString;
+            case "sqlserver":
+                var server = new SqlConnectionStringBuilder(cs);
+                if (server.ConnectTimeout == 0 || server.ConnectTimeout > seconds) server.ConnectTimeout = seconds;
+                return server.ConnectionString;
             default:
                 return cs; // a file: there is nothing to wait for
         }
     }
 
-    Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct)
+    /// <param name="readsOnly">For a benchmark, which on SQL Server only runs what the plan shows to be a read.</param>
+    Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct, bool readsOnly = false)
     {
+        if (provider == "sqlserver") return SqlServerPlan(cs, sql, readsOnly, ct); // captured queries, which have values, are not asked for here
         if (provider == "sqlite") cs = ReadOnlyIfThere(cs);
         // EXPLAIN never runs the statement. The transaction is a second lock, and SQLite is opened read-only instead.
         // MySQL refuses to explain a write in a read-only transaction, so for writes it is only rolled back.
@@ -168,7 +175,9 @@ public sealed partial class DbService
         // Deliberately strict: a ';' inside a string is refused too. "/*!" is SQL that MySQL runs despite looking like a comment.
         if (statement.Contains(';') || text.Contains("/*!", StringComparison.Ordinal) || text.Contains("/*M!", StringComparison.Ordinal)
             || !Explainable().IsMatch(statement))
-            throw new ApiException(400, "Only a single SELECT, INSERT, UPDATE or DELETE can be explained.");
+            throw new ApiException(400, NoSingleStatement);
+        if (provider == "sqlserver" && OtherServer().IsMatch(WithoutComments(provider, statement, codeOnly: true)))
+            throw new ApiException(400, "OPENQUERY, OPENROWSET and OPENDATASOURCE send text of their own to another server, so no plan is asked for them.");
         return statement;
     }
 

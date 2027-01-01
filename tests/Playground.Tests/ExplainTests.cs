@@ -116,6 +116,7 @@ public sealed class ExplainTests : IAsyncLifetime
     [Theory]
     [InlineData(null)]
     [InlineData("oracle")]
+    [InlineData("sqlserver")] // the SQL console has its plans, but a program's queries are not explained there
     public async Task A_captured_query_without_a_provider_that_has_plans_is_refused(string? provider)
     {
         var target = provider is null ? null : new QueryTarget(provider, null, null, null, null);
@@ -123,20 +124,7 @@ public sealed class ExplainTests : IAsyncLifetime
         var refused = await Assert.ThrowsAsync<ApiException>(() => Explain(Request("select 1") with { Target = target }));
 
         Assert.Equal(400, refused.Status);
-        Assert.Equal("Plans are available for SQLite, PostgreSQL and MySQL.", refused.Message);
-    }
-
-    [Fact]
-    public async Task Sql_Server_has_no_plans()
-    {
-        var saved = db.Add("mssql-" + name, "sqlserver", "Server=127.0.0.1,1;User ID=u;Password=p");
-        try
-        {
-            var error = await Assert.ThrowsAsync<ApiException>(() => ConsoleExplain("select 1", saved.Id));
-
-            Assert.Equal("Plans are available for SQLite, PostgreSQL and MySQL.", error.Message);
-        }
-        finally { db.Remove(saved.Id); }
+        Assert.Equal("Plans of a program's queries are available for SQLite, PostgreSQL and MySQL.", refused.Message);
     }
 
     [Fact]
@@ -431,6 +419,8 @@ public sealed class ExplainTests : IAsyncLifetime
     [InlineData("postgres", "Host=x;Timeout=0", "Timeout")]
     [InlineData("mysql", "Server=x;Connection Timeout=60", "Connection Timeout")]
     [InlineData("mysql", "Server=x;Connection Timeout=0", "Connection Timeout")]
+    [InlineData("sqlserver", "Server=x;Connect Timeout=60", "Connect Timeout")]
+    [InlineData("sqlserver", "Server=x;Connect Timeout=0", "Connect Timeout")]
     public void The_connect_limit_lets_the_wait_give_up_first(string provider, string connectionString, string key)
     {
         var bounded = new DbConnectionStringBuilder

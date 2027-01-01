@@ -94,8 +94,8 @@ export function SqlConsole({ tab }) {
     <div class="sql-ed" ref=${host}></div>
     <div class="sql-bar">
       <button class="btn sm primary" disabled=${!!busy} onClick=${() => exec()}>${busy === '/api/db/query' ? html`<span class="spinner"></span>` : icon('play', 12)} Run</button>
-      ${provider !== 'sqlserver' && html`<button class="btn sm" disabled=${!!busy} onClick=${() => exec('/api/db/explain')} title="Show the plan of a single statement, selected or alone in the editor. It is not run.">${icon('activity', 13)} Explain</button>
-      <button class="btn sm" disabled=${!!busy} onClick=${() => exec('/api/db/benchmark')} title="Time each SELECT in the selection or the editor many times and compare them. Separate several with ';'. Only reads run.">${busy === '/api/db/benchmark' ? html`<span class="spinner"></span>` : icon('gauge', 13)} Benchmark</button>`}
+      <button class="btn sm" disabled=${!!busy} onClick=${() => exec('/api/db/explain')} title="Show the plan of a single statement, selected or alone in the editor. It is not run.">${icon('activity', 13)} Explain</button>
+      <button class="btn sm" disabled=${!!busy} onClick=${() => exec('/api/db/benchmark')} title="Time each SELECT in the selection or the editor many times and compare them. Separate several with ';'. Only reads run.">${busy === '/api/db/benchmark' ? html`<span class="spinner"></span>` : icon('gauge', 13)} Benchmark</button>
       <span class="muted">${tab.label || tab.conn} · ${provider}</span><span class="grow"></span>
       ${res && !res.error && !res.queries && html`<span class="pill ok">${fmtMs(res.ms)}</span>`}
     </div>
