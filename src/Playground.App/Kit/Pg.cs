@@ -356,8 +356,10 @@ public static class Pg
     {
         try
         {
-            var provider = connection?.GetType().Name switch { "SqliteConnection" => "sqlite", "NpgsqlConnection" => "postgres", "MySqlConnection" => "mysql", _ => null };
+            var provider = connection?.GetType().Name switch { "SqliteConnection" => "sqlite", "NpgsqlConnection" => "postgres", "MySqlConnection" => "mysql", "SqlConnection" => "sqlserver", _ => null };
             if (provider is null) return null;
+            // SQL Server names its port inside the server ("host,1433"), under any of several keys.
+            if (provider == "sqlserver") return new { provider, server = connection!.DataSource, database = connection.Database };
             var cs = new DbConnectionStringBuilder { ConnectionString = connection!.ConnectionString };
             string Get(params string[] keys) => keys.Select(k => cs.TryGetValue(k, out var v) ? v?.ToString() : null).FirstOrDefault(v => !string.IsNullOrEmpty(v)) ?? "";
             if (provider != "sqlite") return new { provider, server = Get("Host", "Server", "Data Source"), port = Get("Port"), database = connection.Database };

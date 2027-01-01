@@ -116,7 +116,6 @@ public sealed class ExplainTests : IAsyncLifetime
     [Theory]
     [InlineData(null)]
     [InlineData("oracle")]
-    [InlineData("sqlserver")] // the SQL console has its plans, but a program's queries are not explained there
     public async Task A_captured_query_without_a_provider_that_has_plans_is_refused(string? provider)
     {
         var target = provider is null ? null : new QueryTarget(provider, null, null, null, null);
@@ -124,7 +123,7 @@ public sealed class ExplainTests : IAsyncLifetime
         var refused = await Assert.ThrowsAsync<ApiException>(() => Explain(Request("select 1") with { Target = target }));
 
         Assert.Equal(400, refused.Status);
-        Assert.Equal("Plans of a program's queries are available for SQLite, PostgreSQL and MySQL.", refused.Message);
+        Assert.Equal("Plans of a program's queries are available for SQLite, PostgreSQL, MySQL and SQL Server.", refused.Message);
     }
 
     [Fact]
@@ -341,6 +340,108 @@ public sealed class ExplainTests : IAsyncLifetime
         finally { db.Remove(saved.Id); }
     }
 
+    // SQL Server names the port inside the server: "host,1433".
+    [Fact]
+    public async Task A_SqlServer_query_uses_the_saved_connection_that_points_where_it_ran()
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0); // accepts and never answers
+        silent.Start();
+        var port = ((IPEndPoint)silent.LocalEndpoint).Port.ToString();
+        var saved = db.Add("silent-" + name, "sqlserver", $"Server=127.0.0.1,{port};Database=shop;User ID=u;Password=p;Connect Timeout=60");
+        db.PlanTimeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            foreach (var server in (string[])[$"127.0.0.1,{port}", $"tcp:127.0.0.1, {port}"])
+                Assert.Contains("in time", (await Assert.ThrowsAsync<ApiException>(() => Explain(AtSqlServer(server, "shop")))).Message);
+
+            foreach (var elsewhere in new[] { AtSqlServer($"127.0.0.2,{port}", "shop"), AtSqlServer("127.0.0.1,1", "shop"),
+                AtSqlServer($"127.0.0.1,{port}", "other"), AtSqlServer("127.0.0.1", "shop") })
+                Assert.Contains("Databases panel", (await Assert.ThrowsAsync<ApiException>(() => Explain(elsewhere))).Message);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    static ExplainRequest AtSqlServer(string server, string database) =>
+        new("select 1", new QueryTarget("sqlserver", server, null, database, null), [], 0);
+
+    // A named instance without a port is found by name, not on 1433.
+    [Theory]
+    [InlineData("nowhere.invalid", "nowhere.invalid,1433", true)]
+    [InlineData("NOWHERE.invalid,1433", "nowhere.invalid", true)]
+    [InlineData(@"nowhere.invalid\one", @"nowhere.invalid\ONE", true)]
+    [InlineData(@"nowhere.invalid\one", @"nowhere.invalid\one,1433", false)]
+    [InlineData(@"nowhere.invalid\one", "nowhere.invalid", false)]
+    public async Task A_SqlServer_port_left_out_means_the_usual_one(string savedServer, string ranOn, bool matches)
+    {
+        var saved = db.Add("default-" + name, "sqlserver", $"Server={savedServer};Database=shop;User ID=u;Password=p;Connect Timeout=1");
+        db.PlanTimeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            var error = await Assert.ThrowsAsync<ApiException>(() => Explain(AtSqlServer(ranOn, "shop")));
+
+            Assert.Equal(!matches, error.Message.Contains("Databases panel"));
+            Assert.DoesNotContain("Plans of a program", error.Message);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    [Theory]
+    [InlineData("Server=broken;Connect Timeout=abc")]
+    [InlineData("Server=broken;Connect Timeout=99999999999999999999")]
+    [InlineData("Server=broken;No Such Key=1")]
+    public async Task A_broken_SqlServer_connection_does_not_block_the_ones_after_it(string broken)
+    {
+        var saved = new[] { db.Add("broken-" + name, "sqlserver", broken),
+            db.Add("good-" + name, "sqlserver", "Server=127.0.0.1,1;Database=shop;User ID=u;Password=p;Connect Timeout=1") };
+        try
+        {
+            var error = await Assert.ThrowsAsync<ApiException>(() => Explain(AtSqlServer("127.0.0.1,1", "shop")));
+
+            Assert.DoesNotContain("Databases panel", error.Message);
+        }
+        finally { foreach (var connection in saved) db.Remove(connection.Id); }
+    }
+
+    // A name and a type are written into what is sent, so only a plain variable name and a known type are taken.
+    [Theory]
+    [InlineData("@id int; drop table t --", "Int32")]
+    [InlineData("@a b", "Int32")]
+    [InlineData("", "Int32")]
+    [InlineData("@id", "Object")]
+    [InlineData("@id", "int; drop table t --")]
+    [InlineData("@id", null)]
+    public async Task A_SqlServer_parameter_that_cannot_be_declared_is_refused_before_connecting(string parameter, string? type)
+    {
+        var saved = db.Add("declare-" + name, "sqlserver", "Server=127.0.0.1,1;Database=shop;User ID=u;Password=p;Connect Timeout=1");
+        try
+        {
+            var request = AtSqlServer("127.0.0.1,1", "shop") with { Args = [new QueryArg(parameter, "Int32", type, "1")], ParamCount = 1 };
+
+            var error = await Assert.ThrowsAsync<ApiException>(() => Explain(request));
+
+            Assert.StartsWith("No plan can be asked for with this query's parameter", error.Message);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
+    // No server is needed: a command that fails is traced too.
+    [Fact]
+    public async Task A_SqlServer_command_says_where_it_ran_and_never_its_credentials()
+    {
+        var query = (await Capture("Microsoft.Data.SqlClient", "8.0.0", """
+            using var conn = new Microsoft.Data.SqlClient.SqlConnection(
+                "Server=127.0.0.1,1;Database=shop;User ID=unseen_login;Password=p;Connect Timeout=1").Profile();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "select 1";
+            try { cmd.ExecuteScalar(); } catch (System.InvalidOperationException) { }
+            """)).Single();
+
+        var target = Captured(query).Target!;
+        Assert.Equal(new QueryTarget("sqlserver", "127.0.0.1,1", null, "shop", null), target);
+        Assert.DoesNotContain("unseen_login", query.GetRawText());
+        Assert.DoesNotContain("Password", query.GetRawText());
+    }
+
     [UnixFact("takes read access away with Unix file modes")]
     [UnsupportedOSPlatform("windows")]
     public async Task An_unreadable_saved_database_neither_blocks_the_others_nor_crashes()
@@ -514,6 +615,87 @@ public sealed class ExplainTests : IAsyncLifetime
         "mysql", Environment.GetEnvironmentVariable("PG_TEST_MYSQL")!, "MySqlConnector", "3.0.0", "MySqlConnector.MySqlConnection",
         cs => new MySqlConnector.MySqlConnection(cs),
         t => [$"create function {t}_side() returns int deterministic modifies sql data begin insert into {t}_hit values (1); return 1; end"]);
+
+    // Under SHOWPLAN SQL Server answers a command with parameters (sp_executesql) with no plan at all, so they are
+    // declared in front of the query instead. A type declared wrong is a compile error there.
+    [ServerFact("PG_TEST_SQLSERVER")]
+    public async Task SqlServer_plans_of_captured_queries_are_asked_for_without_running_anything()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("PG_TEST_SQLSERVER")!;
+        var t = "plan_" + Guid.NewGuid().ToString("N")[..8];
+        await using var conn = new Microsoft.Data.SqlClient.SqlConnection(connectionString);
+        await conn.OpenAsync();
+        async Task<object?> Server(string text)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = text;
+            return await cmd.ExecuteScalarAsync();
+        }
+        await Server($"create table {t}(id int primary key, price int, name nvarchar(20))");
+        await Server($"insert into {t} values (1, 1, 'a'), (2, 2, 'b')");
+        var saved = db.Add(t, "sqlserver", connectionString);
+        try
+        {
+            var queries = await Capture("Microsoft.Data.SqlClient", "8.0.0", $$""""
+                using System.Data;
+                using Microsoft.Data.SqlClient;
+
+                using var conn = new SqlConnection("""{{connectionString}}""").Profile();
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                void Add(string name, object value, DbType? type = null)
+                {
+                    var p = cmd.CreateParameter();
+                    p.ParameterName = name;
+                    if (type is { } t) p.DbType = t;
+                    p.Value = value;
+                    cmd.Parameters.Add(p);
+                }
+                // A name without "@", as Dapper gives it, and one of every type.
+                Add("id", 1);
+                Add("@text", "a");
+                Add("@long", 1L);
+                Add("@short", (short)1);
+                Add("@byte", (byte)1);
+                Add("@bit", true);
+                Add("@decimal", 1.5m);
+                Add("@double", 1.5d);
+                Add("@single", 1.5f);
+                Add("@guid", System.Guid.Empty);
+                Add("@datetime", new System.DateTime(2026, 1, 2));
+                Add("@offset", System.DateTimeOffset.UnixEpoch);
+                Add("@time", System.TimeSpan.FromSeconds(1));
+                Add("@none", System.DBNull.Value);
+                Add("@ansi", "a", DbType.AnsiString);
+                Add("@fixed", "a", DbType.StringFixedLength);
+                Add("@ansifixed", "a", DbType.AnsiStringFixedLength);
+                Add("@money", 1m, DbType.Currency);
+                Add("@date", new System.DateTime(2026, 1, 2), DbType.Date);
+                Add("@datetime2", new System.DateTime(2026, 1, 2), DbType.DateTime2);
+                Add("@xml", "<a/>", DbType.Xml);
+                Add("@binary", System.DBNull.Value, DbType.Binary);
+                cmd.CommandText = "select id from {{t}} where id = @id and name <> @text";
+                cmd.ExecuteScalar();
+                """");
+            var captured = Captured(queries.Single());
+            Assert.Equal(22, captured.Args!.Count);
+
+            Assert.Contains($"Clustered Index Seek on {t}", Text(await Explain(captured)));
+
+            foreach (var write in (string[])[$"insert into {t} values (@id + 10, 1, @text)", $"update {t} set price = 9 where id = @id",
+                $"delete from {t} where id = @id", $"with x as (select @id as n) delete from {t} where id in (select n from x)"])
+                Assert.Contains(t, Text(await Explain(captured with { Sql = write })));
+            // More than one statement, which only the server can tell.
+            await Assert.ThrowsAsync<ApiException>(() => Explain(captured with { Sql = $"select 1 delete from {t} where id = @id" }));
+
+            Assert.Equal("2 3", await Server($"select concat(count(*), ' ', sum(price)) from {t}"));
+        }
+        finally
+        {
+            db.Remove(saved.Id);
+            await Server($"drop table {t}");
+        }
+    }
 
     /// <summary>Runs a real program against the server, then asks for plans of what it did and of writes.</summary>
     async Task AgainstServer(string provider, string connectionString, string package, string version, string type,

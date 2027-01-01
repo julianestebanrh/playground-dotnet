@@ -46,6 +46,55 @@ public sealed partial class DbService
     [GeneratedRegex(@"(?<![\p{L}\p{Nd}_@#$])0x[0-9a-f]*", RegexOptions.IgnoreCase)]
     private static partial Regex HexNumber();
 
+    [GeneratedRegex(@"\A@?[\p{L}\p{Nd}_@#$]+\z")]
+    private static partial Regex VariableName();
+
+    /// <summary>
+    /// A captured query's parameters, declared in front of it. Sent as parameters they would travel as sp_executesql,
+    /// for which SHOWPLAN answers with no plan. Only names and types are needed: the values are not sent.
+    /// </summary>
+    static string Declarations(List<QueryArg> args)
+    {
+        if (args.Count == 0) return "";
+        var declared = args.Select(a =>
+        {
+            var name = a.Name ?? "";
+            var type = a.DbType switch
+            {
+                "String" => "nvarchar(4000)", "StringFixedLength" => "nchar(4000)",
+                "AnsiString" => "varchar(8000)", "AnsiStringFixedLength" => "char(8000)",
+                "Boolean" => "bit", "Byte" => "tinyint", "Int16" => "smallint", "Int32" => "int", "Int64" => "bigint",
+                "Single" => "real", "Double" => "float", "Decimal" => "decimal(38, 10)", "Currency" => "money",
+                "Date" => "date", "Time" => "time", "DateTime" => "datetime", "DateTime2" => "datetime2",
+                "DateTimeOffset" => "datetimeoffset", "Guid" => "uniqueidentifier", "Xml" => "xml",
+                "Binary" => "varbinary(max)",
+                _ => null,
+            };
+            // Both are written into the text, so nothing but a plain name and a type listed here gets there.
+            if (type is null || !VariableName().IsMatch(name))
+                throw new ApiException(400, $"No plan can be asked for with this query's parameter \"{name}\": its name or type is not supported.");
+            return $"{(name.StartsWith('@') ? "" : "@")}{name} {type}";
+        });
+        return $"DECLARE {string.Join(", ", declared)};\n";
+    }
+
+    static bool MatchesSqlServer(string connectionString, QueryTarget target)
+    {
+        var saved = new SqlConnectionStringBuilder(connectionString);
+        return Address(saved.DataSource) == Address(target.Server ?? "") && saved.InitialCatalog == target.Database;
+    }
+
+    // "tcp:host, 1433" is ("HOST", "1433"). The usual port may be left out, but not of a named instance ("host\name"),
+    // which is then found by its name.
+    static (string Host, string Port) Address(string server)
+    {
+        var text = server.Trim();
+        if (text.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase)) text = text[4..];
+        var comma = text.LastIndexOf(',');
+        var host = (comma < 0 ? text : text[..comma]).Trim().ToUpperInvariant();
+        return (host, comma >= 0 ? text[(comma + 1)..].Trim() : host.Contains('\\') ? "" : "1433");
+    }
+
     static bool CouldWrite(string statement)
     {
         var code = WithoutComments("sqlserver", statement, codeOnly: true);

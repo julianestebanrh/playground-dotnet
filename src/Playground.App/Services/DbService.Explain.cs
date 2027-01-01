@@ -37,7 +37,7 @@ public sealed partial class DbService
         var (provider, cs) = target?.Provider switch
         {
             "sqlite" => ("sqlite", ReadOnlySqlite(project, target.File)),
-            "postgres" or "mysql" => (target.Provider, SavedConnection(target)),
+            "postgres" or "mysql" or "sqlserver" => (target.Provider, SavedConnection(target)),
             _ => throw new ApiException(400, NoPlans),
         };
         return await PlanWithin(provider, cs, sql, args, ct);
@@ -53,7 +53,7 @@ public sealed partial class DbService
         return new QueryResult([plan], sw.Elapsed.TotalMilliseconds, null, PlanWarnings(provider, plan));
     }
 
-    const string NoPlans = "Plans of a program's queries are available for SQLite, PostgreSQL and MySQL.";
+    const string NoPlans = "Plans of a program's queries are available for SQLite, PostgreSQL, MySQL and SQL Server.";
     const string NoSingleStatement = "Only a single SELECT, INSERT, UPDATE or DELETE can be explained.";
 
     /// <summary>Asks for the plan within <see cref="PlanTimeout"/>, with any failure worded for the person.</summary>
@@ -131,7 +131,7 @@ public sealed partial class DbService
     /// <param name="readsOnly">For a benchmark, which on SQL Server only runs what the plan shows to be a read.</param>
     Task<ResultSet> Plan(string provider, string cs, string sql, List<QueryArg> args, CancellationToken ct, bool readsOnly = false)
     {
-        if (provider == "sqlserver") return SqlServerPlan(cs, sql, readsOnly, ct); // captured queries, which have values, are not asked for here
+        if (provider == "sqlserver") return SqlServerPlan(cs, Declarations(args) + sql, readsOnly, ct);
         if (provider == "sqlite") cs = ReadOnlyIfThere(cs);
         // EXPLAIN never runs the statement. The transaction is a second lock, and SQLite is opened read-only instead.
         // MySQL refuses to explain a write in a read-only transaction, so for writes it is only rolled back.
@@ -239,6 +239,7 @@ public sealed partial class DbService
     {
         try
         {
+            if (connection.Provider == "sqlserver") return MatchesSqlServer(connection.ConnectionString, target);
             var cs = new DbConnectionStringBuilder { ConnectionString = connection.ConnectionString };
             string Get(params string[] keys) => keys.Select(k => cs.TryGetValue(k, out var v) ? v?.ToString() : null).FirstOrDefault(v => !string.IsNullOrEmpty(v)) ?? "";
             var defaultPort = connection.Provider == "postgres" ? "5432" : "3306";
@@ -248,7 +249,8 @@ public sealed partial class DbService
                 && Port(Get("Port")) == Port(target.Port)
                 && probe.Database == target.Database;
         }
-        catch (ArgumentException) { return false; }
+        // A saved connection that cannot be read matches nothing. SqlClient words a bad value its own ways.
+        catch (Exception e) when (e is ArgumentException or FormatException or OverflowException) { return false; }
     }
 
     static async Task Exec(DbConnection conn, string sql, CancellationToken ct)
