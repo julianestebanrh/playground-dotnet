@@ -79,6 +79,21 @@ public sealed class MySqlTemplateTests : IAsyncLifetime
         }
     }
 
+    /// <summary>The program recreates its database with whatever Pg.Connection() gives it: never another kind's string.</summary>
+    [SdkFact]
+    public async Task A_linked_database_of_another_kind_is_not_handed_to_the_program()
+    {
+        var name = (await New(Sdks().First())).Name;
+        var saved = db.Add(name, "sqlserver", "Server=127.0.0.1,1;TrustServerCertificate=True");
+        try
+        {
+            projects.LinkDatabase(name, saved.Id);
+            var output = All(await Run(name));
+            Assert.True(output.Contains("No MySQL database is linked to this project"), output);
+        }
+        finally { db.Remove(saved.Id); }
+    }
+
     [SdkFact(SdkNeed.Net8)]
     public async Task An_sdk_the_provider_has_no_version_for_is_refused()
     {
@@ -101,9 +116,11 @@ public sealed class MySqlTemplateTests : IAsyncLifetime
             foreach (var sdk in Sdks())
             {
                 var name = (await New(sdk)).Name;
+                var other = db.Add(name + "-other", "sqlserver", "Server=127.0.0.1,1;TrustServerCertificate=True");
                 var saved = db.Add(name, "mysql", cs);
                 try
                 {
+                    projects.LinkDatabase(name, other.Id); // switched on first, as in a project with several
                     projects.LinkDatabase(name, saved.Id);
                     var events = await Run(name);
 
@@ -114,7 +131,7 @@ public sealed class MySqlTemplateTests : IAsyncLifetime
                     Assert.Contains("\"mysql\"", sql);
                     Assert.Contains("Per category", All(events));
                 }
-                finally { db.Remove(saved.Id); }
+                finally { db.Remove(saved.Id); db.Remove(other.Id); }
             }
         }
         finally

@@ -384,7 +384,7 @@ public static class Templates
     static string EfServerProgram(string product) => $$"""
         // EF Core + {{product}}.
         // 1) Open the Databases panel and create a {{product}} container (one click, needs Docker).
-        // 2) Turn on "Use in this project" for it. The first linked database is available as Pg.Connection().
+        // 2) Turn on "Use in this project" for it. Pg.Connection() is the first {{product}} database linked to the project.
         // 3) Run.
 
         using Microsoft.EntityFrameworkCore;

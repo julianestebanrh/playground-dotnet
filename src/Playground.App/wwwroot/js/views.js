@@ -3,7 +3,7 @@ import { html, icon, cx, useState, useEffect, useRef, fileIcon, timeAgo } from '
 import { api, enc } from './api.js';
 import {
   S, set, notify, toast, openFile, openSql, newFile, deleteFile, renameFile, openProject, deleteProject, renameProject, duplicateProject, exportProject, importProject,
-  revealProject, cleanProject, updateSettings, addPackage, removePackage, refreshDatabases, reloadDatabases, refreshConnections, toggleLink, refreshSdks, setSdk, confirmDialog,
+  revealProject, cleanProject, updateSettings, addPackage, removePackage, refreshDatabases, reloadDatabases, refreshConnections, toggleLink, defaultConnection, refreshSdks, setSdk, confirmDialog,
 } from './store.js';
 import { Dropdown, Switch, Empty } from './widgets.js';
 
@@ -215,7 +215,7 @@ function ConnRow({ c, container }) {
       <button class="btn sm ghost" onClick=${() => { navigator.clipboard?.writeText(c.connectionString); toast('Connection string copied', 'ok'); }}>${icon('copy', 13)}</button>
       <button class="btn sm ghost danger" onClick=${del}>${icon('trash', 13)}</button>
     </div>
-    ${linked && html`<div class="muted" style="font-size:11px;margin-top:8px">In code: <span class="mono">Pg.Connection(${S.info.connections[0] === c.id ? '' : `"${c.name}"`})</span></div>`}
+    ${linked && html`<div class="muted" style="font-size:11px;margin-top:8px">In code: <span class="mono">Pg.Connection(${defaultConnection(S.info, S.connections, S.templates) === c.id ? '' : `"${c.name}"`})</span></div>`}
     ${open && running && html`<div style="margin-top:6px"><${SchemaTree} connId=${c.id} /></div>`}
   </div>`;
 }

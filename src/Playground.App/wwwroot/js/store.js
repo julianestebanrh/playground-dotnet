@@ -446,6 +446,12 @@ export async function refreshDatabases() {
     if (docker.running) set({ containers: await api.get('/api/docker/containers') });
   } catch (e) { fail(e); }
 }
+/** The linked connection Pg.Connection() returns: a server template only takes its own kind (see DbService.EnvFor). */
+export function defaultConnection(info, connections, templates) {
+  const db = templates.find((t) => t.id === info?.template)?.db;
+  const kind = ['postgres', 'mysql', 'sqlserver'].includes(db) ? db : null;
+  return (info?.connections || []).find((id) => connections.some((c) => c.id === id && (!kind || c.provider === kind)));
+}
 export async function toggleLink(connId) {
   const cur = S.info?.connections || [];
   await updateSettings({ connections: cur.includes(connId) ? cur.filter((c) => c !== connId) : [...cur, connId] });

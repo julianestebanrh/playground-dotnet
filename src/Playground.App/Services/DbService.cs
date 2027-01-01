@@ -88,6 +88,9 @@ public sealed partial class DbService(ProjectService projects)
 
     public ConnectionInfo? Find(string id) => All().FirstOrDefault(c => c.Id == id);
 
+    /// <summary>The database kinds with a server template, as that template's error names them.</summary>
+    static readonly Dictionary<string, string> ServerKinds = new() { ["postgres"] = "PostgreSQL", ["mysql"] = "MySQL", ["sqlserver"] = "SQL Server" };
+
     /// <summary>Environment variables that expose linked databases to the user's program (see Pg.Connection).</summary>
     public Dictionary<string, string?> EnvFor(ProjectInfo project, string dir)
     {
@@ -96,8 +99,11 @@ public sealed partial class DbService(ProjectService projects)
             ["PG_SQLITE"] = Path.Combine(dir, "data.db"),
             ["PG_PROJECT_DIR"] = dir,
         };
+        // A server template drops and recreates its database: its default is never a database of another kind.
+        var kind = Templates.All.FirstOrDefault(t => t.Id == project.Template)?.Db;
+        if (kind is not null && !ServerKinds.ContainsKey(kind)) kind = null;
         var all = All();
-        var first = true;
+        ConnectionInfo? fallback = null;
         foreach (var id in project.Connections)
         {
             var c = all.FirstOrDefault(x => x.Id == id);
@@ -105,12 +111,19 @@ public sealed partial class DbService(ProjectService projects)
             var key = Norm(c.Name);
             env["PG_CONN_" + key] = c.ConnectionString;
             env["PG_PROVIDER_" + key] = c.Provider;
-            if (first)
+            if (fallback is null && (kind is null || c.Provider == kind))
             {
+                fallback = c;
                 env["PG_CONN_DEFAULT"] = c.ConnectionString;
                 env["PG_PROVIDER_DEFAULT"] = c.Provider;
-                first = false;
             }
+        }
+        if (kind is not null)
+        {
+            // Written again: a connection of another kind that is named "default" uses the same variables.
+            env["PG_CONN_DEFAULT"] = fallback?.ConnectionString;
+            env["PG_PROVIDER_DEFAULT"] = fallback?.Provider;
+            if (fallback is null) env["PG_DEFAULT_NEEDS"] = ServerKinds[kind];
         }
         return env;
     }

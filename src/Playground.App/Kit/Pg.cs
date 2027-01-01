@@ -290,6 +290,11 @@ public static class Pg
     {
         var v = Environment.GetEnvironmentVariable("PG_CONN_" + Norm(name));
         if (!string.IsNullOrEmpty(v)) return v;
+        var needs = Environment.GetEnvironmentVariable("PG_DEFAULT_NEEDS");
+        if (Norm(name) == "DEFAULT" && !string.IsNullOrEmpty(needs))
+            throw new InvalidOperationException(
+                $"No {needs} database is linked to this project. " +
+                $"Open the Databases panel and turn on \"Use in this project\" for a {needs} database, or create one there.");
         var known = Environment.GetEnvironmentVariables().Keys.Cast<string>()
             .Where(k => k.StartsWith("PG_CONN_")).Select(k => k["PG_CONN_".Length..].ToLowerInvariant()).ToArray();
         throw new InvalidOperationException(

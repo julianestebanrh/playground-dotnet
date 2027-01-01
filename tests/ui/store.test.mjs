@@ -521,3 +521,15 @@ test('Refresh in the Databases view asks the open table lists to load again', as
   assert.notEqual(S.schemaRev, before);
   assert.ok(requested.includes('/api/db/connections') && requested.includes('/api/docker/status'), `requested only ${requested.join(', ')}`);
 });
+
+test('the database shown as Pg.Connection() is the one the program gets', async () => {
+  const { defaultConnection } = await import(new URL('js/store.js', root));
+  const templates = [{ id: 'mysql', db: 'mysql' }, { id: 'efsqlite', db: 'sqlite' }, { id: 'hello', db: null }];
+  const connections = [{ id: 'mssql', provider: 'sqlserver' }, { id: 'my', provider: 'mysql' }, { id: 'my-2', provider: 'mysql' }];
+  const of = (template, linked) => defaultConnection({ template, connections: linked }, connections, templates);
+
+  assert.equal(of('mysql', ['mssql', 'my-2', 'my']), 'my-2');
+  assert.equal(of('mysql', ['mssql']), undefined);
+  assert.equal(of('hello', ['removed', 'mssql', 'my']), 'mssql');
+  assert.equal(of('efsqlite', ['mssql', 'my']), 'mssql');
+});
