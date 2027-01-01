@@ -440,6 +440,7 @@ export function reloadDatabases() {
 }
 export async function refreshDatabases() {
   refreshConnections();
+  reloadProject().catch(() => {}); // the server links and unlinks databases: a stale list would be saved back
   try {
     const [docker, kinds] = await Promise.all([api.get('/api/docker/status'), api.get('/api/docker/kinds')]);
     set({ docker, dockerKinds: kinds });

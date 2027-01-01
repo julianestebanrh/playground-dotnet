@@ -283,6 +283,17 @@ public sealed partial class ProjectService(SdkService sdks, NuGetService nuget)
         UpdateSettings(name, new SettingsPatch(null, null, [.. info.Connections, connectionId], null));
     }
 
+    /// <summary>Takes a database out of every project that runs with it.</summary>
+    public void UnlinkDatabase(string connectionId)
+    {
+        foreach (var name in List().Select(p => p.Name).Where(ValidName)) // any other folder cannot be opened or run
+        {
+            using var held = Changes(name).EnterScope(); // read and written back, as in LinkDatabase
+            var linked = Get(name).Connections;
+            if (linked.Contains(connectionId)) UpdateSettings(name, new SettingsPatch(null, null, [.. linked.Where(id => id != connectionId)], null));
+        }
+    }
+
     static void WriteGlobalJson(string dir, SdkInfo sdk)
     {
         var json = $$"""

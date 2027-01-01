@@ -74,16 +74,17 @@ public sealed partial class DbService(ProjectService projects)
         var id = slug;
         for (var i = 2; list.Any(c => c.Id == id); i++) id = $"{slug}-{i}";
         var info = new ConnectionInfo { Id = id, Name = string.IsNullOrWhiteSpace(name) ? id : name.Trim(), Provider = provider, ConnectionString = connectionString, Docker = docker };
-        list.Add(info);
-        Persist(list);
+        projects.UnlinkDatabase(id); // removals did not always unlink: a new connection never starts linked
+        Persist([.. All(), info]);
         return info;
     }
 
     public void Remove(string id)
     {
-        var list = All();
-        if (list.RemoveAll(c => c.Id == id) == 0) throw new ApiException(404, "Connection not found.");
-        Persist(list);
+        if (Find(id) is null) throw new ApiException(404, "Connection not found.");
+        // The id comes from the name, so a later connection can get it again and must not inherit these links.
+        projects.UnlinkDatabase(id);
+        Persist([.. All().Where(c => c.Id != id)]);
     }
 
     public ConnectionInfo? Find(string id) => All().FirstOrDefault(c => c.Id == id);
