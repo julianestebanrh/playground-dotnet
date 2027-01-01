@@ -8,7 +8,7 @@ import {
 import { Dropdown, Switch, Empty } from './widgets.js';
 
 const Head = ({ title, children }) => html`<div class="side-head"><span class="grow">${title}</span>${children}</div>`;
-const IconBtn = ({ icn, title, onClick, cls, disabled }) => html`<button class=${cx('btn ghost icon sm', cls)} title=${title} disabled=${disabled} onClick=${(e) => { e.stopPropagation(); onClick(e); }}>${icon(icn, 15)}</button>`;
+const IconBtn = ({ icn, title, onClick, cls, disabled, busy }) => html`<button class=${cx('btn ghost icon sm', cls)} title=${title} disabled=${disabled} onClick=${(e) => { e.stopPropagation(); onClick(e); }}>${busy ? '...' : icon(icn, 15)}</button>`;
 
 // ═════════════════════════ Files ═════════════════════════
 function buildTree(files) {
@@ -128,19 +128,20 @@ export function PackagesView() {
 
   if (!S.project) return html`<${Head} title="Packages" /><${Empty} icn="package" title="No project open">Open a project to manage its NuGet packages.<//>`;
   const installed = new Map(S.packages.map((p) => [p.id.toLowerCase(), p]));
+  const adding = S.pkgRemoving ? null : S.pkgBusy, removing = S.pkgRemoving ? S.pkgBusy : null;
   return html`<${Head} title="NuGet packages" />
     <div class="side-body">
       ${S.pkgBusy && html`<div class="banner info" role="status" style="margin:4px 0"><span class="spinner"></span>
-        <div class="grow"><b>Installing ${S.pkgBusy}…</b><div>Downloading and restoring. The first time can take a minute.</div>
+        <div class="grow"><b>${removing ? 'Removing' : 'Installing'} ${S.pkgBusy}…</b><div>${removing ? 'Updating the project references.' : 'Downloading and restoring. The first time can take a minute.'}</div>
           <div class="progress indeterminate" style="margin-top:8px"><i></i></div></div></div>`}
       <div class="section-label">Installed · ${S.packages.length}</div>
       ${S.problem && html`<div class="banner warn" role="alert" style="margin:4px 0">${icon('info')}<div>${S.problem}</div></div>`}
       ${S.packages.length === 0 && !S.problem && html`<div class="muted" style="padding:2px 8px 8px">No packages yet. Search below to add one.</div>`}
       ${S.packages.map((p) => html`<div key=${p.id}>
         <div class="item">${icon('package', 15)}<span class="grow ellipsis" title=${p.id}>${p.id}</span><${VersionMenu} id=${p.id} current=${p.version} />
-          <span class="acts" style="margin-left:0"><${IconBtn} icn="x" title="Remove" disabled=${!!S.pkgBusy} onClick=${() => removePackage(p.id)} /></span></div>
+          <span class=${cx('acts', removing === p.id && 'busy')} style="margin-left:0"><${IconBtn} icn="x" title="Remove" busy=${removing === p.id} disabled=${!!S.pkgBusy} onClick=${() => removePackage(p.id)} /></span></div>
         ${updates[p.id] && html`<button class="btn sm ghost" style="margin:0 0 4px 27px" title=${`Update ${p.id} from ${p.version} to ${updates[p.id]}`} disabled=${!!S.pkgBusy} onClick=${() => addPackage(p.id, updates[p.id])}>
-          ${S.pkgBusy === p.id ? html`<span class="spinner"></span>` : icon('upload', 13)} Update to <span class="mono">${updates[p.id]}</span></button>`}
+          ${adding === p.id ? html`<span class="spinner"></span>` : icon('upload', 13)} Update to <span class="mono">${updates[p.id]}</span></button>`}
       </div>`)}
 
       <div class="section-label">${q ? 'Search results' : 'Popular on nuget.org'}</div>
@@ -152,7 +153,7 @@ export function PackagesView() {
         const have = installed.get(h.id.toLowerCase());
         return html`<div class="pkg" key=${h.id}>
           <div class="name"><span class="ellipsis grow">${h.id}</span>${h.verified && html`<span class="info" title="Verified owner">${icon('check', 13)}</span>`}
-            ${have ? html`<span class="pill ok">added</span>` : html`<button class="btn sm primary" disabled=${!!S.pkgBusy} onClick=${() => addPackage(h.id)}>${S.pkgBusy === h.id ? '...' : html`${icon('plus', 13)} Add`}</button>`}</div>
+            ${have ? html`<span class="pill ok">added</span>` : html`<button class="btn sm primary" disabled=${!!S.pkgBusy} onClick=${() => addPackage(h.id)}>${adding === h.id ? '...' : html`${icon('plus', 13)} Add`}</button>`}</div>
           <div class="desc">${h.description || ''}</div>
           <div class="row muted" style="font-size:11px"><span class="mono">${h.version}</span><span>·</span><span>${compact(h.downloads)} downloads</span></div>
         </div>`;

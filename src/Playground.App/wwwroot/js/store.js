@@ -405,9 +405,9 @@ async function rewriting(paths, change) {
 }
 
 // ───────────── packages ─────────────
-async function changePackages(busy, change) {
+async function changePackages(busy, change, removing = false) {
   if (S.pkgBusy) return; // one at a time: each change rewrites and restores the same project file
-  set({ pkgBusy: busy });
+  set({ pkgBusy: busy, pkgRemoving: removing }); // pkgRemoving only means something while pkgBusy
   try {
     await rewriting([S.singleFile ? ENTRY : PROJECT_FILE], change);
   } catch (e) { fail(e); } finally { set({ pkgBusy: null }); }
@@ -423,7 +423,7 @@ export async function removePackage(id) {
   await changePackages(id, async (project) => {
     set({ packages: await api.del(`/api/projects/${enc(project)}/packages/${enc(id)}`) });
     toast(`Removed ${id}`);
-  });
+  }, true);
 }
 
 // ───────────── SDKs ─────────────
