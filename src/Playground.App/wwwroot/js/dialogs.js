@@ -2,7 +2,7 @@
 import { html, icon, cx, useState, useEffect, useRef, useMemo } from './ui.js';
 import { api, enc } from './api.js';
 import {
-  S, set, notify, toast, closeDialog, createProject, refreshDatabases, refreshSdks, setSdk, run, stop, toggleTheme, setConfig, setView, setBottom,
+  S, set, notify, toast, closeDialog, createProject, refreshDatabases, reloadProject, refreshSdks, setSdk, run, stop, toggleTheme, setConfig, setView, setBottom,
   openProject, openFile, newFile, revealProject, cleanProject, renameProject, deleteProject, openSql,
 } from './store.js';
 import { LogBox } from './widgets.js';
@@ -128,7 +128,7 @@ function CreateContainer({ d }) {
       });
     } catch (e) { setLog((l) => l + e.message + '\n'); }
     setState(ok ? 'done' : 'failed');
-    await refreshDatabases();
+    await Promise.all([refreshDatabases(), reloadProject().catch(() => {})]); // the server linked the new database
     if (ok) { toast(`${k.label} is ready and linked to this project`, 'ok'); closeDialog(); }
   };
   return html`<${Dialog} title=${`New ${k.label} container`} size="md" onClose=${() => state !== 'running' && closeDialog()} footer=${html`
