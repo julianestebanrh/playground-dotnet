@@ -10,13 +10,25 @@ namespace Playground.App.Services;
 /// Plans on SQL Server. Under SHOWPLAN_XML it compiles a batch and runs none of it, and its answer names every
 /// statement it found. That matters because it needs no ';' between statements, and has no read-only transaction:
 /// "select 1 delete from t" is a SELECT and a DELETE to it. A benchmark only runs what this answer shows to be one
-/// SELECT, after <see cref="CouldWrite"/> has read the words, and in a transaction that is rolled back.
+/// SELECT, after <see cref="CouldWrite"/> has read the words, and in a transaction that is rolled back. It runs
+/// nothing at all on a server where CLR code can run, because the answer does not show every call into it.
 /// </summary>
 public sealed partial class DbService
 {
     const string CouldChange =
-        "Benchmark does not run a query that uses a sequence, a linked server, CLR code, an encrypted function or a "
-        + "function that calls a procedure: repeating it could change data, and a rollback would not undo it.";
+        "Benchmark does not run a query that uses a sequence, a linked server, an encrypted function or a function "
+        + "that calls a procedure: repeating it could change data, and a rollback would not undo it.";
+
+    // CLR code can do anything, and a plan leaves no trace of it in a statement such as "set @r = dbo.clr()" of a
+    // function, or in a cast into a CLR type.
+    const string NoBenchmarkWithClr =
+        "Benchmark is not available on a SQL Server with \"clr enabled\": a plan does not show every call into CLR "
+        + "code, so it cannot tell that a query only reads. Explain still works.";
+
+    // Azure SQL Database (engine edition 5) reports the option on, but runs no assembly of a user.
+    const string ClrRuns =
+        "SELECT CASE CAST(SERVERPROPERTY('EngineEdition') AS int) WHEN 5 THEN 0 ELSE CAST(value_in_use AS int) END "
+        + "FROM sys.configurations WHERE name = 'clr enabled'";
 
     // Reserved words that start or belong to something other than a query: none can name a column or a table unless
     // quoted. "use" also starts a query hint. "next value for" moves a sequence for good.
@@ -49,6 +61,12 @@ public sealed partial class DbService
         var own = new SqlConnectionStringBuilder(cs) { Pooling = false, ConnectRetryCount = 0 }.ConnectionString;
         return OnConnection("sqlserver", own, PlanTimeout, async (conn, driver) =>
         {
+            if (readsOnly)
+            {
+                await using var clr = conn.CreateCommand();
+                clr.CommandText = ClrRuns;
+                if (await clr.ExecuteScalarAsync(driver) is not 0) throw new ApiException(400, NoBenchmarkWithClr);
+            }
             await Exec(conn, "BEGIN TRANSACTION", driver);
             await Exec(conn, "SET SHOWPLAN_XML ON", driver);
             await using var cmd = conn.CreateCommand();
@@ -63,7 +81,7 @@ public sealed partial class DbService
     }
 
     /// <summary>The plan of the one statement in the server's answer, which is refused when it is not what may be shown or run.</summary>
-    internal static ResultSet ShownPlan(List<XDocument> documents, bool readsOnly)
+    static ResultSet ShownPlan(List<XDocument> documents, bool readsOnly)
     {
         var statements = documents.SelectMany(d => d.Descendants())
             .Where(e => e.Name.LocalName == "Statements" && e.Parent?.Name.LocalName == "Batch")
@@ -80,32 +98,21 @@ public sealed partial class DbService
         return new ResultSet([new Col("QUERY PLAN", "String")], lines, false, -1);
     }
 
-    // The whole answer is read, which also holds what the functions of the query do. It does not hold what an
-    // encrypted function or CLR code does, so a query that uses one of them is not known to only read.
+    // The whole answer is read, which also holds what the functions of the query do. An encrypted function is listed
+    // there with no statements, so what it does cannot be told.
     static bool CannotTellItOnlyReads(List<XDocument> documents)
     {
         var all = documents.SelectMany(d => d.Descendants()).ToList();
-        // The functions whose statements the answer lists. An encrypted one has none, and neither has the call of a
-        // recursive function to itself, which the outer call shows.
+        // The functions whose statements the answer lists. The call of a recursive function to itself has none either,
+        // but the outer call shows it.
         var shown = all.Where(e => e.Name.LocalName == "UDF"
                 && e.Elements().Any(s => s.Name.LocalName == "Statements" && s.HasElements))
             .Select(e => (string?)e.Attribute("ProcName")).ToHashSet(StringComparer.Ordinal);
 
-        return all.Any(e => e.Name.LocalName switch
-        {
-            var name when name.StartsWith("Remote", StringComparison.Ordinal) => true,
-            "UDF" => !shown.Contains((string?)e.Attribute("ProcName")),
-            // A table function of a database, not of the server itself. A CLR one has no UDF of its own.
-            "TableValuedFunction" => e.Elements().Any(o => o.Name.LocalName == "Object" && o.Attribute("Database") is not null
-                && !shown.Contains($"{(string?)o.Attribute("Database")}.{(string?)o.Attribute("Schema")}.{(string?)o.Attribute("Table")}")),
-            // Scalar functions and methods of types: the server's own types are CLR too.
-            "CLRFunction" => (string?)e.Attribute("Assembly") != "Microsoft.SqlServer.Types",
-            // An aggregate of a database is CLR. The server names its own in one of these two ways.
-            "UDAggObject" => (string?)e.Attribute("Schema") != "sys"
-                && !(e.Attribute("Schema") is null && ((string?)e.Attribute("Table"))?.StartsWith("sys.", StringComparison.Ordinal) == true),
-            _ => (string?)e.Attribute("FunctionName") == "GetSequenceNext"
-                || ((string?)e.Attribute("StatementType"))?.StartsWith("EXECUTE", StringComparison.Ordinal) == true,
-        });
+        return all.Any(e => e.Name.LocalName.StartsWith("Remote", StringComparison.Ordinal)
+            || e.Name.LocalName == "UDF" && !shown.Contains((string?)e.Attribute("ProcName"))
+            || (string?)e.Attribute("FunctionName") == "GetSequenceNext"
+            || ((string?)e.Attribute("StatementType"))?.StartsWith("EXECUTE", StringComparison.Ordinal) == true);
     }
 
     /// <summary>Each operator under <paramref name="element"/> as a line, its inputs indented under it.</summary>

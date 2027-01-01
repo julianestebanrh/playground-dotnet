@@ -1,4 +1,3 @@
-using System.Xml.Linq;
 using Microsoft.Data.SqlClient;
 using Playground.App.Core;
 using Playground.App.Services;
@@ -352,33 +351,21 @@ public sealed class SqlServerPlanTests : IAsyncLifetime
         Assert.Equal([1, 9, 0, 1], result.Queries.Select(q => q.Rows!.Value));
     }
 
-    // CLR code needs an assembly on the server, so these are plans as SQL Server 2022 writes them for it.
-    [Theory]
-    [InlineData("""<UserDefinedFunction FunctionName="[d].[dbo].[f]" IsClrFunction="1"><CLRFunction Assembly="mine" Class="F" Method="One" /></UserDefinedFunction>""")]
-    [InlineData("""<UDTMethod><CLRFunction Assembly="mine" Class="Pt" Method="Twice" /></UDTMethod>""")]
-    [InlineData("""<UserDefinedAggregate Distinct="0"><UDAggObject Schema="dbo" Table="clr_last" /></UserDefinedAggregate>""")]
-    [InlineData("""<RelOp PhysicalOp="Table-valued function"><TableValuedFunction><Object Database="[d]" Schema="[dbo]" Table="[clr_rows]" /></TableValuedFunction></RelOp>""")]
-    public void Benchmark_refuses_a_plan_that_runs_CLR_code(string plan)
+    // A plan does not show every call into CLR code, so nothing is benchmarked where that code can run.
+    [ServerFact("PG_TEST_SQLSERVER_CLR")] // a server with "clr enabled" set to 1
+    public async Task Benchmark_runs_nothing_on_a_server_where_CLR_code_can_run()
     {
-        var refused = Assert.Throws<ApiException>(() => DbService.ShownPlan([Plan(plan)], readsOnly: true));
+        var id = Saved(Environment.GetEnvironmentVariable("PG_TEST_SQLSERVER_CLR")!);
+        var ran = false;
+        db.BeforeFirstRun = _ => ran = true;
 
-        Assert.StartsWith(CouldChange, refused.Message);
-        Assert.NotNull(DbService.ShownPlan([Plan(plan)], readsOnly: false)); // Explain runs nothing
+        var refused = await Assert.ThrowsAsync<ApiException>(() => Bench(id, "select 1"));
+
+        Assert.Equal(400, refused.Status);
+        Assert.StartsWith("Benchmark is not available on a SQL Server with \"clr enabled\"", refused.Message);
+        Assert.False(ran);
+        Assert.Equal("SQL Server reports no steps for this statement.", Text(await Explain(id, "select 1"))); // Explain runs nothing
     }
-
-    // The server's own CLR types, aggregates and table functions.
-    [Theory]
-    [InlineData("""<UDTMethod><CLRFunction Assembly="Microsoft.SqlServer.Types" Class="Microsoft.SqlServer.Types.SqlGeometry" Method="STAsText" /></UDTMethod>""")]
-    [InlineData("""<UserDefinedAggregate Distinct="0"><UDAggObject Schema="sys" Table="GeometryUnionAggregate" /></UserDefinedAggregate><UserDefinedAggregate><UDAggObject Table="sys.GeometryUnionAggregate" /></UserDefinedAggregate>""")]
-    [InlineData("""<RelOp PhysicalOp="Table-valued function"><TableValuedFunction><Object Table="[GENERATE_SERIES]" /></TableValuedFunction></RelOp>""")]
-    public void Benchmark_accepts_a_plan_with_the_server_s_own(string plan) =>
-        Assert.NotNull(DbService.ShownPlan([Plan(plan)], readsOnly: true));
-
-    static XDocument Plan(string inside) => XDocument.Parse($"""
-        <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence><Batch><Statements>
-        <StmtSimple StatementType="SELECT"><QueryPlan>{inside}</QueryPlan></StmtSimple>
-        </Statements></Batch></BatchSequence></ShowPlanXML>
-        """);
 
     [ServerFact("PG_TEST_SQLSERVER")]
     public async Task A_query_the_server_rejects_says_why()
