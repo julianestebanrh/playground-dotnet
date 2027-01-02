@@ -119,17 +119,20 @@ public sealed partial class DbService
     /// <summary>
     /// The saved connection that points where the query ran. One that names no database lands on its login's own,
     /// which the query then reported (or another, after "use"): it is asked on the one the query ran on. One that
-    /// names that database goes first.
+    /// names that database goes first, then one that spells it in another case. Either is asked on the name the query
+    /// reported: a server with a case-sensitive collation can hold both.
     /// </summary>
-    string? SavedSqlServer(QueryTarget target)
+    internal string? SavedSqlServer(QueryTarget target)
     {
         var server = Address(target.Server ?? "");
         var here = All().Where(c => c.Provider == "sqlserver").Select(c => Readable(c.ConnectionString))
             .OfType<SqlConnectionStringBuilder>().Where(c => Address(c.DataSource) == server).ToList();
-        if (here.Find(c => c.InitialCatalog == target.Database) is { } named) return named.ConnectionString;
-        if (here.Find(c => c.InitialCatalog.Length == 0) is not { } any) return null;
-        any.InitialCatalog = target.Database ?? "";
-        return any.ConnectionString;
+        var found = here.Find(c => c.InitialCatalog == target.Database)
+            ?? here.Find(c => c.InitialCatalog.Equals(target.Database, StringComparison.OrdinalIgnoreCase))
+            ?? here.Find(c => c.InitialCatalog.Length == 0);
+        if (found is null) return null;
+        found.InitialCatalog = target.Database ?? "";
+        return found.ConnectionString;
 
         // SqlClient words a bad value its own ways. A connection that cannot be read matches nothing.
         static SqlConnectionStringBuilder? Readable(string connectionString)

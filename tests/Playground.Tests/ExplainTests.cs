@@ -353,6 +353,8 @@ public sealed class ExplainTests : IAsyncLifetime
         {
             foreach (var server in (string[])[$"127.0.0.1,{port}", $"tcp:127.0.0.1, {port}"])
                 Assert.Contains("in time", (await Assert.ThrowsAsync<ApiException>(() => Explain(AtSqlServer(server, "shop")))).Message);
+            // The program may spell the database in another case than the saved connection.
+            Assert.Contains("in time", (await Assert.ThrowsAsync<ApiException>(() => Explain(AtSqlServer($"127.0.0.1,{port}", "SHOP")))).Message);
 
             foreach (var elsewhere in new[] { AtSqlServer($"127.0.0.2,{port}", "shop"), AtSqlServer("127.0.0.1,1", "shop"),
                 AtSqlServer($"127.0.0.1,{port}", "other"), AtSqlServer("127.0.0.1", "shop") })
@@ -428,6 +430,41 @@ public sealed class ExplainTests : IAsyncLifetime
         {
             foreach (var id in saved) db.Remove(id);
             await Server($"drop database {database}");
+        }
+    }
+
+    // SqlClient reports a database as the program wrote it. A server with a case-sensitive collation can hold both
+    // "shop" and "Shop", so the plan is asked on the name the query ran on, however the saved connection spells it.
+    [Fact]
+    public void A_SqlServer_database_saved_in_another_case_is_asked_as_the_query_spelled_it()
+    {
+        var server = name + ".invalid";
+        var saved = new List<string>();
+        void Save(string login, string database) => saved.Add(db.Add($"{login}-{name}", "sqlserver",
+            $"Server={server};{database}User ID={login};Password=p").Id);
+        (string Login, string Database) AskedOn(string database)
+        {
+            var asked = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(
+                db.SavedSqlServer(new QueryTarget("sqlserver", server, null, database, null)));
+            return (asked.UserID, asked.InitialCatalog);
+        }
+        try
+        {
+            Save("anywhere", "");
+            Save("upper", "Database=Shop;");
+            // The one that names the database goes before the one that names none.
+            Assert.Equal(("upper", "shop"), AskedOn("shop"));
+
+            Save("lower", "Database=shop;");
+            // An exact name wins, whichever was saved first.
+            Assert.Equal(("upper", "Shop"), AskedOn("Shop"));
+            Assert.Equal(("lower", "shop"), AskedOn("shop"));
+            Assert.Equal(("upper", "SHOP"), AskedOn("SHOP"));
+            Assert.Equal(("anywhere", "other"), AskedOn("other"));
+        }
+        finally
+        {
+            foreach (var id in saved) db.Remove(id);
         }
     }
 
