@@ -269,6 +269,7 @@ public sealed class BenchmarkTests : IDisposable
     [InlineData("select replace(name, 'a', 'z') from item")]
     [InlineData("select name from item where name not in ('insert', 'update', 'delete')")]
     [InlineData("with x as (select replace(name, 'a', 'z') as n from item) select n from x")]
+    [InlineData("with x as (select name from item where name not in ('insert', 'update', 'delete')) select * from x")]
     public async Task A_query_that_only_reads_is_accepted(string sql) => Assert.Equal(3, Assert.Single((await Bench(sql)).Queries).Rows);
 
     [Theory]

@@ -33,6 +33,30 @@ public sealed partial class DbService
     [GeneratedRegex(@"\A(?:select|with)\b", RegexOptions.IgnoreCase)]
     private static partial Regex ReadKeyword();
 
+    // What can make a database run what WithoutComments takes for a string or a quoted name.
+    // PostgreSQL reads quotes otherwise after a backslash (standard_conforming_strings off, or an E'...' continued on
+    // the next line), a "`" of an operator, or a "$$" that follows a character which is part of a name there. dblink and
+    // pg_background run a string where the read-only transaction does not reach; U&"..." can spell their names, and so
+    // can the string that query_to_xml and the functions after it run.
+    [GeneratedRegex(@"\\|`|[^\x00-\x7F]\$|dblink|pg_background|u&""|(?<![a-z0-9_])(?:query_to_xml|ts_stat|ts_rewrite|crosstab|connectby|xpath_table)",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex PostgresUnsure();
+
+    // MySQL and MariaDB: a backslash (NO_BACKSLASH_ESCAPES), and a DEL, which after "--" starts a comment there.
+    [GeneratedRegex(@"\\|\x7F")]
+    private static partial Regex MySqlUnsure();
+
+    // Outside the quotes: "$" may start a string (PostgreSQL, MySQL), "[" a name and q' a string of Oracle's kind
+    // (MariaDB), and a SQLite variable such as $a(') takes a quote as part of its name.
+    [GeneratedRegex(@"\$")]
+    private static partial Regex PostgresUnsureCode();
+
+    [GeneratedRegex(@"[$\[]|\bn?q\?", RegexOptions.IgnoreCase)]
+    private static partial Regex MySqlUnsureCode();
+
+    [GeneratedRegex(@"[$@:#]")]
+    private static partial Regex SqliteUnsureCode();
+
     // A tag is a name, which may be written with letters of any alphabet.
     [GeneratedRegex(@"\G\$(?:(?:[a-z_]|[^\x00-\x7F])(?:\w|[^\x00-\x7F])*)?\$", RegexOptions.IgnoreCase)]
     private static partial Regex DollarQuote();
@@ -82,7 +106,7 @@ public sealed partial class DbService
     /// The queries in the text, without their comments and split at every ';'. What is checked here is exactly what
     /// runs: with no ';' left in a piece, no database can find a second statement in it.
     /// </summary>
-    static List<string> Selects(string provider, string? sql)
+    internal static List<string> Selects(string provider, string? sql)
     {
         sql ??= "";
         // SQL that MySQL and MariaDB run although it looks like a comment.
@@ -92,17 +116,44 @@ public sealed partial class DbService
         {
             var statement = piece.Trim();
             if (statement.Length == 0) continue;
+            if (!ReadKeyword().IsMatch(statement) || Into().IsMatch(statement)) throw new ApiException(400, OnlyReads);
             // Only a WITH can lead a write (INTO apart), so a SELECT may say "update" or "delete", as a column or a string.
-            var reads = ReadKeyword().IsMatch(statement) && !Into().IsMatch(statement)
-                && (statement.StartsWith("select", StringComparison.OrdinalIgnoreCase) || !WriteKeyword().IsMatch(statement));
+            if (statement.StartsWith("with", StringComparison.OrdinalIgnoreCase) && WritingWith(provider, statement) is { } writes)
+                throw new ApiException(400, writes);
             // SQL Server needs no ';' between statements, so its queries are read word by word too.
-            if (!reads) throw new ApiException(400, OnlyReads);
             if (provider == "sqlserver" && WritingRefusal(statement) is { } why) throw new ApiException(400, why);
             queries.Add(statement);
         }
         if (queries.Count == 0) throw new ApiException(400, "Write or select at least one SELECT to benchmark.");
         if (queries.Count > MaxBenchmarked) throw new ApiException(400, $"Compare at most {MaxBenchmarked} queries at a time.");
         return queries;
+    }
+
+    /// <summary>
+    /// Why this WITH is not run, or null when it only reads: a write word may only be inside a string or a quoted name,
+    /// and then nothing may leave a doubt about where those end.
+    /// </summary>
+    static string? WritingWith(string provider, string statement)
+    {
+        if (WriteKeyword().Match(statement) is not { Success: true } said) return null;
+        var code = WithoutComments(provider, statement, codeOnly: true);
+        if (WriteKeyword().Match(code) is { Success: true } written)
+            return $"Benchmark only runs SELECT queries, and this WITH could write: \"{written.Value}\" is there outside strings and quoted names.";
+
+        // SQL Server has one way to read its quotes, and its queries are checked again word by word and by their plan.
+        var doubt = provider switch
+        {
+            "postgres" => First(PostgresUnsure().Match(statement), PostgresUnsureCode().Match(code)),
+            "mysql" => First(MySqlUnsure().Match(statement), MySqlUnsureCode().Match(code)),
+            "sqlite" => First(SqliteUnsureCode().Match(code)),
+            _ => null,
+        };
+        return doubt is null ? null
+            : $"Benchmark only runs SELECT queries, and cannot tell that this WITH only reads: it says \"{said.Value}\" in quotes, "
+                // In the code a "?" stands for what was quoted.
+                + $"and with \"{doubt.Replace('?', '\'')}\" in the query the database could run it as code.";
+
+        static string? First(params Match[] matches) => matches.FirstOrDefault(m => m.Success)?.Value;
     }
 
     /// <summary>
